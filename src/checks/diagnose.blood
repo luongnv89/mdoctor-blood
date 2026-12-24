@@ -1,0 +1,386 @@
+/// Performance diagnosis for a machine that feels slow. It relates the signals to each other and
+/// prints remedies; it never runs one.
+///
+/// The limits are the original's defaults. A signal that can't be read is reported as unavailable,
+/// never as healthy.
+namespace mdoctor.checks
+
+/// A value above `warn` is a warning, one above `critical` is critical.
+@derive(Copy)
+priv struct Limit {
+    warn: u64
+    critical: u64
+}
+
+/// Hundredths of the load average for each core.
+priv const LOAD: Limit = Limit { warn: 100, critical: 200 }
+/// Percent of one core used by one process.
+priv const PROCESS: Limit = Limit { warn: 50, critical: 80 }
+/// Percent of processor time spent in the kernel.
+priv const KERNEL_WARN: u64 = 40
+priv const MEMORY: Limit = Limit { warn: 85, critical: 95 }
+/// Percent of memory that is not available: under 15% available is a warning, under 5% critical.
+priv const PRESSURE: Limit = Limit { warn: 85, critical: 95 }
+priv const SWAP: Limit = Limit { warn: 50, critical: 80 }
+priv const IOWAIT: Limit = Limit { warn: 15, critical: 30 }
+priv const ROOT_DISK: Limit = Limit { warn: 85, critical: 95 }
+priv const FILES: Limit = Limit { warn: 50, critical: 80 }
+priv const CONNECTIONS: Limit = Limit { warn: 1000, critical: 5000 }
+/// A system folder above this size is listed: 1 GB.
+priv const FOLDER_KB: u64 = 1_048_576
+
+/// Swap use in percent that points to thrashing: alone, or together with I/O wait or memory pressure.
+priv const HEAVY_SWAP: u64 = 30
+priv const PRESSURE_SWAP: u64 = 20
+priv const THRASH_SWAP: u64 = 50
+priv const THRASH_IOWAIT: u64 = 10
+priv const HEAVY_IOWAIT: u64 = 20
+/// I/O wait in percent that explains a load above the number of cores.
+priv const LOAD_IOWAIT: u64 = 15
+
+priv const FILE_NR: str = "cat /proc/sys/fs/file-nr"
+priv const VM_PRESSURE: str = "sysctl -n kern.memorystatus_vm_pressure_level"
+priv const NO_IOWAIT: str = "macOS does not report it"
+
+/// What the diagnosis found. The remedies are kept by severity, so critical ones can come first.
+pub struct Diagnosis {
+    pub sections: Vec<mdoctor.report.Section>
+    pub critical: Vec<str>
+    pub warnings: Vec<str>
+    /// The signals that could not be read.
+    pub unavailable: Vec<str>
+}
+
+priv fn Diagnosis.open(mut d: Diagnosis, title: str) { d.sections.push(mdoctor.report.Section.new("diagnose", title)) }
+
+priv fn Diagnosis.ok(mut d: Diagnosis, text: str) { d.sections[d.sections.len() - 1].ok(text) }
+
+priv fn Diagnosis.info(mut d: Diagnosis, text: str) { d.sections[d.sections.len() - 1].info(text) }
+
+priv fn Diagnosis.warn(mut d: Diagnosis, text: str, remedy: str) {
+    d.sections[d.sections.len() - 1].warn(text)
+    d.warnings.push(remedy.clone())
+}
+
+priv fn Diagnosis.fail(mut d: Diagnosis, text: str, remedy: str) {
+    d.sections[d.sections.len() - 1].fail(text)
+    d.critical.push(remedy.clone())
+}
+
+priv fn Diagnosis.missing(mut d: Diagnosis, signal: str, why: str) {
+    d.info("$signal: unavailable ($why)")
+    d.unavailable.push(signal.clone())
+}
+
+/// Reports `text` at the level that `value` has under `limit`, with the remedy for that level.
+priv fn Diagnosis.grade(mut d: Diagnosis, value: u64, limit: Limit, text: str, warning: str, critical: str) {
+    if value > limit.critical { d.fail(text, critical) } else if value > limit.warn { d.warn(text, warning) } else { d.ok(text) }
+}
+
+/// Why `r` gave no usable answer.
+priv fn why(r: mdoctor.probe.Reply) -> str {
+    if !r.started { return "the command was not found" }
+    if r.timed_out { "no answer in time" } else { "no usable answer" }
+}
+
+/// The number in hundredths. Some systems write a comma for the decimal point.
+priv fn decimal(s: str) -> Option<u64> { mdoctor.text.centi(s.replace(",", ".")) }
+
+priv fn percent(part: u64, all: u64) -> Option<u64> { if all == 0 { .None } else { .Some(part * 100 / all) } }
+
+/// System folders that tend to grow. On a Mac `/tmp` is a link, and `du` would measure the link.
+priv fn system_folders(h: mdoctor.host.Host) -> Vec<str> { [if h.mac() { "/private/tmp" } else { "/tmp" }, "/var/log", "/var/tmp"] }
+
+priv fn folder_probe(dir: str) -> mdoctor.probe.Probe { mdoctor.probe.Probe { argv: ["du", "-sk", dir.clone()], secs: 30 } }
+
+/// Commands that change little on the machine they measure. Run them before `diagnose_folder_probes`.
+pub fn diagnose_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
+    let v = performance_probes(h)
+    v.append_move(disk_probes(h))
+    v.push(mdoctor.probe.cmd(connections_command(h), 15))
+    if h.mac() {
+        for key in ["vm_stat", "sysctl -n hw.memsize", "sysctl -n hw.pagesize", "sysctl -n kern.num_files", "sysctl -n kern.maxfiles"] { v.push(mdoctor.probe.cmd(key, 10)) }
+    } else {
+        v.push(mdoctor.probe.cmd(FILE_NR, 10))
+    }
+    v
+}
+
+/// Measuring folders reads a lot from the disk, which would show up in the other signals.
+pub fn diagnose_folder_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> { [folder_probe(d) for d in system_folders(h)] }
+
+priv fn connections_command(h: mdoctor.host.Host) -> str { if h.mac() { "netstat -an" } else { "ss -tun" } }
+
+/// User, nice, system, idle, iowait, irq, softirq and steal time from `/proc/stat`. Empty when it can't be read.
+priv fn cpu_times(stat: str) -> Vec<u64> {
+    let w = mdoctor.text.words(mdoctor.text.first_line(stat))
+    if w.len() < 9 || w[0] != "cpu" { return [] }
+    let times: Vec<u64> = []
+    for i in 1..9 {
+        if mdoctor.text.uint(w[i]) is .Some(n) { times.push(n) } else { return [] }
+    }
+    times
+}
+
+priv fn total(times: Vec<u64>) -> u64 { times.fold(0, { sum, t => sum + t }) }
+
+/// The share of time spent waiting for the disk between two copies of `/proc/stat`. The totals since
+/// boot would hide what happens now.
+priv fn iowait(before: str, after: str) -> Option<u64> {
+    let x = cpu_times(before)
+    let y = cpu_times(after)
+    if x.is_empty() || y.is_empty() { return .None }
+    let start = total(x)
+    let end = total(y)
+    // The kernel's idle and I/O wait counters can go backwards.
+    if end <= start || y[4] < x[4] { return .None }
+    let waited = y[4] - x[4]
+    if waited > end - start { .None } else { percent(waited, end - start) }
+}
+
+/// Used swap in percent. No swap at all is 0.
+priv fn swap_percent(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Option<u64> {
+    let total: Option<u64> = .None
+    let used: Option<u64> = .None
+    if h.mac() {
+        let out = a.text("sysctl -n vm.swapusage")
+        total = megabytes(out, "total = ")
+        used = megabytes(out, "used = ")
+    } else {
+        total = meminfo_kb(a, "SwapTotal:")
+        if total is .Some(all) && meminfo_kb(a, "SwapFree:") is .Some(free) && free <= all { used = .Some(all - free) }
+    }
+    if total is .Some(all) && used is .Some(u) { return if all == 0 { .Some(0) } else { percent(u, all) } }
+    .None
+}
+
+/// The number after `key` in `total = 2048.00M  used = 1024.00M`, in hundredths.
+priv fn megabytes(out: str, key: str) -> Option<u64> {
+    let w = mdoctor.text.words(mdoctor.text.after(out, key) ?? "")
+    if w.is_empty() { return .None }
+    decimal(w[0].replace("M", ""))
+}
+
+/// The diagnosis from the answers and two copies of `/proc/stat`, which are empty on a Mac.
+pub fn diagnose(h: mdoctor.host.Host, a: mdoctor.probe.Answers, before: str, after: str) -> Diagnosis {
+    let d = Diagnosis { sections: [], critical: [], warnings: [], unavailable: [] }
+    let wait = iowait(before, after)
+    let swap = swap_percent(h, a)
+    d.open("CPU")
+    let overloaded = diagnose_load(mut d, h, a)
+    diagnose_processes(mut d, h, a)
+    diagnose_kernel(mut d, h, after)
+    d.open("Memory")
+    diagnose_memory(mut d, h, a)
+    diagnose_swap(mut d, h, a, swap)
+    d.open("Disk")
+    diagnose_disk(mut d, h, a, wait)
+    d.open("Swap thrashing")
+    diagnose_thrashing(mut d, h, a, swap, wait)
+    d.open("Zombie processes")
+    diagnose_zombies(mut d, h, a)
+    d.open("System limits")
+    diagnose_files(mut d, h, a)
+    diagnose_connections(mut d, h, a)
+    d.open("CPU and disk together")
+    diagnose_contention(mut d, h, overloaded, wait)
+    d
+}
+
+priv fn viewer(h: mdoctor.host.Host) -> str { if h.mac() { "'top' or Activity Monitor" } else { "'top' or 'htop'" } }
+
+/// Returns whether the load exceeds the number of cores.
+priv fn diagnose_load(mut d: Diagnosis, h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Option<bool> {
+    let all = loads(h, a)
+    let now = if all.is_empty() { Option<u64>.None } else { decimal(all[0]) }
+    let cores = mdoctor.text.uint(a.text(if h.mac() { "sysctl -n hw.logicalcpu" } else { "nproc" }))
+    if now is .Some(l) && cores is .Some(c) && c > 0 {
+        // Scale the limits, not the load: dividing would lose the last hundredths.
+        let limit = Limit { warn: LOAD.warn * c, critical: LOAD.critical * c }
+        d.grade(l, limit, "Load average: ${all[0]} on $c cores (${l / c}%)", "System load is high. Look for busy processes with ${viewer(h)}.", "The system is severely overloaded. Look for runaway processes with ${viewer(h)}.")
+        return .Some(l > limit.warn)
+    }
+    d.missing("Load average", "the load or the number of cores could not be read")
+    .None
+}
+
+priv fn diagnose_processes(mut d: Diagnosis, h: mdoctor.host.Host, a: mdoctor.probe.Answers) {
+    let r = a.get(ps_cpu(h))
+    let rows = if r.ok() { top_rows(r.out, 10, own(a.text(PS_ZOMBIES), h.pid)) } else { [] }
+    if rows.is_empty() {
+        d.missing("Top CPU processes", why(r))
+        return
+    }
+    d.info("Top CPU processes:")
+    let busy = false
+    let unread = false
+    for x in rows {
+        let line = "  PID ${x.pid}: ${x.value}% — ${x.name}"
+        let .Some(hundredths) = decimal(x.value) else {
+            unread = true
+            d.info(line)
+            continue
+        }
+        let used = hundredths / 100
+        if used <= PROCESS.warn {
+            d.info(line)
+            continue
+        }
+        busy = true
+        let who = "Process '${x.name}' (PID ${x.pid}) uses ${x.value}% of a core."
+        d.grade(used, PROCESS, line, "$who Watch it, or limit what it does.", "$who Find out why, or stop it with 'kill ${x.pid}'.")
+    }
+    if unread { d.missing("CPU use of some processes", "no usable answer") } else if !busy { d.ok("No process uses more than ${PROCESS.warn}% of a core.") }
+}
+
+/// The share since boot, like the original.
+priv fn diagnose_kernel(mut d: Diagnosis, h: mdoctor.host.Host, stat: str) {
+    let t = cpu_times(stat)
+    if h.mac() {
+        d.missing("CPU time in the kernel", "only measured on Linux")
+    } else if !t.is_empty() && percent(t[2], total(t)) is .Some(kernel) {
+        let text = "CPU time in the kernel since boot: $kernel%"
+        if kernel > KERNEL_WARN { d.warn(text, "The kernel uses much of the CPU. Look for a driver or kernel module that causes it.") } else { d.ok(text) }
+    } else {
+        d.missing("CPU time in the kernel", "/proc/stat could not be read")
+    }
+}
+
+priv fn diagnose_memory(mut d: Diagnosis, h: mdoctor.host.Host, a: mdoctor.probe.Answers) {
+    let total: Option<u64> = .None
+    let used: Option<u64> = .None
+    if h.mac() {
+        if mdoctor.text.uint(a.text("sysctl -n hw.memsize")) is .Some(b) { total = .Some(b / 1024) }
+        // The original leaves out inactive memory here: the system can take it back.
+        if mdoctor.text.uint(a.text("sysctl -n hw.pagesize")) is .Some(page) { used = vm_stat_kb(a.text("vm_stat"), ["Pages active:", "Pages wired down:"], page) }
+    } else {
+        total = meminfo_kb(a, "MemTotal:")
+        if total is .Some(all) && meminfo_kb(a, "MemAvailable:") is .Some(free) && free <= all { used = .Some(all - free) }
+    }
+    if total is .Some(all) && used is .Some(u) && percent(u, all) is .Some(pct) {
+        d.grade(pct, MEMORY, "Memory: $pct% used (${mdoctor.text.size(u)} of ${mdoctor.text.size(all)})", "Memory use is high. Look for large processes with ${viewer(h)}.", "Memory is almost full. Close applications now, before the system stops them.")
+        if !h.mac() {
+            let free = (all - u) * 100 / all
+            d.grade(100 - free, PRESSURE, "Memory pressure: $free% available", "Memory pressure is elevated. Close applications you don't use.", "Memory pressure is critical. Close applications now.")
+        }
+    } else {
+        d.missing("Memory", "its size or use could not be read")
+        if !h.mac() { d.missing("Memory pressure", "available memory could not be read") }
+    }
+    if h.mac() {
+        match a.text(VM_PRESSURE) {
+            "1" => d.ok("Memory pressure: normal"),
+            "2" => d.warn("Memory pressure: elevated", "Memory pressure is elevated. Close applications you don't use."),
+            "4" => d.fail("Memory pressure: critical", "Memory pressure is critical. Close applications now."),
+            _ => d.missing("Memory pressure", why(a.get(VM_PRESSURE))),
+        }
+    }
+}
+
+priv fn diagnose_swap(mut d: Diagnosis, h: mdoctor.host.Host, a: mdoctor.probe.Answers, swap: Option<u64>) {
+    let .Some(pct) = swap else {
+        d.missing("Swap", "its size or use could not be read")
+        return
+    }
+    if h.mac() {
+        // macOS grows its swap as needed, so a share of the current size means little by itself.
+        d.info("Swap: $pct% used (${std.text.join(mdoctor.text.words(a.text("sysctl -n vm.swapusage")), " ")})")
+    } else {
+        d.grade(pct, SWAP, "Swap: $pct% used of ${mdoctor.text.size(meminfo_kb(a, "SwapTotal:") ?? 0)}", "Swap use is high. Close applications that use much memory.", "Swap is almost full: the system depends on it. Reduce the workload or add memory.")
+    }
+}
+
+priv fn diagnose_disk(mut d: Diagnosis, h: mdoctor.host.Host, a: mdoctor.probe.Answers, wait: Option<u64>) {
+    if h.mac() {
+        d.missing("Disk I/O wait", "$NO_IOWAIT; 'iostat -w 1' shows disk activity")
+    } else if wait is .Some(w) {
+        d.grade(w, IOWAIT, "Disk I/O wait: $w%", "Disk I/O wait is elevated. Find out what uses the disk with 'sudo iotop -o'.", "The disk is a bottleneck. Find out what uses it with 'sudo iotop -o'.")
+    } else {
+        d.missing("Disk I/O wait", "/proc/stat could not be compared")
+    }
+    let row = root_row(h, a)
+    if !row.is_empty() && mdoctor.text.uint(row[4].replace("%", "")) is .Some(used) {
+        let remedy = "'mdoctor clean' lists what can be removed."
+        d.grade(used, ROOT_DISK, "Root disk: $used% used", "The root disk is getting full. $remedy", "The root disk is almost full. $remedy")
+    } else {
+        d.missing("Root disk", why(a.get(df_command(h))))
+    }
+    for dir in system_folders(h) {
+        let r = a.get(folder_probe(dir).key())
+        let sizes = du_rows(r.out)
+        if r.timed_out || sizes.is_empty() {
+            d.missing("Size of $dir", why(r))
+        } else if sizes[0].kb > FOLDER_KB {
+            // `du` fails when it may not read a folder, but still adds up the others.
+            d.info("Large system folder: $dir, ${if r.ok() { "" } else { "at least " }}${mdoctor.text.size(sizes[0].kb)}")
+        }
+    }
+}
+
+/// Swap in use is a problem when the machine also waits for it: I/O wait shows that on Linux,
+/// memory pressure on a Mac.
+priv fn diagnose_thrashing(mut d: Diagnosis, h: mdoctor.host.Host, a: mdoctor.probe.Answers, swap: Option<u64>, wait: Option<u64>) {
+    let .Some(pct) = swap else {
+        d.missing("Swap thrashing", "swap use could not be read")
+        return
+    }
+    let level = a.text(VM_PRESSURE)
+    let known = if h.mac() { level == "1" || level == "2" || level == "4" } else { wait is .Some(_) }
+    let severe = if h.mac() { level == "4" } else { (wait ?? 0) > THRASH_IOWAIT }
+    let heavy = if h.mac() { level == "4" } else { (wait ?? 0) > HEAVY_IOWAIT }
+    let with = if !known { "" } else if h.mac() { ", memory pressure level $level" } else { ", I/O wait ${wait ?? 0}%" }
+    if pct > THRASH_SWAP && severe {
+        d.fail("Swap thrashing: swap $pct% used$with", "The system keeps moving memory to swap and back, which makes it very slow. Close applications now, or add memory.")
+    } else if pct > HEAVY_SWAP || (pct > PRESSURE_SWAP && heavy) {
+        d.warn("Swap thrashing is possible: swap $pct% used$with", "The system is close to swap thrashing. Watch memory use and close applications you don't use.")
+    } else if known {
+        d.ok("No swap thrashing.")
+    } else {
+        d.missing("Swap thrashing", if h.mac() { "memory pressure could not be read" } else { "I/O wait could not be read" })
+    }
+}
+
+priv fn diagnose_zombies(mut d: Diagnosis, h: mdoctor.host.Host, a: mdoctor.probe.Answers) {
+    let r = a.get(PS_ZOMBIES)
+    if !r.ok() || r.out.trim().is_empty() {
+        d.missing("Zombie processes", why(r))
+        return
+    }
+    let last = d.sections.len() - 1
+    zombies(mut d.sections[last], r.out, own(r.out, h.pid))
+    d.warnings.append_move(std.mem.take(mut d.sections[last].actions))
+}
+
+/// Open files of the whole system against the system's limit.
+priv fn diagnose_files(mut d: Diagnosis, h: mdoctor.host.Host, a: mdoctor.probe.Answers) {
+    // Linux writes three numbers: allocated, unused, maximum.
+    let w: Vec<str> = if h.mac() { [a.text("sysctl -n kern.num_files"), "", a.text("sysctl -n kern.maxfiles")] } else { mdoctor.text.words(a.text(FILE_NR)) }
+    if w.len() == 3 && mdoctor.text.uint(w[0]) is .Some(open) && mdoctor.text.uint(w[2]) is .Some(most) && percent(open, most) is .Some(pct) {
+        let setting = if h.mac() { "kern.maxfiles" } else { "fs.file-max" }
+        d.grade(pct, FILES, "File descriptors: $open of $most used ($pct%)", "Many files are open. Watch for a process that never closes them.", "The system is almost out of file descriptors. Find the process that holds them with 'lsof', or raise $setting.")
+    } else {
+        d.missing("File descriptors", why(a.get(if h.mac() { "sysctl -n kern.num_files" } else { FILE_NR })))
+    }
+}
+
+priv fn diagnose_connections(mut d: Diagnosis, h: mdoctor.host.Host, a: mdoctor.probe.Answers) {
+    let r = a.get(connections_command(h))
+    if !r.ok() {
+        d.missing("Open connections", why(r))
+        return
+    }
+    let n = mdoctor.text.count_with(r.out, if h.mac() { "ESTABLISHED" } else { "ESTAB" })
+    d.grade(n, CONNECTIONS, "Open connections: $n established", "Many connections are open. Watch for a process that never closes them.", "Very many connections are open. Find out which process holds them with ${if h.mac() { "'lsof -i'" } else { "'ss -tunap'" }}.")
+}
+
+priv fn diagnose_contention(mut d: Diagnosis, h: mdoctor.host.Host, overloaded: Option<bool>, wait: Option<u64>) {
+    if overloaded is .Some(over) && wait is .Some(w) {
+        if over && w > LOAD_IOWAIT {
+            d.fail("The load is above the number of cores while I/O wait is $w%", "Processes queue for the disk, not only for the CPU. Reduce disk work, or use a faster disk.")
+        } else {
+            d.ok("No contention for CPU and disk at the same time.")
+        }
+    } else {
+        d.missing("CPU and disk together", if h.mac() { "needs I/O wait; $NO_IOWAIT" } else { "needs the load and I/O wait" })
+    }
+}

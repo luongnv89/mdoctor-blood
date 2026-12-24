@@ -98,6 +98,7 @@ priv fn run(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std
         "check" => check(a, h, mods, p)?,
         "clean" => clean(a, h, mods, p)?,
         "fix" => fix(a, h, mods)?,
+        "diagnose" => diagnose(h, p)?,
         "info" => info(h, p)?,
         "list" => {
             say(mdoctor.view.modules(mods))?
@@ -164,6 +165,27 @@ priv fn check(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>,
         let e = mdoctor.history.Entry { timestamp: now, score: score.score, rating: score.rating.clone(), warnings: score.warnings, failures: score.failures }
         if (try mdoctor.history.save(h.home, e)) is .Err(_) { std.sys.Stdio.eprintln("mdoctor: could not save the score history") }
     }
+    0
+}
+
+/// Reads the processor times, waits a moment and reads them again. Empty where there is no `/proc/stat`.
+priv fn processor_times() -> (str, str) needs { std.sys.Fs, std.sys.Clock } {
+    let before = std.sys.Fs.read_text("/proc/stat") ?? ""
+    if before.is_empty() { return ("", "") }
+    std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+    (before, std.sys.Fs.read_text("/proc/stat") ?? "")
+}
+
+priv fn diagnose(h: mdoctor.host.Host, p: mdoctor.view.Paint) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    progress("Looking for bottlenecks. Large folders can take half a minute…")
+    // The machine as it is first, then what makes the disk busy.
+    let times = processor_times()
+    let answers = mdoctor.probe.Answers.new()
+    mdoctor.probe.run(mdoctor.checks.diagnose_probes(h), mut answers)?
+    mdoctor.probe.run(mdoctor.checks.diagnose_folder_probes(h), mut answers)?
+    let d = mdoctor.checks.diagnose(h, answers, times.0, times.1)
+    for i in 0..d.sections.len() { say(mdoctor.view.section(p, d.sections[i], i + 1, d.sections.len()))? }
+    say(mdoctor.view.diagnosis(p, d))?
     0
 }
 

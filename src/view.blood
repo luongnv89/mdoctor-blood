@@ -67,6 +67,27 @@ pub fn summary(p: Paint, sections: Vec<mdoctor.report.Section>, x: mdoctor.repor
     out
 }
 
+/// The remedies, critical ones first, and what could not be checked.
+pub fn diagnosis(p: Paint, d: mdoctor.checks.Diagnosis) -> str {
+    let out = "\n${p.bold("== Diagnosis ==")}\n"
+    if d.critical.is_empty() && d.warnings.is_empty() {
+        out.push("${p.green(if d.unavailable.is_empty() { "No bottlenecks detected." } else { "No bottlenecks detected in what could be measured." })}\n")
+    } else {
+        out.push("${p.bold("Recommendations:")}\n")
+    }
+    let n: u64 = 0
+    for r in d.critical {
+        n += 1
+        out.push("  $n. ${p.red("[critical]")} ${plain(r)}\n")
+    }
+    for r in d.warnings {
+        n += 1
+        out.push("  $n. ${p.yellow("[warning]")} ${plain(r)}\n")
+    }
+    if !d.unavailable.is_empty() { out.push("Not checked: ${plain(std.text.join(d.unavailable, ", "))}.\n") }
+    out
+}
+
 @derive(std.Json)
 priv struct JsonCheck {
     module: str
@@ -167,6 +188,7 @@ pub fn help(mods: Vec<mdoctor.registry.Module>) -> str {
         --force           Delete, after asking
         --yes             With --force: don't ask
       fix TARGET        Print the commands that fix a problem (never runs them)
+      diagnose          Find out why the machine is slow (reads only)
       info              Show a short system overview
       list              List every module with its risk
       history [N]       Show the last N scores (default 10)
