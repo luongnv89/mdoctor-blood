@@ -1064,6 +1064,16 @@ test "a pipe and JSON get no boxes and don't depend on the width" {
     }
 }
 
+test "info shows the user, the shell and the CPU, in a pipe and on a terminal" {
+    provide { std.sys.SystemProcess } {
+        let shell: [(str, str); 1] = [("SHELL", "/bin/zsh")]
+        // The user and the CPU are those of the machine that runs this test.
+        for part in ["\n  User: ", "\n  Shell: /bin/zsh\n  CPU: "] { assert on_screen("info", false, 80, shell)?.out.contains(part) }
+        let r = on_screen("info", true, 80, shell)?.out
+        for part in ["│ User ", "│ Shell ", " /bin/zsh ", "│ CPU "] { assert r.contains(part) }
+    }
+}
+
 test "meters show the share in use and the score" {
     provide { std.sys.SystemProcess } {
         let s = mdoctor.report.Section.new("disk", "Disk")

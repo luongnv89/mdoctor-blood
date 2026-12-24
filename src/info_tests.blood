@@ -1,0 +1,109 @@
+namespace mdoctor.info
+
+priv fn mac() -> mdoctor.host.Host { mdoctor.host.Host { os: .MacOs, name: "", home: "/Users/ada" } }
+
+priv fn debian() -> mdoctor.host.Host { mdoctor.host.Host { os: .Debian, name: "Debian GNU/Linux 13", home: "/home/ada" } }
+
+/// The texts of the facts.
+priv fn told(h: mdoctor.host.Host, a: mdoctor.probe.Answers, shell: str) -> Vec<str> { [f.text.clone() for f in facts(h, a, shell).findings] }
+
+/// The CPU line of a Linux machine with these answers.
+priv fn cpu(cpuinfo: str, lscpu: str, nproc: str) -> str {
+    let a = mdoctor.probe.Answers.new()
+    a.say("cat /proc/cpuinfo", cpuinfo)
+    a.say("env LC_ALL=C lscpu", lscpu)
+    a.say("uname -m", "aarch64\n")
+    a.say("nproc", nproc)
+    told(debian(), a, "")[2].clone()
+}
+
+/// The rows of `tools` when only `command` is installed.
+priv fn only(command: str, move r: mdoctor.probe.Reply) -> str {
+    let a = mdoctor.probe.Answers.new()
+    a.put(command, move r)
+    std.text.join(["${t.0}: ${t.1}" for t in tools(a, [])], "\n")
+}
+
+test "the user, the shell and the CPU of a Mac" {
+    let a = mdoctor.probe.Answers.new()
+    a.say("whoami", "zoé\n")
+    a.say("sysctl -n machdep.cpu.brand_string", "Apple M2\n")
+    a.say("sysctl -n hw.logicalcpu", "8\n")
+    assert told(mac(), a, "/bin/zsh") == ["User: zoé", "Shell: /bin/zsh", "CPU: Apple M2, 8 cores"]
+}
+
+test "the CPU of a Linux machine" {
+    let x86 = "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Xeon(R) CPU @ 2.20GHz\nprocessor\t: 1\nmodel name\t: Other\n"
+    assert cpu(x86, "Vendor ID: GenuineIntel\nModel name: Other\n", "2\n") == "CPU: Intel(R) Xeon(R) CPU @ 2.20GHz, 2 cores"
+    // An ARM kernel gives no name. A machine can have two kinds of cores.
+    let arm = "processor\t: 0\nCPU implementer\t: 0x41\n"
+    assert cpu(arm, "Vendor ID:      ARM\nBIOS Model name: Virtual\nModel name:     Cortex-X4\nModel:          1\nModel name:     Cortex-A720\n", "1\n") == "CPU: ARM Cortex-X4 (aarch64), 1 core"
+    assert cpu(arm, "Vendor ID: ARM\nBIOS Model name: Virtual\nModel name: -\n", "4\n") == "CPU: ARM (aarch64), 4 cores"
+}
+
+test "a fact without an answer is unknown, never empty" {
+    let nothing = mdoctor.probe.Answers.new()
+    for h in [mac(), debian()] { assert told(h, nothing, "") == ["User: unknown", "Shell: unknown", "CPU: unknown"] }
+    // The number of cores is told alone, and left out when it makes no sense.
+    assert cpu("", "", "4\n") == "CPU: unknown, 4 cores"
+    for n in ["", "0", "many"] { assert cpu("model name : Ryzen\n", "", n) == "CPU: Ryzen" }
+}
+
+test "installed tools are listed with their version, the others are left out" {
+    let a = mdoctor.probe.Answers.new()
+    assert tools(a, []).is_empty()
+    a.say("pip3 --version", "pip 25.3 from /home/ada/lib/python3.13/site-packages/pip (python 3.13)\n")
+    a.say("code --version", "1.99.0\n0123abcd\narm64\n")
+    a.put("java -version", mdoctor.probe.Reply { started: true, code: 0, err: "NOTE: Picked up JDK_JAVA_OPTIONS: -Xms1g\nPicked up JAVA_TOOL_OPTIONS: -Xmx1g\nopenjdk version \"21.0.1\" 2023-10-17\nOpenJDK Runtime Environment\n" })
+    a.say("git --version", "git version 2.43.0\n")
+    assert tools(a, []) == [("git", "git version 2.43.0"), ("pip3", "25.3"), ("code", "1.99.0"), ("java", "openjdk version \"21.0.1\" 2023-10-17")]
+}
+
+test "a tool whose version can't be read is listed with a note" {
+    for (command, name) in [("git --version", "git"), ("pip3 --version", "pip3"), ("code --version", "code"), ("java -version", "java")] {
+        assert only(command, mdoctor.probe.Reply { started: true, code: 3, out: "no such thing\n", err: "broken\n" }) == "$name: installed (version check failed, exit 3)"
+        assert only(command, mdoctor.probe.Reply { started: true, timed_out: true }) == "$name: installed (version check timed out)"
+        assert only(command, mdoctor.probe.Reply { started: true, code: 0, out: "\n", err: "\n" }) == "$name: installed (version unknown)"
+    }
+}
+
+test "a tool that is there but can't be started is listed with a note" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/bin")])?) } {
+        std.sys.Fs.make_dir_all("/bin")?
+        for name in ["pip3", "other"] { std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/bin/$name"), .Truncate, 0o755)?)? }
+        assert tools(mdoctor.probe.Answers.new(), installed()) == [("pip3", "installed (version check did not start)")]
+    }
+}
+
+test "the java placeholder of macOS is not called installed" {
+    let said = "The operation couldn’t be completed. Unable to locate a Java Runtime.\nPlease visit http://www.java.com for information on installing Java.\n\n"
+    assert only("java -version", mdoctor.probe.Reply { started: true, code: 1, err: said.clone() }) == "java: placeholder only (no Java runtime installed)"
+    // Another tool that fails with the same words is installed.
+    assert only("code --version", mdoctor.probe.Reply { started: true, code: 1, err: said }) == "code: installed (version check failed, exit 1)"
+}
+
+test "the developer tool placeholders of macOS are not called installed" {
+    let never = "xcode-select: note: No developer tools were found, requesting install.\nIf developer tools are located at a non-default location on disk, use `sudo xcode-select --switch path/to/Xcode.app` to specify the Xcode that you wish to use for command line developer tools, and cancel the installation dialog.\n"
+    let older = "xcode-select: note: no developer tools were found at '/Applications/Xcode.app', requesting install.\n"
+    let gone = "xcrun: error: invalid active developer path (/Library/Developer/CommandLineTools), missing xcrun at: /Library/Developer/CommandLineTools/usr/bin/xcrun\n"
+    for said in [never, older, gone] {
+        for (command, name) in [("git --version", "git"), ("python3 --version", "python3"), ("pip3 --version", "pip3")] {
+            assert only(command, mdoctor.probe.Reply { started: true, code: 1, err: said.clone() }) == "$name: placeholder only (no developer tools installed)"
+        }
+        // Another tool that fails with the same words is installed.
+        for (command, name) in [("brew --version", "brew"), ("java -version", "java")] {
+            assert only(command, mdoctor.probe.Reply { started: true, code: 1, err: said.clone() }) == "$name: installed (version check failed, exit 1)"
+        }
+    }
+    // So is Git when it fails for another reason.
+    assert only("git --version", mdoctor.probe.Reply { started: true, code: 1, err: "xcrun: error: unable to load libxcrun\n" }) == "git: installed (version check failed, exit 1)"
+}
+
+test "every fact and tool is asked for" {
+    for h in [mac(), debian()] {
+        let asked = [p.key() for p in probes(h)]
+        for key in ["whoami", "pip3 --version", "code --version", "java -version"] { assert asked.contains(key) }
+        let cpu: Vec<str> = if h.mac() { ["sysctl -n machdep.cpu.brand_string", "sysctl -n hw.logicalcpu"] } else { ["cat /proc/cpuinfo", "env LC_ALL=C lscpu", "uname -m", "nproc"] }
+        for key in cpu { assert asked.contains(key) }
+    }
+}

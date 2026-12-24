@@ -94,7 +94,8 @@ If you also use the original, give this one another name with `-o`.
 | `mdoctor diagnose` | Finds out why a machine is slow: CPU, memory, swap, disk, zombies, open files and connections. Prints remedies, critical ones first. Never runs them. |
 | `mdoctor benchmark` | Measures disk write and read, DNS lookup, HTTPS fetch and gzip speed. Writes a 256 MB file and removes it. |
 | `mdoctor update` | Installs the latest release after verifying it. `--check` only says whether there is a newer one. |
-| `mdoctor info`, `list` | System overview, all modules. |
+| `mdoctor info` | Shows the user, the shell, the CPU, the system, memory and disk, and the versions of installed tools such as Git, pip and Java. |
+| `mdoctor list` | Lists all modules. |
 | `mdoctor history` | Shows the last 10 scores, `mdoctor history 30` the last 30: how each differs from the run before, its rating, and whether the newest one dropped. |
 | `mdoctor help` | Shows the commands with their options, and the risk of each cleanup module and fix target. |
 | `mdoctor help clean` | Shows the help for one command, like `mdoctor clean --help`. |

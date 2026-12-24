@@ -1,0 +1,107 @@
+/// What `mdoctor info` tells beyond the system and disk checks: the user, the shell, the CPU and the
+/// versions of some tools.
+namespace mdoctor.info
+
+priv const MAC_CPU: str = "sysctl -n machdep.cpu.brand_string"
+priv const MAC_CORES: str = "sysctl -n hw.logicalcpu"
+priv const CPUINFO: str = "cat /proc/cpuinfo"
+/// Without the variable the names of the fields are translated.
+priv const LSCPU: str = "env LC_ALL=C lscpu"
+
+/// The commands that print a version. The first word is the name of the tool.
+priv const TOOLS: [str; 9] = ["git --version", "node -v", "npm -v", "python3 --version", "pip3 --version", "docker --version", "code --version", "java -version", "brew --version"]
+
+/// What macOS says when only its placeholder for `java` is there.
+priv const NO_JAVA: str = "Unable to locate a Java Runtime"
+
+/// The commands that macOS has placeholders for until its developer tools are installed.
+priv const DEVELOPER_TOOLS: [str; 3] = ["git --version", "python3 --version", "pip3 --version"]
+
+/// What those placeholders say when the tools were never installed. The "no" before it is not always
+/// written with a capital letter.
+priv const NO_TOOLS: str = "developer tools were found"
+/// And when the folder of the tools is gone.
+priv const NO_TOOLS_FOLDER: str = "invalid active developer path"
+
+pub fn probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
+    let cpu: Vec<str> = if h.mac() { [MAC_CPU, MAC_CORES] } else { [CPUINFO, LSCPU, "uname -m", "nproc"] }
+    let v = [mdoctor.probe.cmd("whoami", 10)]
+    for c in cpu { v.push(mdoctor.probe.cmd(c, 10)) }
+    for t in TOOLS { v.push(mdoctor.probe.cmd(t, 10)) }
+    v
+}
+
+/// The user, the login shell and the CPU. `shell` is the value of `SHELL`.
+pub fn facts(h: mdoctor.host.Host, a: mdoctor.probe.Answers, shell: str) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("info", "User, shell and CPU")
+    s.info("User: ${or_unknown(a.text("whoami"))}")
+    s.info("Shell: ${or_unknown(shell)}")
+    let name = if h.mac() { a.text(MAC_CPU) } else { linux_cpu(a) }
+    let cores = match mdoctor.text.digits(a.text(if h.mac() { MAC_CORES } else { "nproc" })) ?? 0 {
+        0 => "",
+        1 => ", 1 core",
+        n => ", $n cores",
+    }
+    s.info("CPU: ${or_unknown(name)}$cores")
+    s
+}
+
+priv fn or_unknown(s: str) -> str { if s.is_empty() { "unknown" } else { s.clone() } }
+
+/// The name of the CPU. Kernels for ARM don't tell it, so there it is made from what `lscpu` knows.
+priv fn linux_cpu(a: mdoctor.probe.Answers) -> str {
+    let name = field(a.text(CPUINFO), "model name")
+    if !name.is_empty() { return name }
+    let known = a.text(LSCPU)
+    let parts = [p.clone() for p in [field(known, "Vendor ID"), field(known, "Model name")] if !p.is_empty()]
+    if parts.is_empty() { return "" }
+    let arch = a.text("uname -m")
+    if !arch.is_empty() { parts.push("($arch)") }
+    std.text.join(parts, " ")
+}
+
+/// The first value of `key` in lines like `key : value`. `-` stands for no value.
+priv fn field(s: str, key: str) -> str {
+    for l in s.lines() {
+        if (try std.text.split_once(l, ":")).ok() is .Some(p) && p.before.trim() == key {
+            let value = p.after.trim()
+            if !value.is_empty() && value != "-" { return value }
+        }
+    }
+    ""
+}
+
+/// The tools that have a program in `PATH`. One that is there may still fail to start, such as a
+/// script whose interpreter is gone.
+pub fn installed() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let names = [t.split(" ")[0].clone() for t in TOOLS]
+    [n.clone() for n in names if std.sys.which(n, .BinaryOnly) is .Some(_)]
+}
+
+/// The tools that ran or are in `found`, each with its version or with a note why there is none.
+pub fn tools(a: mdoctor.probe.Answers, found: Vec<str>) -> Vec<(str, str)> {
+    [(t.split(" ")[0].clone(), version(t, a.get(t))) for t in TOOLS if a.get(t).started || found.contains(t.split(" ")[0])]
+}
+
+priv fn version(command: str, r: mdoctor.probe.Reply) -> str {
+    if !r.started { return "installed (version check did not start)" }
+    if r.timed_out { return "installed (version check timed out)" }
+    if r.code != 0 {
+        let said = "${r.err}${r.out}"
+        if command == "java -version" && said.contains(NO_JAVA) { return "placeholder only (no Java runtime installed)" }
+        for t in DEVELOPER_TOOLS {
+            if command == t && (said.contains(NO_TOOLS) || said.contains(NO_TOOLS_FOLDER)) { return "placeholder only (no developer tools installed)" }
+        }
+        return "installed (version check failed, exit ${r.code})"
+    }
+    // Java writes its version to stderr, below a line for each variable with options that it found.
+    let text = if command == "java -version" { r.err } else { r.out }
+    for l in text.lines() {
+        let found = l.trim()
+        if found.is_empty() || found.starts_with("Picked up ") || found.starts_with("NOTE: Picked up ") { continue }
+        // The rest of the line is the folder of pip, which can be in the user's home.
+        if command == "pip3 --version" && found.starts_with("pip ") { return mdoctor.text.words(found)[1].clone() }
+        return found
+    }
+    "installed (version unknown)"
+}
