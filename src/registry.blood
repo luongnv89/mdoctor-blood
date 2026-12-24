@@ -1,0 +1,111 @@
+/// Every module, once: its name, category, risk and description.
+namespace mdoctor.registry
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Check
+    Clean
+    Fix
+}
+
+/// How much a module can change.
+@derive(Copy, Eq)
+pub enum Risk {
+    /// Reads only.
+    Safe
+    Low
+    Med
+    /// Deletes what can't be made again.
+    High
+}
+
+pub fn Risk.name(r: Risk) -> str {
+    match r {
+        .Safe => "SAFE",
+        .Low => "LOW",
+        .Med => "MED",
+        .High => "HIGH",
+    }
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Check => "check",
+        .Clean => "cleanup",
+        .Fix => "fix",
+    }
+}
+
+pub struct Module {
+    pub kind: Kind
+    pub name: str
+    pub category: str
+    pub risk: Risk
+    pub about: str
+}
+
+priv fn add(mut to: Vec<Module>, kind: Kind, name: str, category: str, risk: Risk, about: str) {
+    to.push(Module { kind, name: name.clone(), category: category.clone(), risk, about: about.clone() })
+}
+
+/// The modules this machine has, in the order they run.
+pub fn modules(os: mdoctor.host.Os) -> Vec<Module> {
+    let mac = os == mdoctor.host.Os.MacOs
+    let m: Vec<Module> = []
+    add(mut m, .Check, "battery", "Hardware", .Safe, "Battery health, cycle count, capacity")
+    add(mut m, .Check, "hardware", "Hardware", .Safe, "CPU, RAM, model, thermals")
+    if mac {
+        add(mut m, .Check, "bluetooth", "Hardware", .Safe, "Bluetooth power state & devices")
+        add(mut m, .Check, "usb", "Hardware", .Safe, "Connected USB devices")
+    }
+    add(mut m, .Check, "system", "System", .Safe, "OS version, memory, load average")
+    add(mut m, .Check, "disk", "System", .Safe, "Disk usage & health")
+    add(mut m, .Check, "updates", "System", .Safe, "System updates")
+    add(mut m, .Check, "security", "System", .Safe, "Firewall, encryption, security settings")
+    add(mut m, .Check, "startup", "System", .Safe, "Startup services & agents")
+    add(mut m, .Check, "network", "System", .Safe, "Connectivity, DNS, interface")
+    add(mut m, .Check, "performance", "System", .Safe, "Memory pressure, CPU, processes")
+    add(mut m, .Check, "storage", "System", .Safe, "Large folders & app storage")
+    if mac { add(mut m, .Check, "homebrew", "Software", .Safe, "Homebrew installation & packages") }
+    add(mut m, .Check, "node", "Software", .Safe, "Node.js & npm")
+    add(mut m, .Check, "python", "Software", .Safe, "Python & pip")
+    add(mut m, .Check, "devtools", "Software", .Safe, "Developer tools, Git, Docker")
+    add(mut m, .Check, "shell", "Software", .Safe, "Shell config syntax")
+    add(mut m, .Check, "apps", "Software", .Safe, "Crash reports, application health")
+    add(mut m, .Check, "git_config", "Software", .Safe, "Git & SSH configuration")
+    add(mut m, .Check, "containers", "Software", .Safe, "Docker & container health")
+    if os == mdoctor.host.Os.Debian { add(mut m, .Check, "apt", "Software", .Safe, "APT package manager health") }
+    if os == mdoctor.host.Os.Arch { add(mut m, .Check, "pacman", "Software", .Safe, "Pacman package manager health") }
+
+    add(mut m, .Clean, "trash", "System", .Med, "Empty Trash")
+    add(mut m, .Clean, "caches", "System", .Low, "User cache directories")
+    add(mut m, .Clean, "logs", "System", .Med, "Old log files")
+    add(mut m, .Clean, "downloads", "System", .Safe, "List large files in Downloads (never deletes)")
+    add(mut m, .Clean, "crash_reports", "System", .Med, "Old crash reports")
+    if mac { add(mut m, .Clean, "ios_backups", "System", .High, "Old iOS device backups") }
+    add(mut m, .Clean, "browser", "Software", .Low, "Browser caches")
+    if mac { add(mut m, .Clean, "xcode", "Software", .Med, "Xcode DerivedData, old archives, simulator caches") }
+    add(mut m, .Clean, "dev_caches", "Software", .Med, "Developer package caches")
+
+    add(mut m, .Fix, "dns", "System", .Low, "Flush DNS cache")
+    if mac {
+        add(mut m, .Fix, "homebrew", "Software", .Low, "Update, upgrade, clean up Homebrew")
+        add(mut m, .Fix, "spotlight", "System", .Med, "Rebuild the Spotlight index")
+        add(mut m, .Fix, "bluetooth", "Hardware", .Low, "Reset the Bluetooth daemon")
+        add(mut m, .Fix, "audio", "System", .Low, "Restart the Core Audio daemon")
+        add(mut m, .Fix, "timemachine", "System", .Med, "Verify Time Machine backups")
+    }
+    if os == mdoctor.host.Os.Debian { add(mut m, .Fix, "apt", "System", .Low, "Update, repair, upgrade packages") }
+    if os == mdoctor.host.Os.Arch { add(mut m, .Fix, "pacman", "System", .Low, "Refresh the keyring, upgrade packages") }
+    m
+}
+
+/// The modules of one kind.
+pub fn of_kind(all: Vec<Module>, kind: Kind) -> Vec<Module> {
+    [m.clone() for m in all if m.kind == kind]
+}
+
+/// The names in `mods`, joined by commas.
+pub fn names(mods: Vec<Module>) -> str {
+    std.text.join([m.name.clone() for m in mods], ", ")
+}

@@ -1,0 +1,104 @@
+# mdoctor-blood
+
+[mdoctor](https://github.com/luongnv89/mdoctor), rewritten in [Blood](https://github.com/anomalyco/blood): one small native program that checks the health of a Mac or Linux machine and cleans up caches safely.
+
+> **Early version.** Blood is pre-alpha and changes without notice, so this project pins compiler 0.0.21. For everyday use, prefer the original mdoctor.
+
+```console
+$ mdoctor check -m disk
+
+➤ [1/1] Disk health & free space
+  [info] Root filesystem usage: 84%
+  [info] 78.10 GB free of 494.38 GB
+  [warn] Disk is getting full (>= 80%).
+
+== Summary ==
+Health score: 96/100 (Excellent)
+Warnings: 1, Failures: 0
+
+Next steps:
+  1. Plan to free space on / soon (currently 84% used).
+```
+
+## Build
+
+You need macOS 15+ on Apple Silicon with the Xcode Command Line Tools, or Linux with glibc 2.27+ and Clang 16+.
+
+1. [Install Blood](https://github.com/anomalyco/blood#get-started).
+2. Build the program:
+
+   ```sh
+   git clone https://github.com/luongnv89/mdoctor-blood && cd mdoctor-blood
+   blood build mdoctor.main -o ./mdoctor
+   ./mdoctor check
+   ```
+
+The program is called `mdoctor`, like the original. If you use both, give this one another name with `-o`.
+
+## Use
+
+| Command | What it does |
+|---|---|
+| `mdoctor check` | Runs every health check and gives a score. Reads only. |
+| `mdoctor check -m disk` | Runs one check. |
+| `mdoctor check --json` | Writes JSON with the same fields as the original. |
+| `mdoctor clean` | Lists what a cleanup would delete. Deletes nothing. |
+| `mdoctor clean --force` | Deletes those items, after asking. `--yes` skips the question. |
+| `mdoctor fix dns` | Prints the commands that fix a problem. Never runs them. |
+| `mdoctor info`, `list`, `history` | System overview, all modules, past scores. |
+
+A full check pings 1.1.1.1 and github.com, looks up google.com, and asks your package managers for updates. It saves the score in `~/.mdoctor-blood/history.jsonl`.
+
+## How deleting is kept safe
+
+All deleting goes through one function in [`src/safety.blood`](src/safety.blood). A path is removed only if:
+
+- it is strictly inside one of 20 known cache, log or trash folders in your home directory, after links in its parent folders are resolved
+- it is not a protected folder and not a symbolic link
+- your whitelist covers neither it nor anything inside it
+- you passed `--force` and confirmed
+
+After you confirm, mdoctor plans again and deletes only what is in both plans. An app you opened in the meantime keeps its cache.
+
+To protect a path, add it to `~/.config/mdoctor/cleanup_whitelist`, one per line. This is the same file the original uses. If a line can't be understood, mdoctor refuses to clean anything.
+
+Deleted items don't go to the Trash and can't be restored. Caches are rebuilt when needed, but these are not, so look for them in the preview:
+
+- iOS device backups older than 90 days
+- Xcode archives older than 30 days
+- old logs and crash reports, and whatever is in the Trash
+
+## Compared with the original
+
+| | Original (Bash) | This version |
+|---|---|---|
+| `check` | 20 modules on macOS, 18 on Debian and Arch | The same modules, with a few findings left out (see below) |
+| `clean` | 14 modules on macOS | 9: trash, caches, logs, downloads (lists only), crash_reports, ios_backups, browser, xcode, dev_caches |
+| `fix` | 9 targets on macOS | 6 |
+| `diagnose`, `benchmark`, `update`, `clean --interactive` | Yes | No |
+
+Other differences:
+
+- **Nothing that deletes through another program.** Cleaning Docker, git worktrees, simulators, Homebrew or system packages is left out, because the path checks can't cover it. So are old `node_modules` and build output.
+- **Scores can differ.** The formula is the same, but a large folder counts once instead of once more for each large folder inside it.
+- **Less is collected.** Public IP address and Wi-Fi signal are not looked up, and no `sudo` is used.
+
+## Status
+
+| | macOS (Apple Silicon) | Ubuntu 24.04 (arm64) | Arch |
+|---|---|---|---|
+| Tests, build, `check`, `clean` preview | Run | Run | Not run |
+| `clean --force` on real files | **Not run yet** | Run in a container | Not run |
+
+On macOS, deleting is tested only against an in-memory file system. The Arch reports are tested only with made-up sample output.
+
+## Work on it
+
+```sh
+blood test                  # all tests; none of them touches your files
+blood check && blood lint   # before you commit
+```
+
+A check never starts a process itself. It lists the commands it needs, they all run in one parallel batch, and the report is made from their answers. That is why the Linux reports can be tested on a Mac. [AGENTS.md](AGENTS.md) shows how to add a check.
+
+[MIT license](LICENSE)

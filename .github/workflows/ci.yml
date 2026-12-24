@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      BLOOD_VERSION: 0.0.21
+      INSTALLER_SHA256: 56f2d69efbca86a911f67daf073b426152a68a7cae29757f5aa83f20b8008a10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          echo "$INSTALLER_SHA256  $RUNNER_TEMP/install.sh" | shasum -a 256 -c -
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Only the guard deletes
+        run: test "$(grep -rl remove_tree src | grep -v _tests)" = src/safety.blood
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood build mdoctor.main -o ./mdoctor
+      - name: Run it
+        run: |
+          ./mdoctor check --json | python3 -m json.tool > /dev/null
+          ./mdoctor clean

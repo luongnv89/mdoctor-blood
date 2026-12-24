@@ -1,0 +1,101 @@
+/// Small text helpers for reading the output of system tools.
+namespace mdoctor.text
+
+/// The first line of `s`, trimmed.
+pub fn first_line(s: str) -> str {
+    for l in s.lines() {
+        return l.trim()
+    }
+    ""
+}
+
+/// How many lines hold something other than spaces.
+pub fn count_lines(s: str) -> u64 {
+    let n: u64 = 0
+    for l in s.lines() {
+        if !l.trim().is_empty() { n += 1 }
+    }
+    n
+}
+
+/// How many lines contain `needle`.
+pub fn count_with(s: str, needle: str) -> u64 {
+    let n: u64 = 0
+    for l in s.lines() {
+        if l.contains(needle) { n += 1 }
+    }
+    n
+}
+
+/// How many lines start with `prefix`.
+pub fn count_prefix(s: str, prefix: str) -> u64 {
+    let n: u64 = 0
+    for l in s.lines() {
+        if l.starts_with(prefix) { n += 1 }
+    }
+    n
+}
+
+/// Splits on runs of ASCII white space, tabs included.
+pub fn words(s: str) -> Vec<str> {
+    [p.clone() for p in s.replace("\t", " ").split(" ") if !p.is_empty()]
+}
+
+/// The trimmed text after the first `key` on the first line that holds it.
+pub fn after(s: str, key: str) -> Option<str> {
+    for l in s.lines() {
+        if (try l.find(key)).ok() is .Some(at) {
+            return .Some(l[at + key.len()..].trim())
+        }
+    }
+    .None
+}
+
+/// A whole unsigned number, or nothing.
+pub fn uint(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    (try std.num.parse_u64(t)).ok()
+}
+
+/// Case-insensitive (ASCII) containment.
+pub fn has(s: str, needle: str) -> bool {
+    std.text.ascii_lower_str(s).contains(std.text.ascii_lower_str(needle))
+}
+
+/// The number in hundredths: `"12.34"` is 1234. More digits are cut, not rounded.
+pub fn centi(s: str) -> Option<u64> {
+    let t = s.trim()
+    if (try std.text.split_once(t, ".")).ok() is .Some(p) {
+        let frac = "${p.after}00"
+        if uint(p.before) is .Some(whole) && uint(frac[0..2]) is .Some(part) {
+            return .Some(whole * 100 + part)
+        }
+        return .None
+    }
+    if uint(t) is .Some(whole) { return .Some(whole * 100) }
+    .None
+}
+
+/// A size in kibibytes as people read it: `12.34 GB`.
+pub fn size(kb: u64) -> str {
+    if kb >= 1_073_741_824 { return "${fixed2(kb, 1_073_741_824)} TB" }
+    if kb >= 1_048_576 { return "${fixed2(kb, 1_048_576)} GB" }
+    if kb >= 1024 { return "${fixed2(kb, 1024)} MB" }
+    "$kb KB"
+}
+
+priv fn fixed2(n: u64, unit: u64) -> str {
+    let whole = n / unit
+    let part = (n % unit) * 100 / unit
+    let pad = if part < 10 { "0" } else { "" }
+    "$whole.$pad$part"
+}
+
+/// `path` with the home directory written as `~`.
+pub fn tilde(path: str, home: str) -> str {
+    if home.is_empty() { return path.clone() }
+    if path == home { return "~" }
+    if path.starts_with("$home/") { return "~${path[home.len()..]}" }
+    path.clone()
+}

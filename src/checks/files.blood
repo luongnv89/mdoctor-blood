@@ -1,0 +1,124 @@
+/// Checks: shell, apps.
+namespace mdoctor.checks
+
+/// The shell files looked at, and the program that can check their syntax.
+priv const SHELL_FILES: [(str, str); 4] = [(".zshrc", "zsh"), (".bashrc", "bash"), (".bash_profile", "bash"), (".profile", "sh")]
+
+/// `shell -n` reads a file and reports syntax errors without running it.
+priv fn syntax(shell: str, path: str) -> mdoctor.probe.Probe {
+    mdoctor.probe.Probe { argv: [shell.clone(), "-n", path.clone()], secs: 10 }
+}
+
+pub fn shell_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> needs { std.sys.Fs } {
+    let v: Vec<mdoctor.probe.Probe> = []
+    for f in SHELL_FILES {
+        let path = "${h.home}/${f.0}"
+        if std.sys.Fs.exists(path) ?? false { v.push(syntax(f.1, path)) }
+    }
+    v
+}
+
+pub fn shell(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section needs { std.sys.Fs } {
+    let s = mdoctor.report.Section.new("shell", "Shell configuration files")
+    for f in SHELL_FILES {
+        let name = f.0.clone()
+        let path = "${h.home}/$name"
+        let text = std.sys.Fs.read_text(path) ?? ""
+        if text.is_empty() {
+            s.info("No $name found (this is fine if you don't customize ${f.1}).")
+            continue
+        }
+        let r = a.get(syntax(f.1, path).key())
+        if r.ok() { s.ok("$name: syntax OK (${f.1} -n)") } else if r.started && !late(mut s, r, "${f.1} -n") {
+            s.warn("Possible syntax errors in $name (${f.1} -n failed).")
+            s.advise("Fix the syntax errors reported by '${f.1} -n $path'.")
+        } else if !r.started {
+            s.info("Found $name (${f.1} is not installed, syntax not checked)")
+        }
+        for target in sourced(text, h.home) {
+            if std.sys.Fs.exists(target) ?? true { continue }
+            s.warn("In $name: sources missing file '${mdoctor.text.tilde(target, h.home)}'.")
+            s.advise("Edit $path to fix or remove the line that sources '$target'.")
+        }
+    }
+    s
+}
+
+/// The files that `text` sources without testing for them first. Only paths written in full, or
+/// from `~` or `$$HOME`, are known; lines with other variables are left out.
+pub fn sourced(text: str, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    for raw in text.lines() {
+        let w = mdoctor.text.words(raw)
+        if w.is_empty() || w[0].starts_with("#") { continue }
+        if w[0] == "if" && !raw.contains("; fi") { depth += 1 }
+        if w[0].starts_with("fi") && depth > 0 { depth -= 1 }
+        if depth > 0 || w.len() < 2 || (w[0] != "source" && w[0] != ".") { continue }
+        let t = w[1].replace("\"", "").replace("'", "").replace(";", "")
+        let full = if t.starts_with("~/") { "$home${t[1..]}" } else { t.replace("$${HOME}", home).replace("$$HOME", home) }
+        if full.starts_with("/") && !full.contains("$") && !full.contains("*") { out.push(full) }
+    }
+    out
+}
+
+priv fn crash_dirs(h: mdoctor.host.Host) -> Vec<str> {
+    if h.mac() { ["${h.home}/Library/Logs/DiagnosticReports", "/Library/Logs/DiagnosticReports"] } else { ["/var/crash", "${h.home}/.local/share/apport"] }
+}
+
+priv fn crashes(dir: str) -> mdoctor.probe.Probe {
+    mdoctor.probe.Probe {
+        argv: ["find", dir.clone(), "-type", "f", "(", "-name", "*.crash", "-o", "-name", "*.ips", "-o", "-name", "*.diag", ")", "-mtime", "-7"]
+        secs: 30
+    }
+}
+
+priv const APPS: str = "mdfind kMDItemContentType == 'com.apple.application-bundle'"
+
+pub fn apps_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
+    let v = [crashes(d) for d in crash_dirs(h)]
+    if h.mac() { v.push(mdoctor.probe.Probe { argv: ["mdfind", "kMDItemContentType == 'com.apple.application-bundle'"], secs: 15 }) }
+    v
+}
+
+/// The program a crash report names: `Safari-2026-01-02-101112.ips` is `Safari`.
+pub fn crashed_app(path: str) -> str {
+    let name = std.path.file_name(path) ?? path.clone()
+    for i in 0..name.len() {
+        if i > 0 && (name.byte(i) == '-' || name.byte(i) == '_') { return name[0..i].clone() }
+    }
+    name
+}
+
+pub fn apps(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("apps", "Application Health")
+    let counts: Map<str, u64> = Map.new()
+    let total: u64 = 0
+    for d in crash_dirs(h) {
+        for l in a.get(crashes(d).key()).out.lines() {
+            if l.trim().is_empty() { continue }
+            total += 1
+            let app = crashed_app(l)
+            counts.insert(app.clone(), (counts.lookup(app) ?? 0) + 1)
+        }
+    }
+    if total > 10 {
+        s.warn("Recent crash reports (7 days): $total")
+        s.advise("Found $total crash reports in the last 7 days. Look at the apps that crash most, and update or remove them.")
+    } else if total > 0 {
+        s.info("Recent crash reports (7 days): $total")
+    } else {
+        s.ok("No crash reports in the last 7 days.")
+    }
+    let top: Vec<(u64, str)> = []
+    counts.for_each { k, n => top.push((n, k.clone())) }
+    top.sort_by { x, y => y.0.cmp(x.0) }
+    top.truncate(5)
+    if !top.is_empty() { s.info("Top crashing apps:") }
+    for t in top { s.info("  ${t.1}: ${t.0} crash(es)") }
+    if h.mac() {
+        let n = mdoctor.text.count_lines(a.get(APPS).out)
+        if n > 0 { s.info("Installed applications: approximately $n") }
+    }
+    s
+}

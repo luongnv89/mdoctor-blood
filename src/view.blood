@@ -1,0 +1,184 @@
+/// Turns results into the text and JSON the user sees.
+namespace mdoctor.view
+
+/// Whether to write colors.
+@derive(Copy)
+pub struct Paint {
+    pub on: bool
+}
+
+priv fn code(p: Paint, n: str, s: str) -> str { if p.on { "\x1b[${n}m$s\x1b[0m" } else { s.clone() } }
+
+pub fn Paint.bold(p: Paint, s: str) -> str { code(p, "1", s) }
+
+pub fn Paint.dim(p: Paint, s: str) -> str { code(p, "2", s) }
+
+pub fn Paint.green(p: Paint, s: str) -> str { code(p, "32", s) }
+
+pub fn Paint.yellow(p: Paint, s: str) -> str { code(p, "33", s) }
+
+pub fn Paint.red(p: Paint, s: str) -> str { code(p, "31", s) }
+
+/// Text from another program must not move the cursor or change colors: control characters become `?`.
+pub fn plain(s: str) -> str {
+    let clean = true
+    for i in 0..s.len() {
+        if s.byte(i) < 32 || s.byte(i) == 127 { clean = false }
+    }
+    if clean { return s.clone() }
+    let out = ""
+    for c in s.chars() {
+        if c < 32 || c == 127 { out.push("?") } else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+priv fn badge(p: Paint, l: mdoctor.report.Level) -> str {
+    match l {
+        .Ok => p.green("[ok]"),
+        .Info => p.dim("[info]"),
+        .Warn => p.yellow("[warn]"),
+        .Fail => p.red("[FAIL]"),
+    }
+}
+
+/// One check, with its number of `total`.
+pub fn section(p: Paint, s: mdoctor.report.Section, n: u64, total: u64) -> str {
+    let out = "\n${p.bold("➤ [$n/$total] ${s.title}")}\n"
+    for f in s.findings { out.push("  ${badge(p, f.level)} ${plain(f.text)}\n") }
+    out
+}
+
+/// The score and every suggested step.
+pub fn summary(p: Paint, sections: Vec<mdoctor.report.Section>, x: mdoctor.report.Score) -> str {
+    let out = "\n${p.bold("== Summary ==")}\n"
+    let line = "${x.score}/100 (${x.rating})"
+    let shown = if x.score >= 75 { p.green(line) } else if x.score >= 50 { p.yellow(line) } else { p.red(line) }
+    out.push("Health score: $shown\nWarnings: ${x.warnings}, Failures: ${x.failures}\n\n")
+    let n: u64 = 0
+    for s in sections {
+        for a in s.actions {
+            if n == 0 { out.push("${p.bold("Next steps:")}\n") }
+            n += 1
+            out.push("  $n. ${plain(a)}\n")
+        }
+    }
+    if n == 0 { out.push("${p.green("No immediate actions. Your system looks healthy.")}\n") }
+    out
+}
+
+@derive(std.Json)
+priv struct JsonCheck {
+    module: str
+    category: str
+    risk: str
+    status: str
+    message: str
+}
+
+@derive(std.Json)
+priv struct JsonReport {
+    version: str
+    timestamp: str
+    hostname: str
+    score: u64
+    rating: str
+    warnings: u64
+    failures: u64
+    actions: Vec<str>
+    checks: Vec<JsonCheck>
+}
+
+/// The same fields as the original's `check --json`.
+pub fn json(sections: Vec<mdoctor.report.Section>, mods: Vec<mdoctor.registry.Module>, x: mdoctor.report.Score, when: str, hostname: str) -> str {
+    let r = JsonReport {
+        version: mdoctor.VERSION
+        timestamp: when.clone()
+        hostname: hostname.clone()
+        score: x.score
+        rating: x.rating.clone()
+        warnings: x.warnings
+        failures: x.failures
+        actions: []
+        checks: []
+    }
+    for s in sections {
+        for a in s.actions { r.actions.push(a.clone()) }
+        let category = ""
+        for m in mods {
+            if m.name == s.module { category = m.category.clone() }
+        }
+        for f in s.findings {
+            r.checks.push(JsonCheck { module: s.module.clone(), category: category.clone(), risk: "SAFE", status: f.level.name(), message: f.text.clone() })
+        }
+    }
+    "${std.json.encode_pretty(r)}\n"
+}
+
+/// The table of `mdoctor list`: tab-separated, so other tools can read it.
+pub fn modules(mods: Vec<mdoctor.registry.Module>) -> str {
+    let out = ""
+    for m in mods { out.push("${m.kind.name()}\t${m.name}\t${m.risk.name()}\t${m.category}\t${m.about}\n") }
+    out
+}
+
+/// One module's part of a cleanup plan: the largest targets first.
+pub fn targets(p: Paint, name: str, list: Vec<mdoctor.clean.Target>, sizes: Map<str, u64>, home: str, all: bool) -> str {
+    let rows: Vec<(u64, str)> = []
+    let total: u64 = 0
+    for t in list {
+        if t.module != name { continue }
+        let kb = sizes.lookup(t.path) ?? 0
+        total += kb
+        rows.push((kb, t.path.clone()))
+    }
+    if rows.is_empty() { return "" }
+    rows.sort_by { x, y => y.0.cmp(x.0) }
+    let out = "\n${p.bold(name)} — ${rows.len()} item(s), ${mdoctor.text.size(total)}\n"
+    for i in 0..rows.len() {
+        if i == 10 && !all {
+            out.push("  ${p.dim("… and ${rows.len() - 10} more (--verbose lists them all)")}\n")
+            break
+        }
+        let size = ""
+        std.text.push_pad_start(mut size, mdoctor.text.size(rows[i].0), 11, std.text.Char(' '))
+        out.push("  $size  ${plain(mdoctor.text.tilde(rows[i].1, home))}\n")
+    }
+    out
+}
+
+pub fn help(mods: Vec<mdoctor.registry.Module>) -> str {
+    let checks = mdoctor.registry.names(mdoctor.registry.of_kind(mods, .Check))
+    let cleans = mdoctor.registry.names(mdoctor.registry.of_kind(mods, .Clean))
+    let fixes = mdoctor.registry.names(mdoctor.registry.of_kind(mods, .Fix))
+    """
+    mdoctor ${mdoctor.VERSION} (Blood) — check and clean up your machine
+
+    Usage: mdoctor <command> [options]
+
+    Commands:
+      check             Run every health check (reads only)
+        -m, --module M    Run one check
+        --json            Write JSON
+      clean             Show what a cleanup would delete (deletes nothing)
+        -m, --module M    Plan one module
+        --days N          Age limit for logs, crash reports, archives and backups
+        --verbose         List every item
+        --force           Delete, after asking
+        --yes             With --force: don't ask
+      fix TARGET        Print the commands that fix a problem (never runs them)
+      info              Show a short system overview
+      list              List every module with its risk
+      history [N]       Show the last N scores (default 10)
+      version, help
+
+    Options: --no-color (or set NO_COLOR)
+
+    Checks:   $checks
+    Cleanup:  $cleans
+    Fixes:    $fixes
+
+    Paths in ~/.config/mdoctor/cleanup_whitelist are never deleted.
+
+    """
+}

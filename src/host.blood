@@ -1,0 +1,50 @@
+/// The machine a report describes.
+namespace mdoctor.host
+
+@derive(Copy, Eq)
+pub enum Os {
+    MacOs
+    /// Debian, Ubuntu and what is built on them.
+    Debian
+    /// Arch and what is built on it.
+    Arch
+    OtherLinux
+}
+
+pub struct Host {
+    pub os: Os
+    /// The system's own name: `Ubuntu 24.04 LTS`. Empty on macOS.
+    pub name: str
+    pub home: str
+    /// This process, so that reports can leave out the commands mdoctor itself started.
+    pub pid: u64 = 0
+}
+
+pub fn Host.mac(h: Host) -> bool { h.os == Os.MacOs }
+
+/// The family that `/etc/os-release` describes.
+pub fn linux_family(os_release: str) -> Os {
+    let ids = " ${unquote(field(os_release, "ID"))} ${unquote(field(os_release, "ID_LIKE"))} "
+    if ids.contains(" debian ") || ids.contains(" ubuntu ") { return .Debian }
+    if ids.contains(" arch ") { return .Arch }
+    .OtherLinux
+}
+
+/// The value of `KEY=value` in `/etc/os-release`.
+pub fn field(os_release: str, key: str) -> str {
+    for l in os_release.lines() {
+        if l.starts_with("$key=") { return l[key.len() + 1..].trim() }
+    }
+    ""
+}
+
+pub fn unquote(s: str) -> str { s.replace("\"", "") }
+
+/// Reads which machine this is.
+pub fn detect() -> Host needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let pid = std.sys.Process.pid().to_u64()
+    let home = std.sys.Env.var("HOME") ?? ""
+    if std.os.target() is .MacOs { return Host { os: .MacOs, name: "", home, pid } }
+    let rel = std.sys.Fs.read_text("/etc/os-release") ?? ""
+    Host { os: linux_family(rel), name: unquote(field(rel, "PRETTY_NAME")), home, pid }
+}

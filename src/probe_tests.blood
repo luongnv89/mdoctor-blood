@@ -1,0 +1,34 @@
+namespace mdoctor.probe
+
+test "a command that was never run reads as not installed" {
+    let a = Answers.new()
+    assert !a.get("nope").started
+    assert !a.get("nope").ok()
+    assert a.text("nope") == ""
+}
+
+test "text needs success" {
+    let a = Answers.new()
+    a.say("good", " hi \n")
+    a.say_code("bad", 1, "hi")
+    a.say_timeout("slow")
+    assert a.text("good") == "hi"
+    assert a.text("bad") == ""
+    assert a.text("slow") == "" && a.get("slow").timed_out
+}
+
+test "real commands: output, exit status, a missing program, a timeout" {
+    let a = Answers.new()
+    provide { std.sys.Host } {
+        run([
+            cmd("echo hello", 5),
+            cmd("false", 5),
+            cmd("mdoctor-no-such-program", 5),
+            cmd("sleep 5", 1),
+        ], mut a)?
+    }
+    assert a.text("echo hello") == "hello"
+    assert a.get("false").started && a.get("false").code == 1
+    assert !a.get("mdoctor-no-such-program").started
+    assert a.get("sleep 5").timed_out && !a.get("sleep 5").ok()
+}

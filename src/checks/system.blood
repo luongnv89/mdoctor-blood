@@ -1,0 +1,333 @@
+/// Checks: system, disk, updates, security, startup.
+namespace mdoctor.checks
+
+priv const MDUTIL: str = "mdutil -s /"
+priv const SOFTWAREUPDATE: str = "softwareupdate -l"
+priv const FIREWALL: str = "/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate"
+priv const AUTO_LOGIN: str = "defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser"
+priv const LSOF: str = "lsof -nP -iTCP -sTCP:LISTEN"
+priv const LOGIN_ITEMS: str = "osascript -e tell application \"System Events\" to get the name of every login item"
+priv const UNITS: str = "systemctl list-unit-files --state=enabled --type=service --no-pager --no-legend"
+priv const FAILED_UNITS: str = "systemctl --failed --no-pager --no-legend --plain"
+
+pub fn system_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
+    if h.mac() {
+        return [
+            mdoctor.probe.cmd("sw_vers", 10), mdoctor.probe.cmd("uname -m", 10), mdoctor.probe.cmd("uptime", 10),
+            mdoctor.probe.cmd("sysctl -n vm.loadavg", 10), mdoctor.probe.cmd("vm_stat", 10), mdoctor.probe.cmd("sysctl -n hw.memsize", 10),
+            mdoctor.probe.cmd("sysctl -n hw.pagesize", 10),
+        ]
+    }
+    [mdoctor.probe.cmd("uname -m", 10), mdoctor.probe.cmd("uptime", 10), mdoctor.probe.cmd("cat /proc/loadavg", 10), mdoctor.probe.cmd("cat /proc/meminfo", 10)]
+}
+
+/// How long the machine has been up, from the output of `uptime`.
+pub fn uptime(out: str) -> str {
+    let up = mdoctor.text.after(out, " up ") ?? ""
+    let end = up.find(" user") ?? up.len()
+    let cut = std.text.rfind(up[0..end], ",") ?? end
+    let span = up[0..cut].clone()
+    std.text.join(mdoctor.text.words(span), " ")
+}
+
+pub fn system(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("system", "System & OS")
+    if h.mac() {
+        let v = a.text("sw_vers")
+        s.info("macOS: ${mdoctor.text.after(v, "ProductVersion:") ?? "unknown"} (build ${mdoctor.text.after(v, "BuildVersion:") ?? "unknown"})")
+    } else {
+        s.info("OS: ${if h.name.is_empty() { "Linux" } else { h.name.clone() }}")
+    }
+    s.info("Architecture: ${a.text("uname -m")}")
+    s.info("Uptime: ${uptime(a.text("uptime"))}")
+    let load = loads(h, a)
+    if load.len() >= 3 { s.info("Load average (1/5/15 min): ${load[0]}, ${load[1]}, ${load[2]}") }
+    let total: Option<u64> = .None
+    let used: Option<u64> = .None
+    if h.mac() {
+        if mdoctor.text.uint(a.text("sysctl -n hw.memsize")) is .Some(b) { total = .Some(b / 1024) }
+        used = mac_used_kb(a.text("vm_stat"), mdoctor.text.uint(a.text("sysctl -n hw.pagesize")) ?? 4096)
+    } else {
+        total = meminfo_kb(a, "MemTotal:")
+        if total is .Some(all) && meminfo_kb(a, "MemAvailable:") is .Some(free) && free <= all { used = .Some(all - free) }
+    }
+    if total is .Some(all) && used is .Some(u) {
+        let free = if u > all { 0 } else { all - u }
+        s.info("Memory total: ${mdoctor.text.size(all)}, used: ${mdoctor.text.size(u)}, free: ${mdoctor.text.size(free)}")
+    } else {
+        s.warn("Memory usage: could not determine")
+    }
+    s
+}
+
+/// The 1, 5 and 15 minute load averages, as the system writes them.
+priv fn loads(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Vec<str> {
+    if h.mac() {
+        let w = mdoctor.text.words(a.text("sysctl -n vm.loadavg"))
+        return if w.len() >= 4 { [w[1].clone(), w[2].clone(), w[3].clone()] } else { [] }
+    }
+    mdoctor.text.words(a.text("cat /proc/loadavg"))
+}
+
+/// Active, inactive and wired memory from `vm_stat`.
+pub fn mac_used_kb(vm_stat: str, page: u64) -> Option<u64> {
+    let pages: u64 = 0
+    for key in ["Pages active:", "Pages inactive:", "Pages wired down:"] {
+        let v = (mdoctor.text.after(vm_stat, key) ?? "").replace(".", "")
+        if mdoctor.text.uint(v) is .Some(n) { pages += n } else { return .None }
+    }
+    .Some(pages * page / 1024)
+}
+
+priv fn df_command(h: mdoctor.host.Host) -> str { if h.mac() { "df -Pk /System/Volumes/Data" } else { "df -Pk /" } }
+
+pub fn disk_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> { [mdoctor.probe.cmd(df_command(h), 10)] }
+
+pub fn disk(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("disk", "Disk health & free space")
+    let r = a.get(df_command(h))
+    if late(mut s, r, "Disk usage") { return s }
+    let rows = r.out.lines()
+    let w = if rows.len() >= 2 { mdoctor.text.words(rows[1]) } else { [] }
+    // Filesystem, 1024-blocks, Used, Available, Capacity, Mounted on
+    let pct = if w.len() >= 6 { mdoctor.text.uint(w[4].replace("%", "")) } else { Option<u64>.None }
+    let .Some(used) = pct else {
+        s.warn("Disk usage: could not determine")
+        return s
+    }
+    s.info("Root filesystem usage: $used%")
+    if mdoctor.text.uint(w[1]) is .Some(size) && mdoctor.text.uint(w[3]) is .Some(free) { s.info("${mdoctor.text.size(free)} free of ${mdoctor.text.size(size)}") }
+    if used >= 90 {
+        s.fail("Disk is almost full (>= 90%).")
+        s.advise("Free disk space on / (currently $used% used): delete large files, clean caches, or move archives to external storage.")
+    } else if used >= 80 {
+        s.warn("Disk is getting full (>= 80%).")
+        s.advise("Plan to free space on / soon (currently $used% used).")
+    } else {
+        s.ok("Disk usage is within a healthy range.")
+    }
+    s
+}
+
+pub fn updates_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
+    match h.os {
+        .MacOs => [mdoctor.probe.cmd(MDUTIL, 10), mdoctor.probe.cmd(SOFTWAREUPDATE, 60)],
+        .Debian => [mdoctor.probe.cmd("apt list --upgradable", 60), mdoctor.probe.cmd("apt-get -s upgrade", 60), mdoctor.probe.cmd("uname -r", 10)],
+        .Arch => [mdoctor.probe.cmd("pacman -Qu", 60), mdoctor.probe.cmd("uname -r", 10)],
+        .OtherLinux => [mdoctor.probe.cmd("uname -r", 10)],
+    }
+}
+
+pub fn updates(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("updates", "System Updates")
+    match h.os {
+        .MacOs => updates_mac(mut s, a),
+        .Debian => {
+            let r = a.get("apt list --upgradable")
+            if !late(mut s, r, "apt list --upgradable") { pending(mut s, mdoctor.text.count_with(r.out, "upgradable"), "sudo apt update && sudo apt upgrade") }
+            let security = [l.clone() for l in a.text("apt-get -s upgrade").lines() if l.starts_with("Inst ") && mdoctor.text.has(l, "security")].len()
+            if security > 0 {
+                s.warn("$security security update(s) pending")
+                s.advise("Security updates are pending. Run 'sudo apt upgrade' promptly.")
+            }
+        },
+        .Arch => {
+            let r = a.get("pacman -Qu")
+            if !late(mut s, r, "pacman -Qu") { pending(mut s, mdoctor.text.count_lines(r.out), "sudo pacman -Syu") }
+        },
+        .OtherLinux => s.info("Update status: not supported on this distribution."),
+    }
+    if !h.mac() { s.info("Running kernel: ${a.text("uname -r")}") }
+    s
+}
+
+priv fn updates_mac(mut s: mdoctor.report.Section, a: mdoctor.probe.Answers) {
+    let spotlight = a.text(MDUTIL)
+    if spotlight.contains("Indexing enabled") { s.info("Spotlight: indexing enabled") }
+    if spotlight.contains("Indexing disabled") { s.info("Spotlight: indexing disabled") }
+    let r = a.get(SOFTWAREUPDATE)
+    if r.timed_out {
+        s.info("softwareupdate -l timed out — update status unknown.")
+        return
+    }
+    let all = "${r.out}\n${r.err}"
+    let found = mdoctor.text.count_with(all, "* Label:")
+    if found > 0 {
+        s.warn("macOS updates available: $found")
+        s.advise("Install the pending macOS updates in System Settings > General > Software Update.")
+    } else if mdoctor.text.has(all, "No new software available") {
+        s.ok("No macOS software updates reported.")
+    } else {
+        s.info("macOS update status: could not determine")
+    }
+}
+
+priv fn pending(mut s: mdoctor.report.Section, n: u64, command: str) {
+    if n > 0 {
+        s.warn("$n package update(s) available")
+        s.advise("Run '$command' to apply pending updates.")
+    } else {
+        s.ok("All packages are up to date.")
+    }
+}
+
+pub fn security_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
+    if h.mac() {
+        return [
+            mdoctor.probe.cmd(FIREWALL, 10), mdoctor.probe.cmd("fdesetup status", 10), mdoctor.probe.cmd("csrutil status", 10), mdoctor.probe.cmd("spctl --status", 10),
+            mdoctor.probe.cmd("launchctl list", 10), mdoctor.probe.cmd(AUTO_LOGIN, 10), mdoctor.probe.cmd(LSOF, 15),
+        ]
+    }
+    let v = [mdoctor.probe.cmd("ufw status", 10), mdoctor.probe.cmd("lsblk -no TYPE", 10), mdoctor.probe.cmd("systemctl is-active ssh sshd", 10), mdoctor.probe.cmd("ss -tln", 15)]
+    if h.os == mdoctor.host.Os.Debian { v.push(mdoctor.probe.cmd("dpkg -l", 30)) }
+    v
+}
+
+pub fn security(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("security", "Security & Privacy")
+    if h.mac() { security_mac(mut s, a) } else { security_linux(mut s, h, a) }
+    let r = if h.mac() { a.get(LSOF) } else { a.get("ss -tln") }
+    let rows = mdoctor.text.count_lines(r.out)
+    if !late(mut s, r, "Listening-ports probe") && rows > 1 { s.info("Listening TCP sockets: ${rows - 1}") }
+    s
+}
+
+priv fn security_mac(mut s: mdoctor.report.Section, a: mdoctor.probe.Answers) {
+    let fw = a.get(FIREWALL).out
+    if mdoctor.text.has(fw, "enabled") || fw.contains("State = 2") {
+        s.ok("Firewall: enabled")
+    } else if mdoctor.text.has(fw, "disabled") {
+        s.warn("Firewall: disabled")
+        s.advise("Enable the macOS firewall: System Settings > Network > Firewall")
+    } else {
+        s.info("Firewall status: could not determine")
+    }
+    let fv = a.get("fdesetup status").out
+    if fv.contains("FileVault is On") {
+        s.ok("FileVault: enabled")
+    } else if fv.contains("FileVault is Off") {
+        s.warn("FileVault: disabled (disk not encrypted)")
+        s.advise("Enable FileVault for disk encryption: System Settings > Privacy & Security > FileVault")
+    } else {
+        s.info("FileVault status: could not determine")
+    }
+    let sip = a.get("csrutil status").out
+    if mdoctor.text.has(sip, "status: enabled") {
+        s.ok("System Integrity Protection (SIP): enabled")
+    } else if mdoctor.text.has(sip, "status: disabled") {
+        s.fail("System Integrity Protection (SIP): disabled")
+        s.advise("SIP is disabled. This is a security risk. Re-enable via Recovery Mode: csrutil enable")
+    } else {
+        s.info("SIP status: could not determine")
+    }
+    let gk = "${a.get("spctl --status").out}${a.get("spctl --status").err}"
+    if gk.contains("assessments enabled") {
+        s.ok("Gatekeeper: enabled")
+    } else if gk.contains("assessments disabled") {
+        s.warn("Gatekeeper: disabled")
+        s.advise("Enable Gatekeeper: sudo spctl --master-enable")
+    } else {
+        s.info("Gatekeeper status: could not determine")
+    }
+    let jobs = a.text("launchctl list")
+    if jobs.contains("com.apple.screensharing") { s.info("Screen Sharing: active") }
+    if jobs.contains("com.apple.RemoteDesktop") { s.info("Remote Management: active") }
+    let auto = a.text(AUTO_LOGIN)
+    if !auto.is_empty() {
+        s.warn("Automatic login enabled for user: $auto")
+        s.advise("Disable automatic login: System Settings > Users & Groups > Automatic login")
+    }
+}
+
+priv fn security_linux(mut s: mdoctor.report.Section, h: mdoctor.host.Host, a: mdoctor.probe.Answers) {
+    let ufw = a.get("ufw status")
+    if !ufw.started {
+        s.info("Firewall (ufw): not installed")
+    } else if ufw.out.contains("Status: active") {
+        s.ok("Firewall (ufw): active")
+    } else if ufw.out.contains("Status: inactive") {
+        s.warn("Firewall (ufw): inactive")
+        s.advise("Enable the firewall: sudo ufw enable")
+    } else {
+        s.info("Firewall (ufw): run 'sudo ufw status' to verify")
+    }
+    if a.get("lsblk -no TYPE").ok() {
+        let n = mdoctor.text.count_with(a.text("lsblk -no TYPE"), "crypt")
+        if n > 0 { s.ok("Disk encryption (LUKS): $n encrypted volume(s)") } else { s.info("Disk encryption: no LUKS volumes detected") }
+    }
+    let ssh = a.get("systemctl is-active ssh sshd")
+    if ssh.started && !late(mut s, ssh, "SSH server probe") {
+        if mdoctor.text.count_prefix(ssh.out, "active") > 0 { s.info("SSH server: running") } else { s.ok("SSH server: not running") }
+    }
+    if h.os == mdoctor.host.Os.Debian && a.get("dpkg -l").ok() {
+        let n = [l.clone() for l in a.text("dpkg -l").lines() if l.starts_with("ii") && l.contains(" unattended-upgrades")].len()
+        if n > 0 { s.ok("Unattended upgrades: installed") } else {
+            s.warn("Unattended upgrades: not installed")
+            s.advise("Consider installing unattended-upgrades for automatic security updates.")
+        }
+    }
+}
+
+pub fn startup_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
+    if h.mac() {
+        return [mdoctor.probe.Probe {
+            argv: ["osascript", "-e", "tell application \"System Events\" to get the name of every login item"]
+            secs: 10
+        }]
+    }
+    [mdoctor.probe.cmd(UNITS, 10), mdoctor.probe.cmd(FAILED_UNITS, 10)]
+}
+
+pub fn startup(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section needs { std.sys.Fs } {
+    let s = mdoctor.report.Section.new("startup", "Startup Items & Services")
+    if !h.mac() {
+        startup_linux(mut s, a)
+        return s
+    }
+    let total: u64 = 0
+    let others: u64 = 0
+    for dir in ["/Library/LaunchDaemons", "/Library/LaunchAgents", "${h.home}/Library/LaunchAgents"] {
+        let items = [e.name.clone() for e in std.sys.Fs.list(dir) ?? [] if e.name.ends_with(".plist")]
+        if items.is_empty() { continue }
+        let foreign = [n.clone() for n in items if !n.starts_with("com.apple.")].len()
+        total += items.len()
+        others += foreign
+        s.info("${mdoctor.text.tilde(dir, h.home)}: ${items.len()} items ($foreign non-Apple)")
+    }
+    if others > 15 {
+        s.warn("High number of non-Apple startup items: $others (total: $total)")
+        s.advise("Review startup items. $others non-Apple agents/daemons found. Consider disabling unused ones.")
+    } else if others > 0 {
+        s.ok("Non-Apple startup items: $others (total: $total)")
+    } else {
+        s.ok("Only Apple startup items found ($total total).")
+    }
+    let items = a.get(LOGIN_ITEMS)
+    if !late(mut s, items, "Login-items probe") && items.ok() {
+        if items.out.trim().is_empty() { s.info("No login items detected.") } else { s.info("Login items: ${items.out.trim()}") }
+    }
+    s
+}
+
+priv fn startup_linux(mut s: mdoctor.report.Section, a: mdoctor.probe.Answers) {
+    let units = a.get(UNITS)
+    if !units.started {
+        s.info("systemd not available; startup check skipped.")
+        return
+    }
+    if units.ok() { s.info("Enabled systemd services: ${mdoctor.text.count_lines(units.out)}") } else {
+        s.info("Enabled systemd services: could not determine (systemd unreachable)")
+    }
+    let failed = a.get(FAILED_UNITS)
+    if !failed.ok() {
+        s.info("Failed systemd services: could not determine (systemd unreachable)")
+        return
+    }
+    let n = mdoctor.text.count_lines(failed.out)
+    if n > 0 {
+        s.warn("Failed systemd services: $n")
+        s.advise("Run 'systemctl --failed' to see failed services and fix or disable them.")
+    } else {
+        s.ok("No failed systemd services.")
+    }
+}

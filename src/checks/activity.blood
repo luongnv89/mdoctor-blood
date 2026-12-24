@@ -1,0 +1,224 @@
+/// Checks: network, performance.
+namespace mdoctor.checks
+
+priv const NSLOOKUP: str = "nslookup google.com"
+priv const PS_ZOMBIES: str = "ps -eo pid,ppid,stat,comm"
+
+priv fn ping(h: mdoctor.host.Host, target: str) -> str { if h.mac() { "ping -c 1 -W 1000 $target" } else { "ping -c 1 -W 1 $target" } }
+
+priv fn route(h: mdoctor.host.Host) -> str { if h.mac() { "route -n get default" } else { "ip route show default" } }
+
+pub fn network_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
+    let v = [mdoctor.probe.cmd(ping(h, "1.1.1.1"), 5), mdoctor.probe.cmd(ping(h, "github.com"), 5), mdoctor.probe.cmd(NSLOOKUP, 5), mdoctor.probe.cmd(route(h), 15)]
+    if h.mac() {
+        v.push(mdoctor.probe.cmd("scutil --nc list", 15))
+        v.push(mdoctor.probe.cmd("scutil --proxy", 15))
+    } else {
+        v.push(mdoctor.probe.cmd("ip -o link show up", 15))
+    }
+    v
+}
+
+/// The interface that carries the default route, or `""`.
+pub fn interface(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> str {
+    let out = a.text(route(h))
+    let rest = mdoctor.text.words(mdoctor.text.after(out, if h.mac() { "interface:" } else { " dev " }) ?? "")
+    if rest.is_empty() { "" } else { rest[0].clone() }
+}
+
+/// What can be asked once the active interface is known.
+pub fn network_follow_up(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Vec<mdoctor.probe.Probe> {
+    let i = interface(h, a)
+    if i.is_empty() { return [] }
+    if h.mac() { [mdoctor.probe.cmd("ipconfig getifaddr $i", 10)] } else { [mdoctor.probe.cmd("ip -4 -o addr show $i", 10)] }
+}
+
+priv fn reach(mut s: mdoctor.report.Section, r: mdoctor.probe.Reply, target: str) {
+    if !r.started {
+        s.info("Skipping connectivity probe: ping not found.")
+    } else if r.ok() {
+        s.ok("Can reach $target.")
+    } else {
+        s.warn("Cannot reach $target.")
+        s.advise("Check network connectivity, DNS or firewall rules (ping to $target fails).")
+    }
+}
+
+pub fn network(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("network", "Network Diagnostics")
+    reach(mut s, a.get(ping(h, "1.1.1.1")), "1.1.1.1")
+    reach(mut s, a.get(ping(h, "github.com")), "github.com")
+    let dns = a.get(NSLOOKUP)
+    if dns.timed_out {
+        s.warn("DNS resolution timed out")
+        s.advise("DNS resolution timed out — check resolver and network configuration.")
+    } else if !dns.started {
+        s.info("Skipping DNS timing probe: nslookup not found.")
+    } else if !dns.ok() {
+        s.warn("DNS resolution failed")
+        s.advise("DNS resolution failed — check resolver and network configuration.")
+    } else if dns.ms > 500 {
+        s.warn("DNS resolution: ${dns.ms}ms (slow, >500ms)")
+        s.advise("DNS resolution is slow (${dns.ms}ms). Consider switching to faster DNS (1.1.1.1 or 8.8.8.8).")
+    } else {
+        s.ok("DNS resolution: ${dns.ms}ms")
+    }
+    let i = interface(h, a)
+    if i.is_empty() { s.info("No default network interface.") } else {
+        s.info("Active network interface: $i")
+        let ip = if h.mac() { a.text("ipconfig getifaddr $i") } else {
+            mdoctor.text.after(a.text("ip -4 -o addr show $i"), "inet ") ?? ""
+        }
+        if !ip.is_empty() { s.info("Local IP address: ${ip.split("/")[0]}") }
+    }
+    if h.mac() {
+        let vpn = mdoctor.text.count_with(a.text("scutil --nc list"), "(Connected)")
+        if vpn > 0 { s.info("VPN: $vpn connection(s) active") }
+        let proxy = a.text("scutil --proxy")
+        if proxy.contains("HTTPEnable : 1") || proxy.contains("HTTPSEnable : 1") { s.info("Web proxy configured") }
+    } else {
+        let tunnels: u64 = 0
+        for l in a.text("ip -o link show up").lines() {
+            let w = mdoctor.text.words(l)
+            if w.len() < 2 { continue }
+            for prefix in ["tun", "tap", "wg", "ppp"] {
+                if w[1].starts_with(prefix) { tunnels += 1 }
+            }
+        }
+        if tunnels > 0 { s.info("VPN: $tunnels tunnel interface(s) active") }
+    }
+    s
+}
+
+priv fn ps_cpu(h: mdoctor.host.Host) -> str { if h.mac() { "ps -arcwwxo pid,%cpu,comm" } else { "ps -eo pid,%cpu,comm --sort=-%cpu" } }
+
+priv fn ps_mem(h: mdoctor.host.Host) -> str { if h.mac() { "ps -amcwwxo pid,rss,comm" } else { "ps -eo pid,rss,comm --sort=-rss" } }
+
+pub fn performance_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
+    let v = [mdoctor.probe.cmd(ps_cpu(h), 10), mdoctor.probe.cmd(ps_mem(h), 10), mdoctor.probe.cmd(PS_ZOMBIES, 10)]
+    if h.mac() {
+        v.push(mdoctor.probe.cmd("sysctl -n vm.loadavg", 10))
+        v.push(mdoctor.probe.cmd("sysctl -n hw.logicalcpu", 10))
+        v.push(mdoctor.probe.cmd("sysctl -n kern.memorystatus_vm_pressure_level", 10))
+        v.push(mdoctor.probe.cmd("sysctl -n vm.swapusage", 10))
+    } else {
+        v.push(mdoctor.probe.cmd("cat /proc/loadavg", 10))
+        v.push(mdoctor.probe.cmd("nproc", 10))
+        v.push(mdoctor.probe.cmd("cat /proc/meminfo", 10))
+    }
+    v
+}
+
+/// One row of `ps` with three columns: the last may hold spaces.
+priv struct Row {
+    pid: str
+    value: str
+    name: str
+}
+
+/// mdoctor and the commands it started, by process id. They are not news to the reader, and the ones
+/// that just finished look like zombies until they are collected.
+priv fn own(ps: str, pid: u64) -> Vec<str> {
+    let me = "$pid"
+    let v: Vec<str> = [me.clone()]
+    for l in ps.lines() {
+        let w = mdoctor.text.words(l)
+        if w.len() >= 2 && w[1] == me { v.push(w[0].clone()) }
+    }
+    v
+}
+
+/// The first `n` rows after the header, without the processes in `skip`.
+priv fn top_rows(out: str, n: u64, skip: Vec<str>) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let lines = out.lines()
+    for i in 1..lines.len() {
+        if rows.len() == n { break }
+        let w = mdoctor.text.words(lines[i])
+        // A `ps` that started after the list of own processes was made is ours too.
+        if w.len() >= 3 && !skip.contains(w[0]) && w[2] != "ps" && w[2] != "(ps)" { rows.push(Row { pid: w[0].clone(), value: w[1].clone(), name: std.text.join(w.slice(2, w.len()), " ") }) }
+    }
+    rows
+}
+
+pub fn performance(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("performance", "Performance & Memory")
+    if h.mac() { pressure_mac(mut s, a) } else { pressure_linux(mut s, a) }
+    let mine = own(a.text(PS_ZOMBIES), h.pid)
+    let cpu = top_rows(a.text(ps_cpu(h)), 5, mine)
+    if !cpu.is_empty() { s.info("Top CPU processes:") }
+    for r in cpu { s.info("  PID ${r.pid}: ${r.value}% — ${r.name}") }
+    let mem = top_rows(a.text(ps_mem(h)), 5, mine)
+    if !mem.is_empty() { s.info("Top memory processes:") }
+    for r in mem { s.info("  PID ${r.pid}: ${mdoctor.text.size(mdoctor.text.uint(r.value) ?? 0)} — ${r.name}") }
+    zombies(mut s, a.text(PS_ZOMBIES), mine)
+    let load = loads(h, a)
+    let cores = mdoctor.text.uint(a.text(if h.mac() { "sysctl -n hw.logicalcpu" } else { "nproc" }))
+    let now = if load.is_empty() { Option<u64>.None } else { mdoctor.text.centi(load[0]) }
+    if now is .Some(l) && cores is .Some(c) {
+        if l > c * 100 {
+            s.warn("Load average (${load[0]}) exceeds CPU core count ($c)")
+            s.advise("System load is high. Check running processes with 'top'.")
+        } else {
+            s.ok("Load average (${load[0]}) within normal range for $c cores.")
+        }
+    } else {
+        s.warn("Load average: could not determine")
+    }
+    s
+}
+
+priv fn pressure_mac(mut s: mdoctor.report.Section, a: mdoctor.probe.Answers) {
+    let level = a.text("sysctl -n kern.memorystatus_vm_pressure_level")
+    if level == "1" {
+        s.ok("Memory pressure: normal")
+    } else if level == "2" {
+        s.warn("Memory pressure: elevated (warn)")
+        s.advise("Memory pressure is elevated. Close unused applications to free RAM.")
+    } else if level == "4" {
+        s.fail("Memory pressure: critical")
+        s.advise("Memory pressure is critical. Close applications immediately to prevent slowdowns.")
+    } else {
+        s.info("Memory pressure: could not determine")
+    }
+    let swap = a.text("sysctl -n vm.swapusage")
+    if !swap.is_empty() { s.info("Swap: ${std.text.join(mdoctor.text.words(swap), " ")}") }
+}
+
+priv fn pressure_linux(mut s: mdoctor.report.Section, a: mdoctor.probe.Answers) {
+    if meminfo_kb(a, "MemTotal:") is .Some(all) && meminfo_kb(a, "MemAvailable:") is .Some(free) && all > 0 {
+        let pct = free * 100 / all
+        if pct < 10 {
+            s.fail("Memory pressure: critical ($pct% available)")
+            s.advise("Memory pressure is critical. Close applications immediately.")
+        } else if pct < 25 {
+            s.warn("Memory pressure: elevated ($pct% available)")
+            s.advise("Memory pressure is elevated. Close unused applications to free RAM.")
+        } else {
+            s.ok("Memory pressure: normal ($pct% available)")
+        }
+    } else {
+        s.warn("Memory pressure: could not determine")
+    }
+    if meminfo_kb(a, "SwapTotal:") is .Some(all) && meminfo_kb(a, "SwapFree:") is .Some(free) && all > 0 && free <= all {
+        s.info("Swap: ${mdoctor.text.size(all - free)} used / ${mdoctor.text.size(all)} total")
+    }
+}
+
+priv fn zombies(mut s: mdoctor.report.Section, ps: str, skip: Vec<str>) {
+    let dead: Vec<str> = []
+    let parents: Vec<str> = []
+    for l in ps.lines() {
+        let w = mdoctor.text.words(l)
+        if w.len() < 4 || !w[2].starts_with("Z") || skip.contains(w[0]) { continue }
+        dead.push("  PID ${w[0]} → parent ${w[1]} — ${w[3]}")
+        if !parents.contains(w[1]) { parents.push(w[1].clone()) }
+    }
+    if dead.is_empty() {
+        s.ok("No zombie processes.")
+        return
+    }
+    s.warn("Zombie processes: ${dead.len()}")
+    for d in dead { s.info(d) }
+    s.advise("Found ${dead.len()} zombie process(es). Restart their parent process(es) to clean up: PID ${std.text.join(parents, ", ")}")
+}

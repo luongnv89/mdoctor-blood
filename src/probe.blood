@@ -1,0 +1,95 @@
+/// Runs every system command a report needs, once, in one parallel batch.
+///
+/// A check never starts a process itself: it lists the commands it wants (`Probe`) and later reads
+/// their `Reply` from `Answers`. So every report can be tested on any machine with canned text.
+namespace mdoctor.probe
+
+/// How many commands run at once.
+pub const WIDTH: u64 = 12
+
+/// A command to run and how long it may take.
+pub struct Probe {
+    pub argv: Vec<str>
+    pub secs: u64
+}
+
+/// `line` split on spaces. Use `Probe { argv: [..], secs }` when an argument holds a space.
+pub fn cmd(line: str, secs: u64) -> Probe {
+    Probe { argv: mdoctor.text.words(line), secs }
+}
+
+/// The name an answer is stored under: the command's words joined by spaces.
+pub fn Probe.key(p: Probe) -> str { std.text.join(p.argv, " ") }
+
+/// What a command answered.
+pub struct Reply {
+    /// The program exists and started.
+    pub started: bool = false
+    pub code: i64 = -1
+    pub out: str = ""
+    pub err: str = ""
+    pub timed_out: bool = false
+    pub ms: u64 = 0
+}
+
+/// It ran to the end and exited with zero.
+pub fn Reply.ok(r: Reply) -> bool { r.started && !r.timed_out && r.code == 0 }
+
+/// Replies by command line.
+pub struct Answers {
+    by: Map<str, Reply>
+}
+
+pub fn Answers.new() -> Answers { Answers { by: Map.new() } }
+
+pub fn Answers.put(mut a: Answers, key: str, move r: Reply) { a.by.insert(key.clone(), move r) }
+
+/// The reply to `key`. A command that was never run reads as one that isn't installed.
+pub fn Answers.get(a: Answers, key: str) -> Reply { a.by.lookup(key) ?? Reply {} }
+
+/// The trimmed standard output of `key` when it succeeded, else `""`.
+pub fn Answers.text(a: Answers, key: str) -> str {
+    let r = a.get(key)
+    if r.ok() { r.out.trim() } else { "" }
+}
+
+priv fn exit_code(e: std.sys.Exit) -> i64 {
+    match e {
+        .Code(c) => c.to_i64(),
+        .Signal(n) => n.to_i64() + 128,
+        .Unknown => -1,
+    }
+}
+
+priv fn to_command(p: Probe) -> std.sys.Command {
+    let c = std.sys.command(p.argv[0])
+    for i in 1..p.argv.len() { c.args.push(p.argv[i].clone()) }
+    c.timeout_ns = p.secs * 1_000_000_000
+    c
+}
+
+/// Runs the probes not answered yet and adds their replies. The same command is run once however
+/// many checks ask for it.
+pub fn run(probes: Vec<Probe>, mut into: Answers) needs { std.sys.Process } fails { std.sys.IoError } {
+    let keys: Vec<str> = []
+    let cmds: Vec<std.sys.Command> = []
+    for p in probes {
+        let key = p.key()
+        if p.argv.is_empty() || into.by.contains(key) || keys.contains(key) { continue }
+        cmds.push(to_command(p))
+        keys.push(key)
+    }
+    if cmds.is_empty() { return }
+    let outs = std.sys.run_capture_batch(cmds, WIDTH)?
+    for i in 0..outs.len() {
+        let started = outs[i].spawn is .None
+        into.put(keys[i], Reply {
+            started
+            code: if started { exit_code(outs[i].status) } else { -1 }
+            out: std.text.from_utf8_lossy(outs[i].stdout)
+            err: std.text.from_utf8_lossy(outs[i].stderr)
+            timed_out: outs[i].timed_out
+            ms: outs[i].elapsed_ms
+        })
+    }
+}

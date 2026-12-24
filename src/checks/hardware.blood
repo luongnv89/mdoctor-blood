@@ -1,0 +1,243 @@
+/// Checks: battery, hardware, bluetooth, usb.
+namespace mdoctor.checks
+
+/// Tells the reader that `what` got no answer in time. True when that happened.
+priv fn late(mut s: mdoctor.report.Section, r: mdoctor.probe.Reply, what: str) -> bool {
+    if r.timed_out { s.info("$what timed out — skipped.") }
+    r.timed_out
+}
+
+priv const SP_POWER: str = "system_profiler SPPowerDataType"
+priv const IOREG: str = "ioreg -r -c AppleSmartBattery"
+priv const PMSET: str = "pmset -g batt"
+priv const SP_HARDWARE: str = "system_profiler SPHardwareDataType"
+priv const SP_BLUETOOTH: str = "system_profiler SPBluetoothDataType"
+priv const SP_USB: str = "system_profiler SPUSBDataType"
+priv const POWER_SUPPLY: str = "/sys/class/power_supply"
+priv const THERMAL: str = "/sys/class/thermal"
+
+pub fn battery_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
+    if !h.mac() { return [] }
+    [mdoctor.probe.cmd(SP_POWER, 45), mdoctor.probe.cmd(IOREG, 10), mdoctor.probe.cmd(PMSET, 10)]
+}
+
+pub fn battery(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section needs { std.sys.Fs } {
+    let s = mdoctor.report.Section.new("battery", "Battery Health")
+    if !h.mac() {
+        battery_linux(mut s)
+        return s
+    }
+    let power = a.get(SP_POWER)
+    if late(mut s, power, "Battery probe") { return s }
+    if !power.out.contains("Battery Information") {
+        s.info("No battery detected (desktop Mac).")
+        return s
+    }
+    if mdoctor.text.after(power.out, "Condition:") is .Some(c) && !c.is_empty() {
+        if c == "Normal" {
+            s.ok("Battery condition: $c")
+        } else {
+            s.fail("Battery condition: $c")
+            s.advise("Battery condition is '$c'. Consider having it serviced.")
+        }
+    }
+    if mdoctor.text.uint(mdoctor.text.after(power.out, "Cycle Count:") ?? "") is .Some(n) { cycles(mut s, n) }
+    let io = a.get(IOREG).out
+    let full = mdoctor.text.uint(mdoctor.text.after(io, "\"AppleRawMaxCapacity\" = ") ?? "")
+    let design = mdoctor.text.uint(mdoctor.text.after(io, "\"DesignCapacity\" = ") ?? "")
+    if full is .Some(f) && design is .Some(d) { capacity(mut s, f, d) }
+    let batt = a.text(PMSET)
+    let quoted = mdoctor.text.first_line(batt).split("'")
+    if quoted.len() >= 2 { s.info("Power source: ${quoted[1]}") }
+    for l in batt.lines() {
+        let parts = l.split(";")
+        if parts.len() >= 2 && parts[0].ends_with("%") {
+            let w = mdoctor.text.words(parts[0])
+            s.info("Battery: ${w[w.len() - 1]} (${parts[1].trim()})")
+        }
+    }
+    s
+}
+
+priv fn cycles(mut s: mdoctor.report.Section, n: u64) {
+    if n > 1000 {
+        s.warn("Battery cycle count: $n (high — above 1000)")
+        s.advise("Battery has $n cycles. Performance may degrade. Consider replacement.")
+    } else {
+        s.ok("Battery cycle count: $n")
+    }
+}
+
+priv fn capacity(mut s: mdoctor.report.Section, full: u64, design: u64) {
+    if design == 0 { return }
+    let pct = full * 100 / design
+    if pct < 80 {
+        s.warn("Battery health: $pct% (below 80%)")
+        s.advise("Battery health is at $pct%. Consider replacement for optimal performance.")
+    } else {
+        s.ok("Battery health: $pct%")
+    }
+}
+
+/// A one-line file under `/sys`, or `""`.
+priv fn sys_file(path: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text(path) ?? "").trim() }
+
+priv fn battery_linux(mut s: mdoctor.report.Section) needs { std.sys.Fs } {
+    let found = false
+    for e in std.sys.Fs.list(POWER_SUPPLY) ?? [] {
+        let dir = "$POWER_SUPPLY/${e.name}"
+        if sys_file("$dir/type") != "Battery" || sys_file("$dir/present") == "0" { continue }
+        found = true
+        let pct = sys_file("$dir/capacity")
+        if !pct.is_empty() { s.info("Battery ${e.name}: $pct% (${sys_file("$dir/status")})") }
+        for unit in ["charge", "energy"] {
+            let full = mdoctor.text.uint(sys_file("$dir/${unit}_full"))
+            let design = mdoctor.text.uint(sys_file("$dir/${unit}_full_design"))
+            if full is .Some(f) && design is .Some(d) {
+                capacity(mut s, f, d)
+                break
+            }
+        }
+        if mdoctor.text.uint(sys_file("$dir/cycle_count")) is .Some(n) && n > 0 { cycles(mut s, n) }
+    }
+    if !found { s.info("No battery detected.") }
+}
+
+pub fn hardware_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
+    if h.mac() {
+        return [
+            mdoctor.probe.cmd(SP_HARDWARE, 45),
+            mdoctor.probe.cmd("sysctl -n machdep.cpu.brand_string", 10),
+            mdoctor.probe.cmd("sysctl -n hw.physicalcpu", 10),
+            mdoctor.probe.cmd("sysctl -n hw.logicalcpu", 10),
+            mdoctor.probe.cmd("sysctl -n hw.memsize", 10),
+            mdoctor.probe.cmd("sysctl -n machdep.xcpm.cpu_thermal_level", 10),
+        ]
+    }
+    [mdoctor.probe.cmd("lscpu", 10), mdoctor.probe.cmd("nproc", 10), mdoctor.probe.cmd("cat /proc/meminfo", 10)]
+}
+
+pub fn hardware(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section needs { std.sys.Fs } {
+    let s = mdoctor.report.Section.new("hardware", "Hardware Overview & Thermals")
+    if !h.mac() {
+        let cpu = a.text("lscpu")
+        s.info("CPU: ${or_unknown(mdoctor.text.after(cpu, "Model name:") ?? "")}")
+        s.info("Cores: ${or_unknown(a.text("nproc"))} logical")
+        if meminfo_kb(a, "MemTotal:") is .Some(kb) { s.info("Memory: ${mdoctor.text.size(kb)}") }
+        thermal_linux(mut s)
+        return s
+    }
+    if mdoctor.text.after(a.text(SP_HARDWARE), "Model Name:") is .Some(m) { s.info("Model: $m") }
+    s.info("CPU: ${or_unknown(a.text("sysctl -n machdep.cpu.brand_string"))}")
+    s.info("Cores: ${or_unknown(a.text("sysctl -n hw.physicalcpu"))} physical, ${or_unknown(a.text("sysctl -n hw.logicalcpu"))} logical")
+    if mdoctor.text.uint(a.text("sysctl -n hw.memsize")) is .Some(b) { s.info("Memory: ${mdoctor.text.size(b / 1024)}") }
+    if mdoctor.text.uint(a.text("sysctl -n machdep.xcpm.cpu_thermal_level")) is .Some(level) {
+        if level > 0 {
+            s.warn("CPU thermal throttling level: $level (elevated)")
+            s.advise("CPU is thermally throttling (level $level). Check ventilation and running processes.")
+        } else {
+            s.ok("CPU thermal throttling: none (level 0)")
+        }
+    } else {
+        s.info("CPU thermal level: not available (Apple Silicon or unsupported)")
+    }
+    s
+}
+
+priv fn or_unknown(s: str) -> str { if s.is_empty() || s == "-" { "unknown" } else { s.clone() } }
+
+/// A value in kibibytes from `/proc/meminfo`.
+priv fn meminfo_kb(a: mdoctor.probe.Answers, key: str) -> Option<u64> {
+    let w = mdoctor.text.words(mdoctor.text.after(a.text("cat /proc/meminfo"), key) ?? "")
+    if w.is_empty() { return .None }
+    mdoctor.text.uint(w[0])
+}
+
+priv fn thermal_linux(mut s: mdoctor.report.Section) needs { std.sys.Fs } {
+    let pick = ""
+    let pick_type = ""
+    for e in std.sys.Fs.list(THERMAL) ?? [] {
+        if !e.name.starts_with("thermal_zone") { continue }
+        let kind = sys_file("$THERMAL/${e.name}/type")
+        let cpu = mdoctor.text.has(kind, "cpu") || mdoctor.text.has(kind, "soc") || mdoctor.text.has(kind, "pkg_temp") || kind == "k10temp" || kind == "coretemp"
+        if pick.is_empty() || cpu {
+            pick = e.name.clone()
+            pick_type = kind.clone()
+        }
+        if cpu { break }
+    }
+    if pick.is_empty() { return }
+    if mdoctor.text.uint(sys_file("$THERMAL/$pick/temp")) is .Some(milli) {
+        let c = milli / 1000
+        if c > 85 {
+            s.warn("Thermal zone $pick_type: ${c}C (high)")
+            s.advise("CPU temperature is high (${c}C). Check cooling and running processes.")
+        } else {
+            s.ok("Thermal zone $pick_type: ${c}C")
+        }
+    }
+}
+
+pub fn bluetooth_probes() -> Vec<mdoctor.probe.Probe> { [mdoctor.probe.cmd(SP_BLUETOOTH, 45)] }
+
+pub fn bluetooth(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("bluetooth", "Bluetooth Status")
+    let r = a.get(SP_BLUETOOTH)
+    if late(mut s, r, "Bluetooth probe") { return s }
+    let state = mdoctor.text.after(r.out, "State:") ?? ""
+    if state.is_empty() {
+        s.info("Bluetooth information not available.")
+        return s
+    }
+    if state == "On" || state == "Attivo" { s.ok("Bluetooth: On") } else { s.info("Bluetooth: $state") }
+    if mdoctor.text.after(r.out, "Chipset:") is .Some(c) { s.info("Bluetooth chipset: $c") }
+    let devices = connected_devices(r.out)
+    if devices.is_empty() { s.info("No Bluetooth devices connected.") } else {
+        s.info("Connected Bluetooth devices: ${devices.len()}")
+        for d in devices { s.info("  $d") }
+    }
+    s
+}
+
+/// The names under `Connected:`, which are indented ten spaces and end in a colon.
+priv fn connected_devices(profile: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let inside = false
+    for l in profile.lines() {
+        if l.trim() == "Connected:" {
+            inside = true
+        } else if l.trim() == "Not Connected:" {
+            inside = false
+        } else if inside && l.starts_with("          ") && !l.starts_with("           ") && l.trim().ends_with(":") {
+            let t = l.trim()
+            out.push(t[0..t.len() - 1].clone())
+        }
+    }
+    out
+}
+
+pub fn usb_probes() -> Vec<mdoctor.probe.Probe> { [mdoctor.probe.cmd(SP_USB, 45)] }
+
+pub fn usb(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("usb", "USB Devices")
+    let r = a.get(SP_USB)
+    if late(mut s, r, "USB probe") { return s }
+    if r.out.trim().is_empty() {
+        s.info("No USB information available.")
+        return s
+    }
+    let devices: Vec<str> = []
+    for l in r.out.lines() {
+        let t = l.trim()
+        if !t.ends_with(":") || t == "USB:" { continue }
+        let name = t[0..t.len() - 1].clone()
+        if mdoctor.text.has(name, "usb bus") || mdoctor.text.has(name, "bus") && mdoctor.text.has(name, "usb") { continue }
+        if mdoctor.text.has(name, "host controller") || mdoctor.text.has(name, "hub") { continue }
+        devices.push(name)
+    }
+    if devices.is_empty() { s.info("No USB devices connected.") } else {
+        s.ok("Connected USB devices: ${devices.len()}")
+        s.info("Devices: ${std.text.join(devices, ", ")}")
+    }
+    s
+}

@@ -1,0 +1,333 @@
+/// Checks: homebrew, node, python, devtools, git_config, containers, apt, pacman.
+namespace mdoctor.checks
+
+priv const BREW_OUTDATED: str = "env HOMEBREW_NO_AUTO_UPDATE=1 brew outdated"
+priv const NPM_OUTDATED: str = "npm outdated -g --depth=0"
+priv const PIP_OUTDATED: str = "pip3 list --outdated"
+priv const DOCKER_DF: str = "docker system df --format {{.Type}}|{{.Size}}|{{.Reclaimable}}"
+priv const DOCKER_IMAGES: str = "docker images -f dangling=true -q"
+priv const DOCKER_VOLUMES: str = "docker volume ls -f dangling=true -q"
+priv const DOCKER_STOPPED: str = "docker ps -f status=exited -q"
+
+/// Lists up to `n` lines under a heading.
+priv fn sample(mut s: mdoctor.report.Section, heading: str, lines: Vec<str>, n: u64) {
+    s.info(heading)
+    for i in 0..lines.len() {
+        if i == n {
+            s.info("  … and ${lines.len() - n} more")
+            break
+        }
+        s.info("  - ${lines[i].trim()}")
+    }
+}
+
+/// The lines that hold something, after the first `skip`.
+priv fn body(out: str, skip: u64) -> Vec<str> {
+    let all = [l.clone() for l in out.lines() if !l.trim().is_empty()]
+    if all.len() <= skip { [] } else { all.slice(skip, all.len()) }
+}
+
+/// Reports a tool's version line. True when the tool is installed.
+priv fn version(mut s: mdoctor.report.Section, a: mdoctor.probe.Answers, label: str, command: str) -> bool {
+    let r = a.get(command)
+    if !r.started { return false }
+    if late(mut s, r, "$label version probe") { return true }
+    let line = mdoctor.text.first_line(r.out)
+    s.ok("$label: ${if line.is_empty() { "installed (version unknown)" } else { line }}")
+    true
+}
+
+pub fn homebrew_probes() -> Vec<mdoctor.probe.Probe> { [mdoctor.probe.cmd("brew --version", 10), mdoctor.probe.cmd("brew doctor", 60), mdoctor.probe.cmd(BREW_OUTDATED, 60)] }
+
+pub fn homebrew(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("homebrew", "Homebrew")
+    if !version(mut s, a, "Homebrew", "brew --version") {
+        s.warn("Homebrew: not installed.")
+        s.advise("Install Homebrew from https://brew.sh")
+        return s
+    }
+    let doctor = a.get("brew doctor")
+    if !late(mut s, doctor, "brew doctor") {
+        if doctor.ok() { s.ok("brew doctor reports no major issues.") } else {
+            s.warn("brew doctor found issues.")
+            s.advise("Run 'brew doctor' and follow its suggestions.")
+        }
+    }
+    let r = a.get(BREW_OUTDATED)
+    if late(mut s, r, "brew outdated") { return s }
+    let old = body(r.out, 0)
+    if !r.ok() { s.info("Outdated formulae: could not determine") } else if old.is_empty() { s.ok("No outdated Homebrew formulae.") } else {
+        s.warn("${old.len()} outdated Homebrew formula(e) found.")
+        sample(mut s, "Sample outdated formulae:", old, 5)
+        s.advise("Update Homebrew: 'brew update && brew upgrade', then optionally 'brew cleanup -s'.")
+    }
+    s
+}
+
+pub fn node_probes() -> Vec<mdoctor.probe.Probe> { [mdoctor.probe.cmd("node -v", 10), mdoctor.probe.cmd("npm -v", 10), mdoctor.probe.cmd("npm doctor", 30), mdoctor.probe.cmd(NPM_OUTDATED, 30)] }
+
+pub fn node(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("node", "Node.js & npm")
+    let has_node = version(mut s, a, "Node.js", "node -v")
+    if !has_node {
+        s.warn("Node.js not found (node).")
+        s.advise("Install Node.js if you need it, from your package manager or nodejs.org.")
+    }
+    if !version(mut s, a, "npm", "npm -v") {
+        s.warn("npm not found.")
+        if has_node { s.advise("npm is missing but Node is installed: reinstall Node.js or put npm on PATH.") }
+        return s
+    }
+    let doctor = a.get("npm doctor")
+    if !late(mut s, doctor, "npm doctor") {
+        if doctor.ok() { s.ok("npm doctor passed.") } else {
+            s.warn("npm doctor reported issues.")
+            s.advise("Run 'npm doctor' and fix what it reports (permissions, PATH, etc.).")
+        }
+    }
+    let r = a.get(NPM_OUTDATED)
+    if late(mut s, r, "npm outdated") { return s }
+    let old = body(r.out, 1)
+    if old.is_empty() { s.ok("No outdated global npm packages (or none installed).") } else {
+        s.warn("${old.len()} outdated global npm package(s).")
+        sample(mut s, "Sample outdated global npm packages:", [mdoctor.text.words(l)[0].clone() for l in old], 5)
+        s.advise("Update global npm packages: 'npm outdated -g', then 'npm update -g'.")
+    }
+    s
+}
+
+pub fn python_probes() -> Vec<mdoctor.probe.Probe> {
+    [mdoctor.probe.cmd("python3 --version", 10), mdoctor.probe.cmd("pip3 --version", 10), mdoctor.probe.cmd("pip3 check", 30), mdoctor.probe.cmd(PIP_OUTDATED, 30)]
+}
+
+pub fn python(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("python", "Python & pip")
+    let has_python = version(mut s, a, "Python3", "python3 --version")
+    if !has_python {
+        s.warn("python3 not found.")
+        s.advise("Install Python 3 if you need it, from your package manager or python.org.")
+    }
+    if !version(mut s, a, "pip3", "pip3 --version") {
+        s.warn("pip3 not found.")
+        if has_python { s.advise("Install pip3 for Python 3 (e.g., 'python3 -m ensurepip --upgrade').") }
+        return s
+    }
+    let check = a.get("pip3 check")
+    if !late(mut s, check, "pip3 check") {
+        if check.ok() { s.ok("pip3 check passed (no dependency issues in the current environment).") } else {
+            s.warn("pip3 check reported issues.")
+            s.advise("Run 'pip3 check' and resolve the version conflicts it lists.")
+        }
+    }
+    let r = a.get(PIP_OUTDATED)
+    if late(mut s, r, "pip3 list --outdated") { return s }
+    let old = body(r.out, 2)
+    if !r.ok() { s.info("Outdated pip3 packages: could not determine") } else if old.is_empty() { s.ok("No outdated pip3 packages in the current environment.") } else {
+        s.warn("${old.len()} outdated pip3 package(s) in the current environment.")
+        sample(mut s, "Sample outdated Python packages:", [mdoctor.text.words(l)[0].clone() for l in old], 5)
+        s.advise("Update Python packages with 'pip3 install --upgrade <package>'. Prefer a virtual environment per project.")
+    }
+    s
+}
+
+pub fn devtools_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
+    let v = [mdoctor.probe.cmd("git --version", 10), mdoctor.probe.cmd("docker info", 10)]
+    if h.mac() { v.push(mdoctor.probe.cmd("xcode-select -p", 10)) } else {
+        v.push(mdoctor.probe.cmd("cc --version", 10))
+        v.push(mdoctor.probe.cmd("make --version", 10))
+    }
+    v
+}
+
+priv fn install_git(h: mdoctor.host.Host) -> str {
+    match h.os {
+        .MacOs => "Install Git: xcode-select --install",
+        .Debian => "Install Git: sudo apt install git",
+        .Arch => "Install Git: sudo pacman -S git",
+        .OtherLinux => "Install Git with your distribution's package manager.",
+    }
+}
+
+pub fn devtools(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("devtools", "Developer Tools, Git & Docker")
+    if h.mac() {
+        let x = a.get("xcode-select -p")
+        if x.ok() { s.ok("Xcode Command Line Tools installed: ${x.out.trim()}") } else if !late(mut s, x, "Xcode CLT probe") {
+            s.warn("Xcode Command Line Tools not found.")
+            s.advise("Install Xcode Command Line Tools: run 'xcode-select --install'.")
+        }
+    } else {
+        if !version(mut s, a, "C compiler", "cc --version") {
+            s.info("No C compiler found.")
+            s.advise(if h.os == mdoctor.host.Os.Arch { "Install build tools: sudo pacman -S base-devel" } else { "Install build tools: sudo apt install build-essential" })
+        }
+        let _ = version(mut s, a, "Make", "make --version")
+    }
+    if !version(mut s, a, "Git", "git --version") {
+        s.warn("Git not found.")
+        s.advise(install_git(h))
+    }
+    let d = a.get("docker info")
+    if !d.started { s.info("Docker not installed (skipping).") } else if !late(mut s, d, "docker info") {
+        if d.ok() { s.ok("Docker is installed and the daemon is reachable.") } else { s.info("Docker CLI found; see the containers check.") }
+    }
+    s
+}
+
+pub fn git_config_probes() -> Vec<mdoctor.probe.Probe> {
+    [
+        mdoctor.probe.cmd("git --version", 10), mdoctor.probe.cmd("git config --global user.name", 10), mdoctor.probe.cmd("git config --global user.email", 10),
+        mdoctor.probe.cmd("git config --global credential.helper", 10), mdoctor.probe.cmd("ssh-add -l", 10),
+    ]
+}
+
+pub fn git_config(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section needs { std.sys.Fs } {
+    let s = mdoctor.report.Section.new("git_config", "Git & SSH Configuration")
+    if !version(mut s, a, "Git", "git --version") {
+        s.warn("Git is not installed.")
+        s.advise(install_git(h))
+        return s
+    }
+    for p in [("user.name", "Your Name"), ("user.email", "you@example.com")] {
+        let v = a.text("git config --global ${p.0}")
+        if v.is_empty() {
+            s.warn("Git ${p.0} is not set globally.")
+            s.advise("Set it: git config --global ${p.0} '${p.1}'")
+        } else {
+            s.ok("Git ${p.0}: $v")
+        }
+    }
+    let helper = a.text("git config --global credential.helper")
+    s.info("Git credential helper: ${if helper.is_empty() { "not configured" } else { helper }}")
+    ssh_keys(mut s, h)
+    let agent = a.get("ssh-add -l")
+    if !late(mut s, agent, "SSH agent probe") {
+        if agent.ok() { s.ok("SSH agent: ${mdoctor.text.count_lines(agent.out)} key(s) loaded") } else if agent.code == 1 { s.info("SSH agent: running, no keys loaded") } else { s.info("SSH agent: not running") }
+    }
+    s
+}
+
+priv fn ssh_keys(mut s: mdoctor.report.Section, h: mdoctor.host.Host) needs { std.sys.Fs } {
+    let dir = "${h.home}/.ssh"
+    let n: u64 = 0
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !e.name.starts_with("id_") || e.name.ends_with(".pub") { continue }
+        let .Some(st) = (try std.sys.Fs.stat("$dir/${e.name}")).ok() else { continue }
+        if !(st.kind is .File) { continue }
+        n += 1
+        // The read, write and execute bits of group and others must all be off.
+        if st.mode.to_u64() % 64 == 0 { s.ok("SSH key ${e.name}: private to you") } else {
+            s.warn("SSH key ${e.name}: other users have access to it")
+            s.advise("Fix SSH key permissions: chmod 600 $dir/${e.name}")
+        }
+    }
+    if n == 0 { s.info("No SSH private keys found in ~/.ssh") } else { s.ok("SSH keys found: $n") }
+}
+
+pub fn containers_probes() -> Vec<mdoctor.probe.Probe> {
+    [
+        mdoctor.probe.cmd("docker --version", 10), mdoctor.probe.cmd("docker info", 10), mdoctor.probe.cmd(DOCKER_DF, 20), mdoctor.probe.cmd(DOCKER_IMAGES, 10),
+        mdoctor.probe.cmd(DOCKER_VOLUMES, 10), mdoctor.probe.cmd(DOCKER_STOPPED, 10),
+    ]
+}
+
+pub fn containers(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("containers", "Docker & Containers")
+    if !a.get("docker --version").started {
+        s.info("Docker is not installed. Skipping container checks.")
+        return s
+    }
+    s.info(mdoctor.text.first_line(a.text("docker --version")))
+    let up = a.get("docker info")
+    if late(mut s, up, "docker info") { return s }
+    if !up.ok() {
+        s.warn("Docker is installed but the daemon is not running.")
+        s.advise(if h.mac() { "Start Docker Desktop: open -a Docker" } else { "Start the Docker daemon: sudo systemctl start docker" })
+        return s
+    }
+    s.ok("Docker daemon is running.")
+    for l in a.text(DOCKER_DF).lines() {
+        let f = l.split("|")
+        if f.len() == 3 { s.info("  ${f[0]}: ${f[1]} (reclaimable ${f[2]})") }
+    }
+    dangling(mut s, a.get(DOCKER_IMAGES), "images", "docker image prune")
+    dangling(mut s, a.get(DOCKER_VOLUMES), "volumes", "docker volume prune")
+    let stopped = mdoctor.text.count_lines(a.text(DOCKER_STOPPED))
+    if stopped > 0 { s.info("Stopped Docker containers: $stopped") } else if a.get(DOCKER_STOPPED).ok() { s.ok("No stopped containers.") }
+    s
+}
+
+priv fn dangling(mut s: mdoctor.report.Section, r: mdoctor.probe.Reply, what: str, command: str) {
+    if !r.ok() { return }
+    let n = mdoctor.text.count_lines(r.out)
+    if n > 0 {
+        s.warn("Dangling Docker $what: $n")
+        s.advise("Clean dangling Docker $what: $command")
+    } else {
+        s.ok("No dangling Docker $what.")
+    }
+}
+
+pub fn apt_probes() -> Vec<mdoctor.probe.Probe> {
+    [
+        mdoctor.probe.cmd("dpkg -l", 30), mdoctor.probe.cmd("apt-mark showhold", 60), mdoctor.probe.cmd("dpkg --audit", 60),
+        mdoctor.probe.cmd("du -sk /var/cache/apt/archives", 30), mdoctor.probe.cmd("apt-get -s autoremove", 60),
+    ]
+}
+
+/// Reports a package cache over 512 MB.
+priv fn package_cache(mut s: mdoctor.report.Section, r: mdoctor.probe.Reply, command: str) {
+    let rows = du_rows(r.out)
+    if rows.is_empty() || rows[0].kb <= 524_288 { return }
+    s.info("Package cache size: ${mdoctor.text.size(rows[0].kb)}")
+    s.advise("Clean the package cache: $command")
+}
+
+pub fn apt(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("apt", "APT Package Manager")
+    let list = a.text("dpkg -l")
+    s.info("Installed packages: ${mdoctor.text.count_prefix(list, "ii")}")
+    let held = mdoctor.text.count_lines(a.text("apt-mark showhold"))
+    if held > 0 { s.info("Held-back packages: $held") }
+    let audit = a.get("dpkg --audit")
+    if !late(mut s, audit, "dpkg --audit") {
+        if audit.out.trim().is_empty() { s.ok("No broken packages.") } else {
+            s.warn("Broken packages detected")
+            s.advise("Fix broken packages: sudo dpkg --configure -a && sudo apt --fix-broken install")
+        }
+    }
+    let residual = mdoctor.text.count_prefix(list, "rc")
+    if residual > 5 { s.info("Packages with residual configs: $residual") }
+    package_cache(mut s, a.get("du -sk /var/cache/apt/archives"), "sudo apt clean")
+    let unused = mdoctor.text.count_prefix(a.text("apt-get -s autoremove"), "Remv")
+    if unused > 0 {
+        s.info("Auto-removable packages: $unused")
+        s.advise("Remove unused packages: sudo apt autoremove")
+    }
+    s
+}
+
+priv const PACNEW: str = "find /etc ( -name *.pacnew -o -name *.pacsave )"
+
+pub fn pacman_probes() -> Vec<mdoctor.probe.Probe> {
+    [mdoctor.probe.cmd("pacman -Q", 60), mdoctor.probe.cmd("pacman -Qtdq", 10), mdoctor.probe.cmd("du -sk /var/cache/pacman/pkg", 30), mdoctor.probe.cmd(PACNEW, 10)]
+}
+
+pub fn pacman(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("pacman", "Pacman Package Manager")
+    s.info("Installed packages: ${mdoctor.text.count_lines(a.text("pacman -Q"))}")
+    let orphans = mdoctor.text.count_lines(a.text("pacman -Qtdq"))
+    if orphans > 0 {
+        s.info("Orphan packages: $orphans")
+        s.advise("Review orphan packages with 'pacman -Qtdq', then remove them with 'sudo pacman -Rns'.")
+    } else {
+        s.ok("No orphan packages.")
+    }
+    package_cache(mut s, a.get("du -sk /var/cache/pacman/pkg"), "sudo paccache -r")
+    let unmerged = mdoctor.text.count_lines(a.get(PACNEW).out)
+    if unmerged > 0 {
+        s.warn("$unmerged unmerged .pacnew/.pacsave file(s) under /etc")
+        s.advise("Review unmerged configs with 'pacdiff' (pacman-contrib) and merge them.")
+    }
+    s
+}

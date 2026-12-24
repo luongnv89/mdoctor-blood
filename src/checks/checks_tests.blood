@@ -1,0 +1,282 @@
+namespace mdoctor.checks
+
+priv fn mac() -> mdoctor.host.Host { mdoctor.host.Host { os: .MacOs, name: "", home: "/Users/ada" } }
+
+priv fn debian() -> mdoctor.host.Host { mdoctor.host.Host { os: .Debian, name: "Debian GNU/Linux 13", home: "/home/ada" } }
+
+priv fn arch() -> mdoctor.host.Host { mdoctor.host.Host { os: .Arch, name: "Arch Linux", home: "/home/ada" } }
+
+priv const MEMINFO: str = "MemTotal:       16000000 kB\nMemFree:         1000000 kB\nMemAvailable:    8000000 kB\nSwapTotal:       2000000 kB\nSwapFree:        1500000 kB\n"
+
+test "every registered check has a report, and commands its report can find" {
+    provide { std.sys.MemFs } {
+        for h in [mac(), debian(), arch()] {
+            for m in mdoctor.registry.of_kind(mdoctor.registry.modules(h.os), .Check) {
+                let s = report(m.name, h, mdoctor.probe.Answers.new())
+                assert s is .Some(_)
+                assert (s ?? mdoctor.report.Section.new("", "")).module == m.name
+                for p in probes(m.name, h) {
+                    assert !p.argv.is_empty() && p.secs > 0
+                }
+            }
+        }
+        assert report("nope", mac(), mdoctor.probe.Answers.new()) is .None
+    }
+}
+
+test "battery on a Mac" {
+    provide { std.sys.MemFs } {
+        let a = mdoctor.probe.Answers.new()
+        a.say(SP_POWER, "Power:\n    Battery Information:\n      Health Information:\n          Cycle Count: 1204\n          Condition: Service Recommended\n")
+        a.say(IOREG, "  \"AppleRawMaxCapacity\" = 6000\n  \"DesignCapacity\" = 8000\n")
+        a.say(PMSET, "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t87%; charging; 0:40 remaining present: true\n")
+        let s = battery(mac(), a)
+        assert s.has(.Fail, "Service Recommended")
+        assert s.has(.Warn, "1204")
+        assert s.has(.Warn, "75%")
+        assert s.has(.Info, "Power source: AC Power")
+        assert s.has(.Info, "Battery: 87% (charging)")
+        assert s.actions.len() == 3
+    }
+}
+
+test "a slow probe is reported as slow, not as a fault" {
+    provide { std.sys.MemFs } {
+        let a = mdoctor.probe.Answers.new()
+        a.say_timeout(SP_POWER)
+        let s = battery(mac(), a)
+        assert s.has(.Info, "timed out") && s.count(.Warn) == 0 && s.count(.Fail) == 0
+    }
+}
+
+test "battery on Linux" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/class/power_supply/BAT0")?
+        for f in [("type", "Battery"), ("present", "1"), ("capacity", "55"), ("status", "Discharging"), ("energy_full", "40000"), ("energy_full_design", "50000"), ("cycle_count", "12")] {
+            std.sys.write_text("/sys/class/power_supply/BAT0/${f.0}", "${f.1}\n")?
+        }
+        let s = battery(debian(), mdoctor.probe.Answers.new())
+        assert s.has(.Info, "BAT0: 55% (Discharging)")
+        assert s.has(.Ok, "Battery health: 80%")
+        assert s.has(.Ok, "cycle count: 12")
+    }
+}
+
+test "Bluetooth lists connected devices only" {
+    let a = mdoctor.probe.Answers.new()
+    a.say(SP_BLUETOOTH, "Bluetooth:\n\n      Bluetooth Controller:\n          State: On\n          Chipset: BCM_0000\n      Connected:\n          Keyboard:\n              Minor Type: Keyboard\n      Not Connected:\n          Old Mouse:\n              Minor Type: Mouse\n")
+    let s = bluetooth(a)
+    assert s.has(.Ok, "Bluetooth: On")
+    assert s.has(.Info, "devices: 1")
+    assert s.has(.Info, "  Keyboard")
+    assert !s.has(.Info, "Old Mouse")
+}
+
+test "disk thresholds" {
+    for c in [(79u64, mdoctor.report.Level.Ok), (80u64, mdoctor.report.Level.Warn), (89u64, mdoctor.report.Level.Warn), (90u64, mdoctor.report.Level.Fail)] {
+        let a = mdoctor.probe.Answers.new()
+        a.say("df -Pk /", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000000 900000 100000 ${c.0}% /\n")
+        let s = disk(debian(), a)
+        assert s.count(c.1) == 1
+    }
+    assert disk(debian(), mdoctor.probe.Answers.new()).has(.Warn, "could not determine")
+}
+
+test "uptime in both styles" {
+    assert uptime(" 2:09  up 6 days,  8:11, 3 users, load averages: 4.1 3.3 2.6") == "6 days, 8:11"
+    assert uptime(" 02:09:59 up 1:02,  1 user,  load average: 0.00, 0.01, 0.05") == "1:02"
+}
+
+test "memory used on a Mac" {
+    let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:      100.\nPages active:    1000.\nPages inactive:  500.\nPages wired down: 500.\n"
+    assert mac_used_kb(vm, 16384) == .Some(32000)
+    assert mac_used_kb("", 16384) is .None
+}
+
+test "updates on every system" {
+    let a = mdoctor.probe.Answers.new()
+    a.put(SOFTWAREUPDATE, mdoctor.probe.Reply { started: true, code: 0, err: "No new software available.\n" })
+    assert updates(mac(), a).has(.Ok, "No macOS software updates")
+    let b = mdoctor.probe.Answers.new()
+    b.say(SOFTWAREUPDATE, "Software Update found the following:\n* Label: macOS 27.4\n\tTitle: macOS 27.4\n")
+    assert updates(mac(), b).has(.Warn, "available: 1")
+    let c = mdoctor.probe.Answers.new()
+    c.say("apt list --upgradable", "Listing...\nvim/stable 2 amd64 [upgradable from: 1]\n")
+    c.say("apt-get -s upgrade", "Inst vim [1] (2 Debian-Security:13/stable-security [amd64])\n")
+    let s = updates(debian(), c)
+    assert s.has(.Warn, "1 package update(s)") && s.has(.Warn, "1 security")
+    assert updates(arch(), mdoctor.probe.Answers.new()).has(.Ok, "up to date")
+}
+
+test "security on a Mac" {
+    let a = mdoctor.probe.Answers.new()
+    a.say(FIREWALL, "Firewall is disabled. (State = 0)")
+    a.say("fdesetup status", "FileVault is On.")
+    a.say("csrutil status", "System Integrity Protection status: disabled.")
+    a.say("spctl --status", "assessments enabled")
+    a.say(AUTO_LOGIN, "ada")
+    let s = security(mac(), a)
+    assert s.has(.Warn, "Firewall: disabled")
+    assert s.has(.Ok, "FileVault")
+    assert s.has(.Fail, "SIP")
+    assert s.has(.Ok, "Gatekeeper")
+    assert s.has(.Warn, "Automatic login enabled for user: ada")
+}
+
+test "security on Debian" {
+    let a = mdoctor.probe.Answers.new()
+    a.say("ufw status", "Status: inactive")
+    a.say("lsblk -no TYPE", "disk\npart\ncrypt\n")
+    a.say_code("systemctl is-active ssh sshd", 3, "inactive\ninactive\n")
+    a.say("dpkg -l", "ii  unattended-upgrades  2.12  all  automatic\n")
+    a.say("ss -tln", "State Recv-Q\nLISTEN 0 1\nLISTEN 0 2\n")
+    let s = security(debian(), a)
+    assert s.has(.Warn, "ufw): inactive")
+    assert s.has(.Ok, "LUKS): 1")
+    assert s.has(.Ok, "SSH server: not running")
+    assert s.has(.Ok, "Unattended upgrades")
+    assert s.has(.Info, "TCP sockets: 2")
+}
+
+test "startup on Linux" {
+    provide { std.sys.MemFs } {
+        let a = mdoctor.probe.Answers.new()
+        a.say(UNITS, "a.service enabled\nb.service enabled\n")
+        a.say(FAILED_UNITS, "x.service loaded failed failed X\n")
+        let s = startup(debian(), a)
+        assert s.has(.Info, "Enabled systemd services: 2")
+        assert s.has(.Warn, "Failed systemd services: 1")
+    }
+}
+
+test "network finds the interface, then its address" {
+    let a = mdoctor.probe.Answers.new()
+    a.say("route -n get default", "   route to: default\n  interface: en0\n")
+    let next = network_follow_up(mac(), a)
+    assert next.len() == 1 && next[0].key() == "ipconfig getifaddr en0"
+    a.say("ipconfig getifaddr en0", "192.0.2.7\n")
+    a.put(NSLOOKUP, mdoctor.probe.Reply { started: true, code: 0, ms: 900 })
+    a.say_code("ping -c 1 -W 1000 1.1.1.1", 2, "")
+    let s = network(mac(), a)
+    assert s.has(.Info, "192.0.2.7")
+    assert s.has(.Warn, "900ms")
+    assert s.has(.Warn, "Cannot reach 1.1.1.1")
+    let b = mdoctor.probe.Answers.new()
+    b.say("ip route show default", "default via 192.0.2.1 dev wlan0 proto dhcp\n")
+    assert interface(debian(), b) == "wlan0"
+}
+
+test "performance on a Mac and on Linux" {
+    let a = mdoctor.probe.Answers.new()
+    a.say("ps -arcwwxo pid,%cpu,comm", "  PID  %CPU COMM\n   12  93.6 Some App Helper\n")
+    a.say(PS_ZOMBIES, "  PID  PPID STAT COMM\n    1     0 Ss   launchd\n   77    12 Z    dead\n")
+    a.say("sysctl -n vm.loadavg", "{ 11.50 3.00 2.00 }")
+    a.say("sysctl -n hw.logicalcpu", "10")
+    a.say("sysctl -n kern.memorystatus_vm_pressure_level", "4")
+    let s = performance(mac(), a)
+    assert s.has(.Info, "PID 12: 93.6% — Some App Helper")
+    assert s.has(.Warn, "Zombie processes: 1")
+    assert s.has(.Warn, "Load average (11.50) exceeds")
+    assert s.has(.Fail, "critical")
+    let b = mdoctor.probe.Answers.new()
+    b.say("cat /proc/meminfo", MEMINFO)
+    b.say("cat /proc/loadavg", "0.10 0.20 0.30 1/200 999")
+    b.say("nproc", "4")
+    let t = performance(debian(), b)
+    assert t.has(.Ok, "50% available")
+    assert t.has(.Ok, "Load average (0.10)")
+    assert t.has(.Info, "Swap: 488.28 MB used / 1.90 GB total")
+}
+
+test "mdoctor's own probes are neither zombies nor top processes" {
+    let h = mac()
+    h.pid = 500
+    let a = mdoctor.probe.Answers.new()
+    a.say(PS_ZOMBIES, "  PID  PPID STAT COMM\n  500     9 S+   mdoctor\n  501   500 Z+   (ps)\n  502   500 R+   du\n")
+    a.say("ps -arcwwxo pid,%cpu,comm", "  PID  %CPU COMM\n  502  99.0 du\n  500  50.0 mdoctor\n    7   1.0 Finder\n")
+    let s = performance(h, a)
+    assert s.has(.Ok, "No zombie processes")
+    assert s.has(.Info, "Finder")
+    assert !s.has(.Info, "PID 502") && !s.has(.Info, "PID 500")
+}
+
+test "storage reports a folder once and lists what is in it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Users/ada/.ollama")?
+        for d in ["uv", "x", "huge"] { std.sys.Fs.make_dir_all("/Users/ada/.cache/$d")? }
+        std.sys.Fs.make_dir_all("/Users/ada/code/app/node_modules")?
+        let a = mdoctor.probe.Answers.new()
+        a.say_code("du -sk /Users/ada/.cache/uv", 1, "2097152\t/Users/ada/.cache/uv\n")
+        a.say("du -sk /Users/ada/.cache/x", "10\t/Users/ada/.cache/x\n")
+        a.say_timeout("du -sk /Users/ada/.cache/huge")
+        a.say("du -sk /Users/ada/.ollama", "204800\t/Users/ada/.ollama\n")
+        let find = storage_probes(mac()).fold("", { acc, p => if p.argv[0] == "find" { p.key() } else { acc.clone() } })
+        a.say(find, "/Users/ada/code/app/node_modules\n")
+        let next = storage_follow_up(mac(), a)
+        assert next.len() == 1
+        a.say(next[0].key(), "1048576\t/Users/ada/code/app/node_modules\n")
+        let s = storage(mac(), a)
+        assert s.has(.Warn, "~/.cache: 2.00 GB")
+        assert s.has(.Info, "uv: 2.00 GB")
+        assert s.has(.Info, "too large to measure in time: huge")
+        assert s.has(.Info, "~/.ollama: 200.00 MB")
+        assert s.has(.Warn, "node_modules (1 found")
+        assert s.count(.Warn) == 2
+        assert s.actions.len() == 1
+    }
+}
+
+test "outdated packages skip the table header" {
+    let a = mdoctor.probe.Answers.new()
+    a.say("npm -v", "11.0.0")
+    a.say("npm doctor", "ok")
+    a.say_code(NPM_OUTDATED, 1, "Package  Current  Wanted  Latest\nfoo  1  2  2\nbar  1  2  2\n")
+    assert node(a).has(.Warn, "2 outdated global")
+    a.say("pip3 --version", "pip 26")
+    a.say("pip3 check", "")
+    a.say(PIP_OUTDATED, "Package Version Latest Type\n------- ------- ------ -----\nidna 1 2 wheel\n")
+    assert python(a).has(.Warn, "1 outdated pip3")
+}
+
+test "containers with Docker missing, stopped and running" {
+    let a = mdoctor.probe.Answers.new()
+    assert containers(mac(), a).has(.Info, "not installed")
+    a.say("docker --version", "Docker version 29")
+    a.say_code("docker info", 1, "")
+    assert containers(mac(), a).has(.Warn, "daemon is not running")
+    a.say("docker info", "Server:")
+    a.say(DOCKER_VOLUMES, "a\nb\n")
+    a.say(DOCKER_DF, "Images|7GB|1GB (14%)\n")
+    let s = containers(mac(), a)
+    assert s.has(.Warn, "volumes: 2")
+    assert s.has(.Info, "Images: 7GB (reclaimable 1GB (14%))")
+}
+
+test "missing sourced files, but not guarded ones" {
+    let rc = "source ~/.a\n. \"$$HOME/.b\"\nif [ -f ~/.c ]; then\n  source ~/.c\nfi\nif true; then x; fi\nsource $${ZDOTDIR}/d\n# source ~/.e\nsource /abs\n[ -f ~/.g ] && source ~/.g\n"
+    assert sourced(rc, "/Users/ada") == ["/Users/ada/.a", "/Users/ada/.b", "/abs"]
+}
+
+test "crash reports are counted by app" {
+    assert crashed_app("/x/Safari-2026-01-02-101112.ips") == "Safari"
+    assert crashed_app("/x/plain.crash") == "plain.crash"
+    let a = mdoctor.probe.Answers.new()
+    a.say(crashes("/Users/ada/Library/Logs/DiagnosticReports").key(), "/x/A-1.ips\n/x/B-1.ips\n/x/A-2.ips\n")
+    let s = apps(mac(), a)
+    assert s.has(.Info, "(7 days): 3")
+    assert s.has(.Info, "A: 2 crash(es)")
+}
+
+test "package managers" {
+    let a = mdoctor.probe.Answers.new()
+    a.say("dpkg -l", "ii  a 1\nii  b 1\nrc  c 1\n")
+    a.say("dpkg --audit", "The following packages are broken\n")
+    a.say("du -sk /var/cache/apt/archives", "1048576\t/var/cache/apt/archives\n")
+    let s = apt(a)
+    assert s.has(.Info, "Installed packages: 2") && s.has(.Warn, "Broken") && s.has(.Info, "1.00 GB")
+    let b = mdoctor.probe.Answers.new()
+    b.say("pacman -Q", "a 1\nb 1\n")
+    b.say("pacman -Qtdq", "b\n")
+    let t = pacman(b)
+    assert t.has(.Info, "Installed packages: 2") && t.has(.Info, "Orphan packages: 1")
+}

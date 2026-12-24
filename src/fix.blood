@@ -1,0 +1,17 @@
+/// The commands that fix common problems. They are printed, never run.
+namespace mdoctor.fix
+
+/// The commands for `target`, in order. Empty when there are none.
+pub fn commands(target: str, h: mdoctor.host.Host) -> Vec<str> {
+    match target {
+        "dns" => if h.mac() { ["sudo dscacheutil -flushcache", "sudo killall -HUP mDNSResponder"] } else { ["sudo resolvectl flush-caches"] },
+        "homebrew" => ["brew update", "brew upgrade", "brew cleanup -s", "brew autoremove", "brew doctor"],
+        "spotlight" => ["sudo mdutil -a -i off", "sudo mdutil -E /", "sudo mdutil -a -i on"],
+        "bluetooth" => ["sudo pkill -HUP bluetoothd"],
+        "audio" => ["sudo killall coreaudiod"],
+        "timemachine" => ["tmutil destinationinfo", "sudo tmutil verifychecksums /"],
+        "apt" => ["sudo apt-get update", "sudo dpkg --configure -a", "sudo apt-get --fix-broken install", "sudo apt-get upgrade", "sudo apt-get autoremove"],
+        "pacman" => ["sudo pacman -Sy --needed archlinux-keyring", "sudo pacman -Syu"],
+        _ => [],
+    }
+}

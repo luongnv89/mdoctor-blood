@@ -1,0 +1,291 @@
+/// Plans what `mdoctor clean` may delete. Planning only reads; `mdoctor.safety` does the deleting.
+namespace mdoctor.clean
+
+/// One file or folder to delete.
+pub struct Target {
+    pub module: str
+    pub path: str
+}
+
+pub struct Plan {
+    pub targets: Vec<Target>
+    /// What was left alone, and why.
+    pub skipped: Vec<(str, str)>
+    /// Lines to show the reader, such as the large files in Downloads.
+    pub notes: Vec<str>
+}
+
+pub fn Plan.new() -> Plan { Plan { targets: [], skipped: [], notes: [] } }
+
+/// What planning needs to know about the machine right now.
+pub struct Context {
+    pub host: mdoctor.host.Host
+    /// Names of the running programs. `.None` when they could not be listed.
+    pub running: Option<Vec<str>>
+    pub has_brew: bool
+    pub now_ns: i64
+    /// Replaces each module's own age limit.
+    pub days: Option<u64>
+}
+
+priv const DAY_NS: i64 = 86_400_000_000_000
+/// A file in Downloads this large is worth a line: 500 MB.
+priv const LARGE_BYTES: u64 = 524_288_000
+
+/// Lists the running programs.
+pub fn ps_command(h: mdoctor.host.Host) -> str { if h.mac() { "ps -axco comm" } else { "ps -eo comm" } }
+
+/// The program names in the output of `ps`.
+pub fn running_from(r: mdoctor.probe.Reply) -> Option<Vec<str>> {
+    if !r.ok() { return .None }
+    let names = [l.trim() for l in r.out.lines() if !l.trim().is_empty()]
+    if names.len() < 2 { return .None }
+    .Some(names)
+}
+
+/// Whether a program called `name` runs. An unknown answer counts as yes, so nothing in use is deleted.
+priv fn runs(c: Context, name: str) -> bool {
+    match c.running {
+        .None => true,
+        .Some(names) => {
+            // Linux cuts names to 15 characters.
+            let cut = name.len() > 15 && !c.host.mac()
+            let want = if cut { std.text.from_utf8_lossy(std.bytes.of_str(name)[0..15]) } else { name.clone() }
+            names.any { n => std.text.eq_ignore_ascii_case(n, want) }
+        },
+    }
+}
+
+/// A browser, the cache folder it writes to and the programs that use it.
+priv struct Browser {
+    label: str
+    dir: str
+    programs: Vec<str>
+}
+
+priv fn browsers(h: mdoctor.host.Host) -> Vec<Browser> {
+    if h.mac() {
+        return [
+            Browser { label: "Chrome", dir: "${h.home}/Library/Caches/Google/Chrome", programs: ["Google Chrome"] },
+            Browser { label: "Safari", dir: "${h.home}/Library/Caches/com.apple.Safari", programs: ["Safari"] },
+            Browser { label: "Firefox", dir: "${h.home}/Library/Caches/Firefox", programs: ["firefox"] },
+        ]
+    }
+    [
+        Browser { label: "Chrome", dir: "${h.home}/.cache/google-chrome", programs: ["chrome"] },
+        Browser { label: "Chromium", dir: "${h.home}/.cache/chromium", programs: ["chromium", "chromium-browse"] },
+        Browser { label: "Firefox", dir: "${h.home}/.cache/mozilla/firefox", programs: ["firefox", "firefox-esr"] },
+    ]
+}
+
+/// Package caches that tools fill again when they need them.
+priv fn dev_dirs(h: mdoctor.host.Host) -> Vec<str> {
+    let v: Vec<str> = [
+        ".npm", ".yarn/cache", ".cache/yarn", ".local/share/pnpm/store", ".cache/pip", "miniconda3/pkgs", "anaconda3/pkgs",
+        ".m2/repository", ".gradle/caches", "go/pkg/mod/cache", ".cargo/registry/cache", ".cache/uv", ".cache/pre-commit",
+        ".cache/puppeteer",
+    ]
+    if h.mac() {
+        for d in ["Library/Caches/npm", "Library/Caches/Yarn", "Library/pnpm/store", "Library/Caches/pip", "Library/Caches/CocoaPods"] { v.push(d.clone()) }
+    }
+    v
+}
+
+/// What is in `dir`. A folder that isn't there is empty; one that can't be read becomes a skip.
+priv fn entries(dir: str, mut p: Plan) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => [],
+        std.sys.IoError { kind, .. } => {
+            p.skipped.push((dir.clone(), "can't be read (${kind.message()})"))
+            []
+        },
+    }
+}
+
+/// Everything directly in `dir`.
+priv fn children(module: str, dir: str, mut p: Plan) needs { std.sys.Fs } {
+    for e in entries(dir, mut p) { p.targets.push(Target { module: module.clone(), path: "$dir/${e.name}" }) }
+}
+
+/// Whether `path` was last changed more than `days` whole days ago.
+priv fn older(c: Context, path: str, days: u64) -> bool needs { std.sys.Fs } {
+    let .Some(st) = (try std.sys.Fs.lstat(path)).ok() else { return false }
+    st.modified.ns < c.now_ns && (c.now_ns - st.modified.ns) / DAY_NS > days.to_i64()
+}
+
+/// The folders directly in `dir` older than `days`.
+priv fn old_dirs(module: str, dir: str, days: u64, c: Context, mut p: Plan) needs { std.sys.Fs } {
+    for e in entries(dir, mut p) {
+        let path = "$dir/${e.name}"
+        if e.kind is .Dir && older(c, path, days) { p.targets.push(Target { module: module.clone(), path }) }
+    }
+}
+
+/// Every regular file under `dir`, except in the folder `leave`. Links are not followed.
+priv fn files_under(dir: str, leave: str, mut p: Plan) -> Vec<str> needs { std.sys.Fs } {
+    let todo: Vec<str> = [dir.clone()]
+    let found: Vec<str> = []
+    while todo.try_pop() is .Some(d) {
+        for e in entries(d, mut p) {
+            let path = "$d/${e.name}"
+            if e.kind is .Dir && path != leave { todo.push(path) } else if e.kind is .File { found.push(path) }
+        }
+    }
+    found
+}
+
+/// Adds what `module` would delete to `p`.
+pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
+    let home = c.host.home.clone()
+    if home.is_empty() { return }
+    let mac = c.host.mac()
+    match module {
+        "trash" => if mac { children(module, "$home/.Trash", mut p) } else {
+            children(module, "$home/.local/share/Trash/files", mut p)
+            children(module, "$home/.local/share/Trash/info", mut p)
+        },
+        "caches" => caches(c, mut p),
+        "logs" => {
+            let dir = if mac { "$home/Library/Logs" } else { "$home/.local/share/mdoctor" }
+            for f in files_under(dir, "$dir/DiagnosticReports", mut p) {
+                if older(c, f, c.days ?? 7) { p.targets.push(Target { module: "logs", path: f.clone() }) }
+            }
+        },
+        "crash_reports" => {
+            let dir = if mac { "$home/Library/Logs/DiagnosticReports" } else { "$home/.local/share/apport" }
+            for f in files_under(dir, "", mut p) {
+                let report = f.ends_with(".crash") || f.ends_with(".ips") || f.ends_with(".diag")
+                if report && older(c, f, c.days ?? 30) { p.targets.push(Target { module: "crash_reports", path: f.clone() }) }
+            }
+        },
+        "downloads" => downloads(c, mut p),
+        "ios_backups" => old_dirs(module, "$home/Library/Application Support/MobileSync/Backup", c.days ?? 90, c, mut p),
+        "browser" => for b in browsers(c.host) {
+            if in_use(c, b) is .Some(name) {
+                if std.sys.Fs.exists(b.dir) ?? false { p.skipped.push((b.dir.clone(), name)) }
+            } else { children(module, b.dir, mut p) }
+        },
+        "xcode" => {
+            children(module, "$home/Library/Developer/Xcode/DerivedData", mut p)
+            old_dirs(module, "$home/Library/Developer/Xcode/Archives", c.days ?? 30, c, mut p)
+            children(module, "$home/Library/Developer/CoreSimulator/Caches", mut p)
+        },
+        "dev_caches" => for d in dev_dirs(c.host) { children(module, "$home/$d", mut p) },
+        _ => (),
+    }
+}
+
+/// Why a browser's cache must be left alone right now.
+priv fn in_use(c: Context, b: Browser) -> Option<str> {
+    if c.running is .None { return .Some("can't tell whether ${b.label} is running") }
+    for name in b.programs {
+        if runs(c, name) { return .Some("$name is running") }
+    }
+    .None
+}
+
+priv fn caches(c: Context, mut p: Plan) needs { std.sys.Fs } {
+    let home = c.host.home.clone()
+    let dir = if c.host.mac() { "$home/Library/Caches" } else { "$home/.cache" }
+    if c.running is .None {
+        p.skipped.push((dir, "can't tell which apps are running"))
+        return
+    }
+    for e in entries(dir, mut p) {
+        let path = "$dir/${e.name}"
+        if e.name == "Homebrew" && c.has_brew {
+            p.skipped.push((path, "left to 'brew cleanup'"))
+            continue
+        }
+        if cache_owner(c, e.name, path) is .Some(app) {
+            p.skipped.push((path, "$app is running"))
+            continue
+        }
+        p.targets.push(Target { module: "caches", path })
+    }
+}
+
+/// The running program that uses the cache folder `name`: one of that name, the last part of a
+/// bundle identifier (`com.apple.Safari`), or a browser that keeps its cache inside.
+priv fn cache_owner(c: Context, name: str, path: str) -> Option<str> {
+    let names: Vec<str> = [name.clone()]
+    let parts = name.split(".")
+    if parts.len() >= 3 { names.push(parts[parts.len() - 1].clone()) }
+    names.push(name.split("-")[0].clone())
+    for n in names {
+        if n.len() > 2 && runs(c, n) { return .Some(n.clone()) }
+    }
+    for b in browsers(c.host) {
+        if b.dir == path || b.dir.starts_with("$path/") {
+            for program in b.programs {
+                if runs(c, program) { return .Some(program.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+/// Large old files in Downloads are only listed. mdoctor never deletes there.
+priv fn downloads(c: Context, mut p: Plan) needs { std.sys.Fs } {
+    let home = c.host.home.clone()
+    for f in files_under("$home/Downloads", "", mut p) {
+        let bytes = if (try std.sys.Fs.lstat(f)).ok() is .Some(st) { st.len } else { 0 }
+        if bytes > LARGE_BYTES && older(c, f, c.days ?? 7) {
+            p.notes.push("${mdoctor.text.size(bytes / 1024)}  ${mdoctor.text.tilde(f, home)} (listed only — delete it yourself)")
+        }
+    }
+}
+
+/// Drops targets that are in the plan twice or inside another target.
+pub fn Plan.dedupe(mut p: Plan) {
+    let all = Set.new()
+    for t in p.targets { let _ = all.insert(t.path.clone()) }
+    let seen = Set.new()
+    let keep: Vec<Target> = []
+    for t in p.targets {
+        if !seen.insert(t.path.clone()) || has_parent_in(all, t.path) { continue }
+        keep.push(t.clone())
+    }
+    p.targets = keep
+}
+
+priv fn has_parent_in(all: Set<str>, path: str) -> bool {
+    let at = std.text.rfind(path, "/") ?? 0
+    while at > 0 {
+        if all.contains(path[0..at]) { return true }
+        at = std.text.rfind(path[0..at], "/") ?? 0
+    }
+    false
+}
+
+/// The targets of `a` that `b` holds too. A forced run deletes only what was in the plan shown to
+/// the user and is still in one made after they agreed.
+pub fn in_both(a: Vec<Target>, b: Vec<Target>) -> Vec<Target> {
+    let later = Set.new()
+    for t in b { let _ = later.insert(t.path.clone()) }
+    [t.clone() for t in a if later.contains(t.path)]
+}
+
+/// Commands that measure `targets`, 100 paths at a time.
+pub fn size_probes(targets: Vec<Target>) -> Vec<mdoctor.probe.Probe> {
+    let v: Vec<mdoctor.probe.Probe> = []
+    let batch: Vec<str> = []
+    for t in targets {
+        batch.push(t.path.clone())
+        if batch.len() == 100 {
+            v.push(mdoctor.checks.du_total(batch))
+            batch.clear()
+        }
+    }
+    if !batch.is_empty() { v.push(mdoctor.checks.du_total(batch)) }
+    v
+}
+
+/// The size of each measured path in kibibytes.
+pub fn sizes(targets: Vec<Target>, a: mdoctor.probe.Answers) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    for p in size_probes(targets) {
+        for row in mdoctor.checks.du_rows(a.get(p.key()).out) { m.insert(row.path.clone(), row.kb) }
+    }
+    m
+}

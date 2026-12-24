@@ -1,0 +1,192 @@
+/// Check: storage. Finds the large folders with `du` and `find`; it never deletes.
+namespace mdoctor.checks
+
+/// Folders under this size are not worth a line: 100 MB.
+priv const REPORT_KB: u64 = 102_400
+/// Folders this large are a warning: 1 GB, or 10 GB for a tool's own dot folder.
+priv const WARN_KB: u64 = 1_048_576
+priv const WARN_DOT_KB: u64 = 10_485_760
+/// `du` may take this long on one folder.
+priv const DU_SECS: u64 = 120
+
+/// Project folders searched for dependencies.
+priv const PROJECT_DIRS: [str; 6] = ["Projects", "projects", "code", "workspace", "dev", "src"]
+
+/// A folder and its size.
+pub struct Size {
+    pub kb: u64
+    pub path: str
+}
+
+/// The rows of `du -k`.
+pub fn du_rows(out: str) -> Vec<Size> {
+    let rows: Vec<Size> = []
+    for l in out.lines() {
+        if (try std.text.split_once(l, "\t")).ok() is .Some(p) {
+            if mdoctor.text.uint(p.before) is .Some(kb) { rows.push(Size { kb, path: p.after.clone() }) }
+        }
+    }
+    rows
+}
+
+/// `du` for each folder directly in `dir`, and `dir` itself.
+pub fn du_children(dir: str) -> mdoctor.probe.Probe {
+    mdoctor.probe.Probe { argv: ["du", "-k", "-d", "1", dir.clone()], secs: DU_SECS }
+}
+
+/// `du` for each of `paths` as a whole.
+pub fn du_total(paths: Vec<str>) -> mdoctor.probe.Probe {
+    let argv: Vec<str> = ["du", "-sk"]
+    for p in paths { argv.push(p.clone()) }
+    mdoctor.probe.Probe { argv: move argv, secs: DU_SECS }
+}
+
+/// Folders reported with their largest children.
+priv fn trees(h: mdoctor.host.Host) -> Vec<str> {
+    if h.mac() {
+        ["Library/Application Support", "Library/Caches", "Library/Containers", "Library/Group Containers", "Library/Developer", ".cache"]
+    } else {
+        [".cache", ".local/share"]
+    }
+}
+
+/// The folders directly in `dir`. Links are left out.
+priv fn subfolders(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    [std.path.join(dir, e.name) for e in std.sys.Fs.list(dir) ?? [] if e.kind is .Dir]
+}
+
+/// Every other dot folder in the home directory, and `go`.
+priv fn dot_dirs(h: mdoctor.host.Host) -> Vec<str> needs { std.sys.Fs } {
+    let v: Vec<str> = []
+    for e in std.sys.Fs.list(h.home) ?? [] {
+        if e.kind is .Dir && (e.name.starts_with(".") || e.name == "go") && e.name != ".cache" && e.name != ".local" { v.push("${h.home}/${e.name}") }
+    }
+    v
+}
+
+/// The project folders that exist, each once: `Projects` and `projects` can be the same folder.
+priv fn project_dirs(h: mdoctor.host.Host) -> Vec<str> needs { std.sys.Fs } {
+    let v: Vec<str> = []
+    let ids: Vec<str> = []
+    for d in PROJECT_DIRS {
+        let path = "${h.home}/$d"
+        let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { continue }
+        let id = "${st.dev}:${st.inode}"
+        if st.kind is .Dir && (st.inode == 0 || !ids.contains(id)) {
+            v.push(path)
+            ids.push(id)
+        }
+    }
+    v
+}
+
+priv fn find_deps(h: mdoctor.host.Host) -> Option<mdoctor.probe.Probe> needs { std.sys.Fs } {
+    let dirs = project_dirs(h)
+    if dirs.is_empty() { return .None }
+    let argv: Vec<str> = ["find"]
+    argv.append_cloned(dirs)
+    for w in ["-maxdepth", "5", "-type", "d", "(", "-name", "node_modules", "-o", "-name", "venv", "-o", "-name", ".venv", ")", "-prune", "-print"] { argv.push(w.clone()) }
+    .Some(mdoctor.probe.Probe { argv, secs: 60 })
+}
+
+pub fn storage_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> needs { std.sys.Fs } {
+    let v: Vec<mdoctor.probe.Probe> = []
+    // Each folder in a tree is measured on its own, so a slow one doesn't cost the others.
+    for t in trees(h) {
+        for d in subfolders("${h.home}/$t") { v.push(du_total([d.clone()])) }
+    }
+    for d in dot_dirs(h) { v.push(du_total([d.clone()])) }
+    if h.mac() { v.push(du_children("/Applications")) }
+    if find_deps(h) is .Some(p) { v.push(p.clone()) }
+    v
+}
+
+/// The dependency folders `find` listed whose name is `name`.
+priv fn deps_named(h: mdoctor.host.Host, a: mdoctor.probe.Answers, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(p) = find_deps(h) else { return [] }
+    [l.clone() for l in a.get(p.key()).out.lines() if l.ends_with("/$name")]
+}
+
+pub fn storage_follow_up(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Vec<mdoctor.probe.Probe> needs { std.sys.Fs } {
+    let v: Vec<mdoctor.probe.Probe> = []
+    for name in ["node_modules", "venv", ".venv"] {
+        let found = deps_named(h, a, name)
+        if !found.is_empty() { v.push(du_total(found)) }
+    }
+    v
+}
+
+/// The step to suggest for a large folder.
+priv fn hint(label: str) -> str {
+    for p in [("~/Library/Caches", "caches"), ("~/.npm", "dev_caches"), ("~/.gradle", "dev_caches"), ("~/.m2", "dev_caches"), ("~/.Trash", "trash"), ("~/Library/Developer", "xcode")] {
+        if label == p.0 { return "preview what can go with 'mdoctor clean -m ${p.1}'" }
+    }
+    "review it and remove what you no longer need"
+}
+
+pub fn storage(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section needs { std.sys.Fs } {
+    let s = mdoctor.report.Section.new("storage", "Storage Hogs Analysis")
+    let found: Vec<Size> = []
+    for d in trees(h) {
+        let rows: Vec<Size> = []
+        let slow: Vec<str> = []
+        let total: u64 = 0
+        for sub in subfolders("${h.home}/$d") {
+            let r = a.get(du_total([sub.clone()]).key())
+            if r.timed_out { slow.push(std.path.file_name(sub) ?? sub.clone()) }
+            for row in du_rows(r.out) {
+                total += row.kb
+                rows.push(row.clone())
+            }
+        }
+        if large(mut s, "~/$d", total, WARN_KB) { found.push(Size { kb: total, path: "~/$d" }) }
+        if !slow.is_empty() { s.info("  └─ not counted, too large to measure in time: ${std.text.join(slow, ", ")}") }
+        rows.sort_by { x, y => y.kb.cmp(x.kb) }
+        for i in 0..rows.len() {
+            if i == 3 || rows[i].kb < REPORT_KB { break }
+            s.info("  └─ ${std.path.file_name(rows[i].path) ?? rows[i].path.clone()}: ${mdoctor.text.size(rows[i].kb)}")
+        }
+    }
+    for d in dot_dirs(h) {
+        let r = a.get(du_total([d.clone()]).key())
+        let label = mdoctor.text.tilde(d, h.home)
+        if r.timed_out { s.info("$label: too large to measure in time") }
+        for row in du_rows(r.out) {
+            if large(mut s, label, row.kb, WARN_DOT_KB) { found.push(Size { kb: row.kb, path: label.clone() }) }
+        }
+    }
+    applications(mut s, h, a)
+    for name in ["node_modules", "venv", ".venv"] {
+        let dirs = deps_named(h, a, name)
+        if dirs.is_empty() { continue }
+        let sum: u64 = 0
+        for row in du_rows(a.get(du_total(dirs).key()).out) { sum += row.kb }
+        let _ = large(mut s, "$name (${dirs.len()} found in project folders)", sum, WARN_KB)
+    }
+    if found.is_empty() { s.ok("No major storage hogs found.") }
+    found.sort_by { x, y => y.kb.cmp(x.kb) }
+    let n: u64 = 0
+    for f in found {
+        if n == 5 || f.kb < WARN_KB { break }
+        n += 1
+        s.advise("${f.path} (${mdoctor.text.size(f.kb)}): ${hint(f.path)}")
+    }
+    s
+}
+
+/// Reports a folder when it is large enough to matter. True when it was.
+priv fn large(mut s: mdoctor.report.Section, label: str, kb: u64, warn: u64) -> bool {
+    if kb < REPORT_KB { return false }
+    if kb >= warn { s.warn("$label: ${mdoctor.text.size(kb)}") } else { s.info("$label: ${mdoctor.text.size(kb)}") }
+    true
+}
+
+priv fn applications(mut s: mdoctor.report.Section, h: mdoctor.host.Host, a: mdoctor.probe.Answers) {
+    if !h.mac() { return }
+    let apps = du_rows(a.get(du_children("/Applications").key()).out)
+    apps.retain { x => x.path.ends_with(".app") && x.kb >= 524_288 }
+    apps.sort_by { x, y => y.kb.cmp(x.kb) }
+    apps.truncate(5)
+    if !apps.is_empty() { s.info("Largest applications:") }
+    for x in apps { s.info("  └─ ${std.path.file_name(x.path) ?? x.path.clone()}: ${mdoctor.text.size(x.kb)}") }
+}

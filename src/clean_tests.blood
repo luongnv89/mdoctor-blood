@@ -1,0 +1,140 @@
+namespace mdoctor.clean
+
+priv const HOME: str = "/Users/ada"
+priv const NOW: i64 = 4_000_000_000_000_000_000
+
+priv fn ctx(os: mdoctor.host.Os, running: Vec<str>) -> Context {
+    Context { host: mdoctor.host.Host { os, name: "", home: HOME }, running: .Some(running.clone()), has_brew: true, now_ns: NOW, days: .None }
+}
+
+priv fn put(path: str, age_days: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, "x")?
+    age(path, age_days)?
+}
+
+priv fn age(path: str, days: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ns = NOW - days * DAY_NS - 1
+    let at = std.sys.FileTime.At(std.time.Timestamp { ns })
+    std.sys.Fs.set_times(path, at, at)?
+}
+
+priv fn paths(p: Plan) -> Vec<str> {
+    let v = [t.path.clone() for t in p.targets]
+    v.sort()
+    v
+}
+
+test "caches leaves running apps, their browsers and Homebrew alone" {
+    provide { std.sys.MemFs } {
+        for d in ["Google/Chrome", "com.apple.Safari", "Homebrew", "pip", "com.spotify.client"] { std.sys.Fs.make_dir_all("/Users/ada/Library/Caches/$d")? }
+        let p = Plan.new()
+        plan("caches", ctx(.MacOs, ["COMM", "Google Chrome", "Safari"]), mut p)
+        assert paths(p) == ["/Users/ada/Library/Caches/com.spotify.client", "/Users/ada/Library/Caches/pip"]
+        assert p.skipped.len() == 3
+    }
+}
+
+test "nothing in use is deleted when the running programs are unknown" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Users/ada/Library/Caches/com.apple.Safari/x")?
+        let c = ctx(.MacOs, [])
+        c.running = .None
+        let p = Plan.new()
+        plan("caches", c, mut p)
+        plan("browser", c, mut p)
+        assert p.targets.is_empty()
+        assert p.skipped.len() == 2
+    }
+}
+
+test "logs: only old files, and crash reports keep their own limit" {
+    provide { std.sys.MemFs } {
+        put("/Users/ada/Library/Logs/app/old.log", 8)?
+        put("/Users/ada/Library/Logs/app/new.log", 7)?
+        put("/Users/ada/Library/Logs/DiagnosticReports/a.ips", 20)?
+        put("/Users/ada/Library/Logs/DiagnosticReports/b.ips", 31)?
+        put("/Users/ada/Library/Logs/DiagnosticReports/notes.txt", 99)?
+        let p = Plan.new()
+        plan("logs", ctx(.MacOs, []), mut p)
+        assert paths(p) == ["/Users/ada/Library/Logs/app/old.log"]
+        let q = Plan.new()
+        plan("crash_reports", ctx(.MacOs, []), mut q)
+        assert paths(q) == ["/Users/ada/Library/Logs/DiagnosticReports/b.ips"]
+    }
+}
+
+test "--days replaces the limit" {
+    provide { std.sys.MemFs } {
+        put("/Users/ada/Library/Logs/a.log", 8)?
+        let c = ctx(.MacOs, [])
+        c.days = .Some(30)
+        let p = Plan.new()
+        plan("logs", c, mut p)
+        assert p.targets.is_empty()
+    }
+}
+
+test "Downloads is never a target" {
+    provide { std.sys.MemFs } {
+        put("/Users/ada/Downloads/big.iso", 99)?
+        let p = Plan.new()
+        plan("downloads", ctx(.MacOs, []), mut p)
+        assert p.targets.is_empty()
+    }
+}
+
+test "the Linux trash holds files and their info" {
+    provide { std.sys.MemFs } {
+        put("/Users/ada/.local/share/Trash/files/a", 0)?
+        put("/Users/ada/.local/share/Trash/info/a.trashinfo", 0)?
+        let p = Plan.new()
+        plan("trash", ctx(.Debian, []), mut p)
+        assert p.targets.len() == 2
+    }
+}
+
+test "every target of every module passes the guard's policy" {
+    provide { std.sys.MemFs } {
+        for d in [".Trash", "Library/Caches", ".npm", ".yarn/cache", ".cache/yarn", ".local/share/pnpm/store", ".cache/pip", "miniconda3/pkgs", "anaconda3/pkgs", ".m2/repository", ".gradle/caches", "go/pkg/mod/cache", ".cargo/registry/cache", ".cache/uv", ".cache/pre-commit", ".cache/puppeteer", "Library/pnpm/store", "Library/Developer/Xcode/DerivedData", "Library/Developer/Xcode/Archives", "Library/Developer/CoreSimulator/Caches", "Library/Application Support/MobileSync/Backup", "Library/Caches/Firefox", ".local/share/Trash/files", ".local/share/Trash/info", ".cache/chromium"] {
+            std.sys.Fs.make_dir_all("/Users/ada/$d/entry")?
+            age("/Users/ada/$d/entry", 400)?
+        }
+        put("/Users/ada/Library/Logs/a.log", 400)?
+        put("/Users/ada/Library/Logs/DiagnosticReports/a.ips", 400)?
+        let seen: u64 = 0
+        for os in [mdoctor.host.Os.MacOs, mdoctor.host.Os.Debian] {
+            for m in mdoctor.registry.of_kind(mdoctor.registry.modules(os), .Clean) {
+                let p = Plan.new()
+                plan(m.name, ctx(os, []), mut p)
+                for t in p.targets {
+                    seen += 1
+                    assert mdoctor.safety.check_policy(HOME, t.path) is .None
+                }
+                assert (m.name == "downloads") == p.targets.is_empty() || os == mdoctor.host.Os.Debian
+            }
+        }
+        assert seen > 30
+    }
+}
+
+test "dedupe drops repeats and what is inside another target" {
+    let p = Plan.new()
+    for x in ["/a/b", "/a/b", "/a/b/c/d", "/a/bc"] { p.targets.push(Target { module: "m", path: x.clone() }) }
+    p.dedupe()
+    assert paths(p) == ["/a/b", "/a/bc"]
+}
+
+test "a forced run keeps only what both plans hold" {
+    let a: Vec<Target> = [Target { module: "m", path: "/a" }, Target { module: "m", path: "/b" }]
+    let b: Vec<Target> = [Target { module: "m", path: "/b" }, Target { module: "m", path: "/c" }]
+    let both = in_both(a, b)
+    assert both.len() == 1 && both[0].path == "/b"
+}
+
+test "sizes come from du" {
+    let t: Vec<Target> = [Target { module: "m", path: "/a b" }]
+    let a = mdoctor.probe.Answers.new()
+    a.say_code("du -sk /a b", 1, "2048\t/a b\n")
+    assert sizes(t, a).lookup("/a b") == .Some(2048)
+}

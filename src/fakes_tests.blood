@@ -1,0 +1,27 @@
+/// Test helpers: canned answers for reports, and a way to look for a finding.
+namespace mdoctor.probe
+
+/// `out` as the successful answer to `key`.
+pub fn Answers.say(mut a: Answers, key: str, out: str) {
+    a.put(key, Reply { started: true, code: 0, out: out.clone() })
+}
+
+/// a failed answer with exit status `code`.
+pub fn Answers.say_code(mut a: Answers, key: str, code: i64, out: str) {
+    a.put(key, Reply { started: true, code, out: out.clone() })
+}
+
+/// a command that ran out of time.
+pub fn Answers.say_timeout(mut a: Answers, key: str) {
+    a.put(key, Reply { started: true, timed_out: true })
+}
+
+namespace mdoctor.report
+
+/// Whether a finding of `level` contains `part`.
+pub fn Section.has(s: Section, level: Level, part: str) -> bool {
+    for f in s.findings {
+        if f.level == level && f.text.contains(part) { return true }
+    }
+    false
+}

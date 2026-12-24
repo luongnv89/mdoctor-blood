@@ -1,0 +1,38 @@
+namespace mdoctor.text
+
+test "sizes read like the original" {
+    assert size(512) == "512 KB"
+    assert size(1536) == "1.50 MB"
+    assert size(33_554_432) == "32.00 GB"
+    assert size(1_099_511_627) == "1.02 TB"
+}
+
+test "words split on spaces and tabs" {
+    let w = words("  12\t/tmp/a   b ")
+    assert w.len() == 3
+    assert w[0] == "12" && w[1] == "/tmp/a" && w[2] == "b"
+}
+
+test "after finds the value on its line" {
+    assert (after("a: 1\n  Cycle Count: 321\n", "Cycle Count:") ?? "") == "321"
+    assert after("nothing", "Cycle") is .None
+}
+
+test "numbers that are not numbers are refused" {
+    assert uint("") is .None
+    assert uint("12x") is .None
+    assert uint(" 42 ") == .Some(42)
+}
+
+test "hundredths" {
+    assert centi("4.5") == .Some(450)
+    assert centi("412.027") == .Some(41202)
+    assert centi("7") == .Some(700)
+    assert centi("x.1") is .None
+}
+
+test "home is written as a tilde only at a path boundary" {
+    assert tilde("/h/me/.cache", "/h/me") == "~/.cache"
+    assert tilde("/h/me", "/h/me") == "~"
+    assert tilde("/h/melissa", "/h/me") == "/h/melissa"
+}

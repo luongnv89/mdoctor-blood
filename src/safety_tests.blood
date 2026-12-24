@@ -1,0 +1,165 @@
+namespace mdoctor.safety
+
+priv const HOME: str = "/Users/ada"
+priv const LIST: str = "/Users/ada/.config/mdoctor/cleanup_whitelist"
+
+priv fn refused(o: Outcome, why: Refusal) -> bool { o == Outcome.Refused(why) }
+
+/// A home directory with one file in the cache, and `whitelist` when it isn't empty.
+priv fn seed(whitelist: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/Users/ada/.cache/pip/http")?
+    std.sys.Fs.make_dir_all("/Users/ada/.config/mdoctor")?
+    std.sys.Fs.make_dir_all("/Users/ada/Documents")?
+    std.sys.write_text("/Users/ada/.cache/pip/http/a", "x")?
+    std.sys.write_text("/Users/ada/Documents/thesis", "x")?
+    if !whitelist.is_empty() { std.sys.write_text(LIST, whitelist)? }
+}
+
+test "text checks refuse what is not a plain absolute path" {
+    assert check_text("") == .Some(Refusal.NotAbsolute)
+    assert check_text(".cache/x") == .Some(Refusal.NotAbsolute)
+    assert check_text("~/.cache/x") == .Some(Refusal.NotAbsolute)
+    assert check_text("/a/../b") == .Some(Refusal.Traversal)
+    assert check_text("/a/..") == .Some(Refusal.Traversal)
+    assert check_text("/a\nb") == .Some(Refusal.ControlCharacters)
+    assert check_text("/a\tb") == .Some(Refusal.ControlCharacters)
+    assert check_text("/a/..b/c") is .None
+}
+
+test "policy allows only what is strictly inside a cleanable folder" {
+    assert check_policy(HOME, "/Users/ada/.cache/pip") is .None
+    assert check_policy(HOME, "/Users/ada/Library/Caches/x/y") is .None
+    assert check_policy(HOME, "/Users/ada/.cache") == .Some(Refusal.OutsideRoots)
+    assert check_policy(HOME, "/Users/ada/Library/Caches") == .Some(Refusal.OutsideRoots)
+    assert check_policy(HOME, "/Users/ada/.cachex/pip") == .Some(Refusal.OutsideRoots)
+    assert check_policy(HOME, "/Users/ada/code/app") == .Some(Refusal.OutsideRoots)
+    assert check_policy(HOME, "/Users/bob/.cache/pip") == .Some(Refusal.OutsideRoots)
+    assert check_policy(HOME, "/tmp/x") == .Some(Refusal.OutsideRoots)
+}
+
+test "every root is refused itself and allowed beneath" {
+    for root in ROOTS {
+        assert check_policy(HOME, "$HOME/$root") is .Some(_)
+        assert check_policy(HOME, "$HOME/$root/entry") is .None
+    }
+}
+
+test "policy protects system and home folders" {
+    for dir in SYSTEM {
+        assert check_policy(HOME, dir) == .Some(Refusal.Protected)
+        assert check_policy(HOME, "$dir/x") == .Some(Refusal.Protected)
+    }
+    for dir in HOME_FOLDERS {
+        assert check_policy(HOME, "$HOME/$dir") == .Some(Refusal.Protected)
+    }
+    assert check_policy(HOME, "/") == .Some(Refusal.Protected)
+    assert check_policy(HOME, "/Users") == .Some(Refusal.Protected)
+    assert check_policy(HOME, HOME) == .Some(Refusal.Protected)
+}
+
+test "an unknown home refuses everything" {
+    assert check_policy("", "/.cache/x") == .Some(Refusal.NoHome)
+    assert check_policy("/", "/.cache/x") == .Some(Refusal.NoHome)
+    assert check_policy("ada", "ada/.cache/x") == .Some(Refusal.NoHome)
+    provide { std.sys.MemFs } {
+        let g = Guard.open("", LIST)
+        assert g.problem is .Some(_)
+        assert refused(g.remove("/.cache/x", .Force), .NoHome)
+    }
+}
+
+test "a home inside a system folder is refused" {
+    assert check_policy("/var/root", "/var/root/.cache/x") == .Some(Refusal.Protected)
+}
+
+test "a dry run never deletes, a forced run does" {
+    provide { std.sys.MemFs } {
+        seed("")?
+        let g = Guard.open(HOME, LIST)
+        assert g.problem is .None && g.entries == 0
+        assert g.remove("/Users/ada/.cache/pip", .DryRun) == Outcome.WouldRemove
+        assert std.sys.Fs.exists("/Users/ada/.cache/pip/http/a")?
+        assert g.remove("/Users/ada/.cache/pip", .Force) == Outcome.Removed
+        assert !std.sys.Fs.exists("/Users/ada/.cache/pip")?
+        assert std.sys.Fs.exists("/Users/ada/.cache")?
+        assert g.remove("/Users/ada/.cache/pip", .Force) == Outcome.Gone
+    }
+}
+
+test "a forced run refuses everything outside the roots" {
+    provide { std.sys.MemFs } {
+        seed("")?
+        let g = Guard.open(HOME, LIST)
+        assert refused(g.remove("/Users/ada/Documents/thesis", .Force), .OutsideRoots)
+        assert refused(g.remove("/Users/ada/.cache", .Force), .OutsideRoots)
+        assert refused(g.remove("/Users/ada/.cache/", .Force), .OutsideRoots)
+        assert refused(g.remove("/Users/ada/.cache/.", .Force), .OutsideRoots)
+        assert refused(g.remove("/Users/ada", .Force), .Protected)
+        assert refused(g.remove("/", .Force), .Protected)
+        assert refused(g.remove("//", .Force), .Protected)
+        assert refused(g.remove("/Users/ada/.cache/../Documents", .Force), .Traversal)
+        assert std.sys.Fs.exists("/Users/ada/Documents/thesis")?
+        assert std.sys.Fs.exists("/Users/ada/.cache/pip/http/a")?
+    }
+}
+
+test "links are never followed" {
+    provide { std.sys.MemFs } {
+        seed("")?
+        // An entry that is a link, and a cleanable folder that leads somewhere else.
+        std.sys.Fs.symlink("/Users/ada/Documents", "/Users/ada/.cache/docs")?
+        std.sys.Fs.symlink("/Users/ada/Documents", "/Users/ada/.npm")?
+        let g = Guard.open(HOME, LIST)
+        assert refused(g.remove("/Users/ada/.cache/docs", .Force), .SymbolicLink)
+        assert refused(g.remove("/Users/ada/.npm/thesis", .Force), .OutsideRoots)
+        assert refused(g.remove("/Users/ada/.cache/docs/thesis", .Force), .OutsideRoots)
+        assert std.sys.Fs.exists("/Users/ada/Documents/thesis")?
+    }
+}
+
+test "the whitelist protects a path, what is in it and what holds it" {
+    provide { std.sys.MemFs } {
+        seed("# models\n\n~/.cache/pip/http\n")?
+        let g = Guard.open(HOME, LIST)
+        assert g.problem is .None && g.entries == 1
+        assert refused(g.remove("/Users/ada/.cache/pip/http", .Force), .Whitelisted)
+        assert refused(g.remove("/Users/ada/.cache/pip/http/a", .Force), .Whitelisted)
+        assert refused(g.remove("/Users/ada/.cache/pip", .Force), .Whitelisted)
+        assert refused(g.remove("/Users/ada/.CACHE/PIP/HTTP/a", .Force), .Whitelisted)
+        assert std.sys.Fs.exists("/Users/ada/.cache/pip/http/a")?
+    }
+}
+
+test "a whitelist entry reached through a link still protects" {
+    provide { std.sys.MemFs } {
+        seed("~/models\n")?
+        std.sys.Fs.symlink("/Users/ada/.cache/pip", "/Users/ada/models")?
+        let g = Guard.open(HOME, LIST)
+        assert refused(g.remove("/Users/ada/.cache/pip", .Force), .Whitelisted)
+    }
+}
+
+test "whitelist lines" {
+    assert whitelist_entry("~/.ollama/models", HOME) == Result<str, str>.Ok("/Users/ada/.ollama/models")
+    assert whitelist_entry("~/.m2/repository/*", HOME) == Result<str, str>.Ok("/Users/ada/.m2/repository")
+    assert whitelist_entry("~/.cache/hug*/x", HOME) == Result<str, str>.Ok("/Users/ada/.cache")
+    assert whitelist_entry("/data//x/", HOME) == Result<str, str>.Ok("/data/x")
+    assert whitelist_entry("*", HOME) is .Err(_)
+    assert whitelist_entry(".cache/x", HOME) is .Err(_)
+    assert whitelist_entry("$$HOME/x", HOME) is .Err(_)
+    assert whitelist_entry("~/../bob", HOME) is .Err(_)
+}
+
+test "a whitelist that can't be trusted stops every deletion" {
+    provide { std.sys.MemFs } {
+        seed("~/ok\nnot/absolute\n")?
+        let g = Guard.open(HOME, LIST)
+        assert g.problem is .Some(_)
+        assert refused(g.remove("/Users/ada/.cache/pip", .Force), .BadWhitelist)
+        // A folder where the file should be.
+        let d = Guard.open(HOME, "/Users/ada/Documents")
+        assert d.problem is .Some(_)
+        assert refused(d.remove("/Users/ada/.cache/pip", .Force), .BadWhitelist)
+        assert std.sys.Fs.exists("/Users/ada/.cache/pip/http/a")?
+    }
+}

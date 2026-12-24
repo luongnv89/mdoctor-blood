@@ -1,0 +1,292 @@
+/// The command line: reads the arguments, runs one command and returns its exit status.
+namespace mdoctor
+
+pub const VERSION: str = "0.1.0"
+
+/// What the user asked for.
+pub struct Args {
+    pub command: str
+    pub operand: str
+    pub module: str
+    pub json: bool
+    pub force: bool
+    pub yes: bool
+    pub verbose: bool
+    pub no_color: bool
+    pub days: Option<u64>
+}
+
+/// Reads the command line. `.Err` is a message for the user.
+pub fn parse(argv: Vec<str>) -> Result<Args, str> {
+    let a = Args { command: "", operand: "", module: "", json: false, force: false, yes: false, verbose: false, no_color: false, days: .None }
+    let i: u64 = 0
+    let dry = false
+    while i < argv.len() {
+        let w = argv[i].clone()
+        i += 1
+        match w {
+            "--json" => a.json = true,
+            "--force" | "-f" => a.force = true,
+            "--dry-run" | "-n" => dry = true,
+            "--yes" | "-y" => a.yes = true,
+            "--verbose" => a.verbose = true,
+            "--no-color" => a.no_color = true,
+            "--help" | "-h" => a.command = "help",
+            "--version" | "-v" => a.command = "version",
+            "-m" | "--module" | "--days" => {
+                if i == argv.len() { return .Err("$w needs a value") }
+                let v = argv[i].clone()
+                i += 1
+                if w == "--days" {
+                    a.days = mdoctor.text.uint(v)
+                    if a.days is .None { return .Err("--days needs a whole number, not '$v'") }
+                } else {
+                    a.module = v
+                }
+            },
+            _ => {
+                if w.starts_with("-") { return .Err("unknown option: $w") }
+                if a.command.is_empty() { a.command = w } else if a.operand.is_empty() { a.operand = w } else { return .Err("unexpected argument: $w") }
+            },
+        }
+    }
+    if dry && a.force { return .Err("use either --dry-run or --force, not both") }
+    if a.command.is_empty() { a.command = "help" }
+    if a.command != "clean" && (a.force || a.yes || a.days is .Some(_)) { return .Err("--force, --yes and --days belong to 'mdoctor clean'") }
+    if a.command != "check" && a.json { return .Err("--json belongs to 'mdoctor check'") }
+    if a.command != "check" && a.command != "clean" && !a.module.is_empty() { return .Err("--module belongs to 'mdoctor check' and 'mdoctor clean'") }
+    if a.command != "fix" && a.command != "history" && !a.operand.is_empty() { return .Err("unexpected argument: ${a.operand}") }
+    .Ok(a)
+}
+
+/// The modules of `kind` to run: all of them, or the one called `only`. Empty when it's unknown.
+pub fn select(mods: Vec<mdoctor.registry.Module>, kind: mdoctor.registry.Kind, only: str) -> Vec<mdoctor.registry.Module> {
+    [m.clone() for m in mdoctor.registry.of_kind(mods, kind) if only.is_empty() || m.name == only]
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { let _ = std.sys.Stdio.write_out_or_broken_pipe(s)? }
+
+/// A line for a person watching the terminal; nothing when stderr goes elsewhere.
+priv fn progress(s: str) needs { std.sys.Stdio } { if std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln(s) } }
+
+priv fn unknown_module(name: str, mods: Vec<mdoctor.registry.Module>, kind: mdoctor.registry.Kind) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("mdoctor: unknown module '$name'. Choose from: ${mdoctor.registry.names(mdoctor.registry.of_kind(mods, kind))}")
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    match parse(std.os.args()) {
+        .Err(why) => {
+            std.sys.Stdio.eprintln("mdoctor: $why. Run 'mdoctor help'.")
+            2
+        },
+        .Ok(a) => try { run(a)? } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("mdoctor: $path: ${kind.message()}")
+                1
+            },
+        },
+    }
+}
+
+priv fn run(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let h = mdoctor.host.detect()
+    let mods = mdoctor.registry.modules(h.os)
+    let color = !a.no_color && (std.sys.Env.var("NO_COLOR") ?? "").is_empty() && std.sys.Stdio.is_tty(1)
+    let p = mdoctor.view.Paint { on: color }
+    match a.command {
+        "check" => check(a, h, mods, p)?,
+        "clean" => clean(a, h, mods, p)?,
+        "fix" => fix(a, h, mods)?,
+        "info" => info(h, p)?,
+        "list" => {
+            say(mdoctor.view.modules(mods))?
+            0
+        },
+        "history" => {
+            let n = if a.operand.is_empty() { Option<u64>.Some(10) } else { mdoctor.text.uint(a.operand) }
+            if n is .Some(count) && count > 0 {
+                say(mdoctor.history.show(mdoctor.history.load(h.home), count))?
+                0
+            } else {
+                std.sys.Stdio.eprintln("mdoctor: history needs a number, not '${a.operand}'")
+                2
+            }
+        },
+        "version" => {
+            say("mdoctor $VERSION (Blood)\n")?
+            0
+        },
+        "help" => {
+            say(mdoctor.view.help(mods))?
+            0
+        },
+        _ => {
+            std.sys.Stdio.eprintln("mdoctor: unknown command '${a.command}'. Run 'mdoctor help'.")
+            2
+        },
+    }
+}
+
+/// Asks every module for its commands, runs them together, then again for those that depend on the
+/// first answers.
+priv fn gather(names: Vec<str>, h: mdoctor.host.Host) -> mdoctor.probe.Answers needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let answers = mdoctor.probe.Answers.new()
+    let first: Vec<mdoctor.probe.Probe> = []
+    for n in names { first.append_move(mdoctor.checks.probes(n, h)) }
+    mdoctor.probe.run(first, mut answers)?
+    let second: Vec<mdoctor.probe.Probe> = []
+    for n in names { second.append_move(mdoctor.checks.follow_up(n, h, answers)) }
+    mdoctor.probe.run(second, mut answers)?
+    answers
+}
+
+priv fn check(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>, p: mdoctor.view.Paint) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let chosen = select(mods, .Check, a.module)
+    if chosen.is_empty() { return unknown_module(a.module, mods, .Check) }
+    progress("Running ${chosen.len()} check(s). Large folders can take a minute or two…")
+    let names = [m.name.clone() for m in chosen]
+    let answers = gather(names, h)?
+    let sections: Vec<mdoctor.report.Section> = []
+    for n in names {
+        if mdoctor.checks.report(n, h, answers) is .Some(s) { sections.push(s.clone()) }
+    }
+    let score = mdoctor.report.score(sections)
+    let now = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns / 1_000_000_000 * 1_000_000_000 })
+    if a.json {
+        say(mdoctor.view.json(sections, mods, score, now, (std.sys.Env.hostname() ?? "unknown")))?
+    } else {
+        for i in 0..sections.len() { say(mdoctor.view.section(p, sections[i], i + 1, sections.len()))? }
+        say(mdoctor.view.summary(p, sections, score))?
+    }
+    // Only a full check gives a score that can be compared with others.
+    if a.module.is_empty() && !h.home.is_empty() {
+        let e = mdoctor.history.Entry { timestamp: now, score: score.score, rating: score.rating.clone(), warnings: score.warnings, failures: score.failures }
+        if (try mdoctor.history.save(h.home, e)) is .Err(_) { std.sys.Stdio.eprintln("mdoctor: could not save the score history") }
+    }
+    0
+}
+
+priv fn info(h: mdoctor.host.Host, p: mdoctor.view.Paint) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let names = ["system", "disk"]
+    let answers = gather([n.clone() for n in names], h)?
+    let tools = ["git --version", "node -v", "npm -v", "python3 --version", "docker --version", "brew --version"]
+    mdoctor.probe.run([mdoctor.probe.cmd(t, 10) for t in tools], mut answers)?
+    say("${p.bold("== System information ==")}\n  Hostname: ${(std.sys.Env.hostname() ?? "unknown")}\n")?
+    for n in names {
+        let .Some(s) = mdoctor.checks.report(n, h, answers) else { continue }
+        for f in s.findings { say("  ${mdoctor.view.plain(f.text)}\n")? }
+    }
+    say("\n  Tools:\n")?
+    for t in tools {
+        let r = answers.get(t)
+        if r.ok() { say("    ${t.split(" ")[0]}: ${mdoctor.view.plain(mdoctor.text.first_line(r.out))}\n")? }
+    }
+    0
+}
+
+priv fn fix(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let chosen = select(mods, .Fix, a.operand)
+    if a.operand.is_empty() || chosen.is_empty() { return unknown_module(a.operand, mods, .Fix) }
+    say("${chosen[0].about}. mdoctor does not run these commands; copy the ones you want:\n\n")?
+    for c in mdoctor.fix.commands(a.operand, h) { say("  $c\n")? }
+    0
+}
+
+/// Makes a cleanup plan from the state of the machine right now.
+priv fn plan_now(chosen: Vec<mdoctor.registry.Module>, a: Args, h: mdoctor.host.Host) -> mdoctor.clean.Plan needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let answers = mdoctor.probe.Answers.new()
+    mdoctor.probe.run([mdoctor.probe.cmd(mdoctor.clean.ps_command(h), 10)], mut answers)?
+    let c = mdoctor.clean.Context {
+        host: h.clone()
+        running: mdoctor.clean.running_from(answers.get(mdoctor.clean.ps_command(h)))
+        has_brew: std.sys.which("brew", .BinaryOnly) is .Some(_)
+        now_ns: std.sys.Clock.wall().ns
+        days: a.days
+    }
+    let plan = mdoctor.clean.Plan.new()
+    for m in chosen { mdoctor.clean.plan(m.name, c, mut plan) }
+    plan.dedupe()
+    plan
+}
+
+priv fn clean(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>, p: mdoctor.view.Paint) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let chosen = select(mods, .Clean, a.module)
+    if chosen.is_empty() { return unknown_module(a.module, mods, .Clean) }
+    let list = std.sys.Env.var("MDOCTOR_CLEANUP_WHITELIST_FILE") ?? "${h.home}/.config/mdoctor/cleanup_whitelist"
+    let guard = mdoctor.safety.Guard.open(h.home, list)
+    if guard.problem is .Some(why) {
+        std.sys.Stdio.eprintln("mdoctor: $why. Nothing can be cleaned until this is fixed.")
+        return 1
+    }
+    say("${p.bold(if a.force { "== Cleanup ==" } else { "== Cleanup preview: nothing will be deleted ==" })}\nWhitelist: ${mdoctor.text.tilde(guard.file, h.home)} (${guard.entries} ${if guard.entries == 1 { "entry" } else { "entries" }})\n")?
+    progress("Looking for files to clean and measuring them…")
+    let plan = plan_now(chosen, a, h)?
+    let targets: Vec<mdoctor.clean.Target> = []
+    for t in plan.targets {
+        match guard.remove(t.path, .DryRun) {
+            .WouldRemove => targets.push(t.clone()),
+            .Refused(r) => plan.skipped.push((t.path.clone(), r.why())),
+            .Failed(why) => plan.skipped.push((t.path.clone(), why.clone())),
+            .Gone | .Removed => (),
+        }
+    }
+    let measured = mdoctor.probe.Answers.new()
+    mdoctor.probe.run(mdoctor.clean.size_probes(targets), mut measured)?
+    let sizes = mdoctor.clean.sizes(targets, measured)
+    for m in chosen { say(mdoctor.view.targets(p, m.name, targets, sizes, h.home, a.verbose))? }
+    if !plan.notes.is_empty() { say("\n${p.bold("Large files in Downloads")}\n")? }
+    for n in plan.notes { say("  ${mdoctor.view.plain(n)}\n")? }
+    if !plan.skipped.is_empty() { say("\n${p.bold("Left alone")}\n")? }
+    for s in plan.skipped { say("  ${mdoctor.view.plain(mdoctor.text.tilde(s.0, h.home))} — ${s.1}\n")? }
+    let total: u64 = 0
+    for t in targets { total += sizes.lookup(t.path) ?? 0 }
+    say("\nTotal: ${targets.len()} item(s), about ${mdoctor.text.size(total)}.\n")?
+    if targets.is_empty() { return 0 }
+    if !a.force {
+        say("Nothing was deleted. Run again with --force to delete these items.\n")?
+        return 0
+    }
+    if !a.yes && !confirm(targets.len())? { return 1 }
+    // The user may have taken a while to answer: look again, and delete only what is in both plans.
+    let again = plan_now(chosen, a, h)?
+    delete(guard, mdoctor.clean.in_both(targets, again.targets), sizes, h)?
+}
+
+/// Asks before deleting. Without a terminal there is nobody to ask, so the answer is no.
+priv fn confirm(n: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) {
+        std.sys.Stdio.eprintln("mdoctor: refusing to delete without a terminal to confirm. Add --yes to skip the question.")
+        return false
+    }
+    say("Delete these $n item(s) for good? [y/N] ")?
+    let answer = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut answer)?
+    let yes = std.text.from_utf8_lossy(answer).trim()
+    if yes == "y" || yes == "Y" || yes == "yes" { return true }
+    say("Cancelled: nothing was deleted.\n")?
+    false
+}
+
+/// Deletes `targets` one by one and reports each that could not be deleted.
+priv fn delete(guard: mdoctor.safety.Guard, targets: Vec<mdoctor.clean.Target>, sizes: Map<str, u64>, h: mdoctor.host.Host) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let removed: u64 = 0
+    let kb: u64 = 0
+    let failed: u64 = 0
+    for t in targets {
+        let why = match guard.remove(t.path, .Force) {
+            .Removed => {
+                removed += 1
+                kb += sizes.lookup(t.path) ?? 0
+                continue
+            },
+            .Gone | .WouldRemove => continue,
+            .Refused(r) => r.why(),
+            .Failed(e) => e.clone(),
+        }
+        failed += 1
+        say("  not deleted: ${mdoctor.view.plain(mdoctor.text.tilde(t.path, h.home))} — $why\n")?
+    }
+    say("\nDeleted $removed item(s), about ${mdoctor.text.size(kb)}.\n")?
+    if failed == 0 { 0 } else { 1 }
+}

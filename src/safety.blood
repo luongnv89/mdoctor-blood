@@ -1,0 +1,248 @@
+/// The only code in this program that deletes anything.
+///
+/// A path is removed when all of these hold, checked again right before the removal:
+///
+/// 1. It is absolute, with no `..` and no control characters.
+/// 2. With the links in its parent folders resolved, it is strictly beneath one of `ROOTS`.
+/// 3. It is not on the list of protected system and home folders.
+/// 4. It is not a symbolic link.
+/// 5. The user's whitelist covers neither it nor anything inside it.
+/// 6. The run is `Mode.Force`. In `Mode.DryRun` nothing is ever removed.
+namespace mdoctor.safety
+
+/// Folders under the home directory whose contents may be deleted. The folders themselves never are.
+pub const ROOTS: [str; 20] = [
+    ".Trash",
+    ".cache",
+    ".npm",
+    ".yarn/cache",
+    ".m2/repository",
+    ".gradle/caches",
+    ".cargo/registry/cache",
+    "go/pkg/mod/cache",
+    "miniconda3/pkgs",
+    "anaconda3/pkgs",
+    ".local/share/Trash",
+    ".local/share/apport",
+    ".local/share/mdoctor",
+    ".local/share/pnpm/store",
+    "Library/Caches",
+    "Library/Logs",
+    "Library/pnpm/store",
+    "Library/Developer/Xcode",
+    "Library/Developer/CoreSimulator/Caches",
+    "Library/Application Support/MobileSync/Backup",
+]
+
+/// System folders that are refused together with everything in them.
+priv const SYSTEM: [str; 21] = [
+    "/bin", "/sbin", "/usr", "/System", "/Library", "/Applications", "/etc", "/var", "/opt",
+    "/private/etc", "/private/var", "/boot", "/proc", "/sys", "/dev", "/run", "/snap", "/lib",
+    "/lib64", "/root", "/lost+found",
+]
+
+/// Folders under the home directory that are refused themselves (their contents are judged by `ROOTS`).
+priv const HOME_FOLDERS: [str; 13] = [
+    "Desktop", "Documents", "Downloads", "Pictures", "Movies", "Music", "Library", ".ssh",
+    ".gnupg", ".local", ".local/share", ".config", "Library/Application Support",
+]
+
+@derive(Copy, Eq)
+pub enum Mode {
+    DryRun
+    Force
+}
+
+/// Why a path was not deleted.
+@derive(Copy, Eq)
+pub enum Refusal {
+    NoHome
+    NotAbsolute
+    Traversal
+    ControlCharacters
+    Protected
+    OutsideRoots
+    SymbolicLink
+    Whitelisted
+    BadWhitelist
+}
+
+pub fn Refusal.why(r: Refusal) -> str {
+    match r {
+        .NoHome => "the home directory is unknown",
+        .NotAbsolute => "not an absolute path",
+        .Traversal => "contains '..'",
+        .ControlCharacters => "contains control characters",
+        .Protected => "a protected folder",
+        .OutsideRoots => "outside the folders mdoctor may clean",
+        .SymbolicLink => "a symbolic link",
+        .Whitelisted => "protected by your whitelist",
+        .BadWhitelist => "the whitelist could not be read",
+    }
+}
+
+/// What happened to one path.
+@derive(Eq)
+pub enum Outcome {
+    Removed
+    WouldRemove
+    /// Nothing is there any more.
+    Gone
+    Refused(Refusal)
+    Failed(str)
+}
+
+/// The home directory and the whitelist every deletion is checked against.
+pub struct Guard {
+    /// The home directory with its links resolved, or `""` when it can't be trusted.
+    home: str
+    whitelist: Vec<str>
+    /// Set when the whitelist can't be trusted. Then nothing may be deleted.
+    pub problem: Option<str>
+    /// The whitelist file and how many entries it gave.
+    pub file: str
+    pub entries: u64
+}
+
+/// True when `path` is `dir` or inside it, ignoring ASCII case. For refusing: it may match too much.
+priv fn covers(dir: str, path: str) -> bool {
+    let d = std.text.ascii_lower_str(dir)
+    let p = std.text.ascii_lower_str(path)
+    p == d || d == "/" || p.starts_with("$d/")
+}
+
+/// The checks that read only the text of a path.
+pub fn check_text(path: str) -> Option<Refusal> {
+    if !path.starts_with("/") { return .Some(.NotAbsolute) }
+    for i in 0..path.len() {
+        if path.byte(i) < 32 || path.byte(i) == 127 { return .Some(.ControlCharacters) }
+    }
+    for part in path.split("/") {
+        if part == ".." { return .Some(.Traversal) }
+    }
+    .None
+}
+
+/// The checks on a path whose links are already resolved, for the resolved home directory `home`.
+pub fn check_policy(home: str, path: str) -> Option<Refusal> {
+    if check_text(home) is .Some(_) || home == "/" { return .Some(.NoHome) }
+    if check_text(path) is .Some(r) { return .Some(r) }
+    if path == "/" || covers(path, home) { return .Some(.Protected) }
+    for dir in SYSTEM {
+        if covers(dir, path) { return .Some(.Protected) }
+    }
+    for dir in HOME_FOLDERS {
+        if std.text.eq_ignore_ascii_case(path, "$home/$dir") { return .Some(.Protected) }
+    }
+    for root in ROOTS {
+        if path.starts_with("$home/$root/") { return .None }
+    }
+    .Some(.OutsideRoots)
+}
+
+/// One whitelist line as the folder or file it protects, or why it can't be understood. A `*`
+/// protects everything in the folder that holds it.
+pub fn whitelist_entry(line: str, home: str) -> Result<str, str> {
+    let full = if line == "~" || line.starts_with("~/") { "$home${line[1..]}" } else { line.clone() }
+    let p = before_star(full)
+    if check_text(p) is .Some(r) { return .Err("'$line' is ${r.why()}") }
+    .Ok(std.path.normalize(p))
+}
+
+/// The folder that holds the first `*` in `p`, or `p` itself when there is none.
+priv fn before_star(p: str) -> str {
+    let star = p.find("*") ?? p.len()
+    if star == p.len() || !p.starts_with("/") { return p.clone() }
+    let slash = std.text.rfind(p[0..star], "/") ?? 0
+    if slash == 0 { "/" } else { p[0..slash].clone() }
+}
+
+/// Reads the whitelist at `file`. A file that isn't there is an empty whitelist; one that can't be
+/// read or understood sets `problem`.
+pub fn Guard.open(home: str, file: str) -> Guard needs { std.sys.Fs } {
+    let g = Guard { home: "", whitelist: [], problem: .None, file: file.clone(), entries: 0 }
+    if check_text(home) is .Some(_) || std.path.normalize(home) == "/" {
+        g.problem = .Some("the home directory is unknown")
+        return g
+    }
+    g.home = std.sys.Fs.resolve(home) ?? ""
+    if g.home.is_empty() {
+        g.problem = .Some("the home directory can't be read")
+        return g
+    }
+    let text = try {
+        if !std.sys.Fs.exists(file)? { return g }
+        std.sys.Fs.read_text(file)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            g.problem = .Some("whitelist $file: ${kind.message()}")
+            return g
+        },
+        std.Malformed { .. } => {
+            g.problem = .Some("whitelist $file: not UTF-8 text")
+            return g
+        },
+    }
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        match whitelist_entry(line, home) {
+            .Ok(p) => {
+                g.entries += 1
+                let real = std.sys.Fs.resolve(p) ?? ""
+                if !real.is_empty() && real != p { g.whitelist.push(real) }
+                g.whitelist.push(p.clone())
+            },
+            .Err(why) => { g.problem = .Some("whitelist $file: $why") },
+        }
+    }
+    g
+}
+
+/// The whitelist covers `path`, or protects something inside it.
+priv fn listed(g: Guard, path: str) -> bool {
+    for w in g.whitelist {
+        if covers(w, path) || covers(path, w) { return true }
+    }
+    false
+}
+
+/// Whether `path` may be deleted: `.Ok` is the resolved path, `.Err` the outcome to report.
+priv fn judge(g: Guard, path: str) -> Result<str, Outcome> needs { std.sys.Fs } {
+    if g.home.is_empty() { return .Err(.Refused(.NoHome)) }
+    if g.problem is .Some(_) { return .Err(.Refused(.BadWhitelist)) }
+    if check_text(path) is .Some(r) { return .Err(.Refused(r)) }
+    let plain = std.path.normalize(path)
+    if plain == "/" { return .Err(.Refused(.Protected)) }
+    if listed(g, plain) { return .Err(.Refused(.Whitelisted)) }
+    try {
+        // Resolve the folder, not the entry: a link must be seen as a link, never followed.
+        let real = std.path.join(std.sys.Fs.resolve(std.path.parent(plain)?)?, std.path.file_name(plain)?)
+        if check_policy(g.home, real) is .Some(r) { return .Err(.Refused(r)) }
+        if listed(g, real) { return .Err(.Refused(.Whitelisted)) }
+        if !std.sys.Fs.exists(real)? { return .Err(.Gone) }
+        if std.sys.Fs.lstat(real)?.kind is .Symlink { return .Err(.Refused(.SymbolicLink)) }
+        .Ok(real)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Err(.Gone),
+        std.sys.IoError { kind, .. } => .Err(.Failed(kind.message())),
+        std.NotFound => .Err(.Refused(.Protected)),
+    }
+}
+
+/// Deletes `path` when every check passes and `mode` is `Force`. This is the only caller of
+/// `Fs.remove_tree` in the program.
+pub fn Guard.remove(g: Guard, path: str, mode: Mode) -> Outcome needs { std.sys.Fs } {
+    match judge(g, path) {
+        .Err(o) => o.clone(),
+        .Ok(real) => match mode {
+            .DryRun => .WouldRemove,
+            .Force => try {
+                std.sys.Fs.remove_tree(real)?
+                .Removed
+            } catch {
+                std.sys.IoError { kind, .. } => .Failed(kind.message()),
+            },
+        },
+    }
+}

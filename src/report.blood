@@ -1,0 +1,85 @@
+/// What a check found, and the health score made from it.
+namespace mdoctor.report
+
+@derive(Copy, Eq)
+pub enum Level {
+    Ok
+    Info
+    Warn
+    Fail
+}
+
+pub fn Level.name(l: Level) -> str {
+    match l {
+        .Ok => "ok",
+        .Info => "info",
+        .Warn => "warn",
+        .Fail => "fail",
+    }
+}
+
+pub struct Finding {
+    pub level: Level
+    pub text: str
+}
+
+/// One module's findings and the steps it suggests.
+pub struct Section {
+    pub module: str
+    pub title: str
+    pub findings: Vec<Finding>
+    pub actions: Vec<str>
+}
+
+pub fn Section.new(module: str, title: str) -> Section {
+    Section { module: module.clone(), title: title.clone(), findings: [], actions: [] }
+}
+
+pub fn Section.ok(mut s: Section, text: str) { s.findings.push(Finding { level: .Ok, text: text.clone() }) }
+
+pub fn Section.info(mut s: Section, text: str) { s.findings.push(Finding { level: .Info, text: text.clone() }) }
+
+pub fn Section.warn(mut s: Section, text: str) { s.findings.push(Finding { level: .Warn, text: text.clone() }) }
+
+pub fn Section.fail(mut s: Section, text: str) { s.findings.push(Finding { level: .Fail, text: text.clone() }) }
+
+/// Suggests a next step.
+pub fn Section.advise(mut s: Section, text: str) { s.actions.push(text.clone()) }
+
+/// How many findings have `level`.
+pub fn Section.count(s: Section, level: Level) -> u64 {
+    let n: u64 = 0
+    for f in s.findings {
+        if f.level == level { n += 1 }
+    }
+    n
+}
+
+/// The health of the whole machine.
+@derive(Eq)
+pub struct Score {
+    pub score: u64
+    pub rating: str
+    pub warnings: u64
+    pub failures: u64
+}
+
+/// 100 points, less 4 for each warning and 8 for each failure.
+pub fn score(sections: Vec<Section>) -> Score {
+    let warnings: u64 = 0
+    let failures: u64 = 0
+    for s in sections {
+        warnings += s.count(.Warn)
+        failures += s.count(.Fail)
+    }
+    let lost = warnings * 4 + failures * 8
+    let points = if lost > 100 { 0 } else { 100 - lost }
+    Score { score: points, rating: rating(points), warnings, failures }
+}
+
+pub fn rating(score: u64) -> str {
+    if score >= 90 { return "Excellent" }
+    if score >= 75 { return "Good" }
+    if score >= 50 { return "Needs attention" }
+    "Critical – fix issues ASAP"
+}

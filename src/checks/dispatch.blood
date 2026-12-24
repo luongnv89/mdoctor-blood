@@ -1,0 +1,69 @@
+/// Finds a check by its registry name.
+namespace mdoctor.checks
+
+/// The commands `module` wants run.
+pub fn probes(module: str, h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> needs { std.sys.Fs } {
+    match module {
+        "battery" => battery_probes(h),
+        "hardware" => hardware_probes(h),
+        "bluetooth" => bluetooth_probes(),
+        "usb" => usb_probes(),
+        "system" => system_probes(h),
+        "disk" => disk_probes(h),
+        "updates" => updates_probes(h),
+        "security" => security_probes(h),
+        "startup" => startup_probes(h),
+        "network" => network_probes(h),
+        "performance" => performance_probes(h),
+        "storage" => storage_probes(h),
+        "homebrew" => homebrew_probes(),
+        "node" => node_probes(),
+        "python" => python_probes(),
+        "devtools" => devtools_probes(h),
+        "shell" => shell_probes(h),
+        "apps" => apps_probes(h),
+        "git_config" => git_config_probes(),
+        "containers" => containers_probes(),
+        "apt" => apt_probes(),
+        "pacman" => pacman_probes(),
+        _ => [],
+    }
+}
+
+/// The commands that depend on the first answers.
+pub fn follow_up(module: str, h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Vec<mdoctor.probe.Probe> needs { std.sys.Fs } {
+    match module {
+        "network" => network_follow_up(h, a),
+        "storage" => storage_follow_up(h, a),
+        _ => [],
+    }
+}
+
+/// What `module` makes of the answers. `.None` when no check has that name.
+pub fn report(module: str, h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Option<mdoctor.report.Section> needs { std.sys.Fs } {
+    .Some(match module {
+        "battery" => battery(h, a),
+        "hardware" => hardware(h, a),
+        "bluetooth" => bluetooth(a),
+        "usb" => usb(a),
+        "system" => system(h, a),
+        "disk" => disk(h, a),
+        "updates" => updates(h, a),
+        "security" => security(h, a),
+        "startup" => startup(h, a),
+        "network" => network(h, a),
+        "performance" => performance(h, a),
+        "storage" => storage(h, a),
+        "homebrew" => homebrew(a),
+        "node" => node(a),
+        "python" => python(a),
+        "devtools" => devtools(h, a),
+        "shell" => shell(h, a),
+        "apps" => apps(h, a),
+        "git_config" => git_config(h, a),
+        "containers" => containers(h, a),
+        "apt" => apt(a),
+        "pacman" => pacman(a),
+        _ => return .None,
+    })
+}

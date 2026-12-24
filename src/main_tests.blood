@@ -1,0 +1,106 @@
+namespace mdoctor
+
+priv fn bad(argv: Vec<str>) -> bool { parse(argv) is .Err(_) }
+
+test "the command line" {
+    let .Ok(a) = parse(["clean", "-m", "caches", "--days", "14", "--force", "-y"]) else {
+        assert false
+        return
+    }
+    assert a.command == "clean" && a.module == "caches" && a.days == .Some(14) && a.force && a.yes
+    let .Ok(b) = parse(["clean"]) else {
+        assert false
+        return
+    }
+    assert !b.force && !b.yes
+    let .Ok(c) = parse([]) else {
+        assert false
+        return
+    }
+    assert c.command == "help"
+}
+
+test "mistakes on the command line are refused, never guessed" {
+    assert bad(["clean", "--forse"])
+    assert bad(["clean", "caches"])
+    assert bad(["clean", "--force", "--dry-run"])
+    assert bad(["clean", "--days", "x"])
+    assert bad(["clean", "--days"])
+    assert bad(["clean", "-m"])
+    assert bad(["check", "--force"])
+    assert bad(["list", "--json"])
+    assert bad(["info", "-m", "disk"])
+}
+
+test "module names must match exactly" {
+    let mods = mdoctor.registry.modules(.MacOs)
+    assert select(mods, .Check, "").len() == 20
+    assert select(mdoctor.registry.modules(.Debian), .Check, "").len() == 18
+    assert select(mods, .Clean, "cache").is_empty()
+    assert select(mods, .Clean, "battery").is_empty()
+    assert select(mods, .Clean, "caches").len() == 1
+}
+
+test "the score matches the original's formula" {
+    let s = mdoctor.report.Section.new("m", "M")
+    s.ok("a")
+    s.info("b")
+    assert mdoctor.report.score([s.clone()]).score == 100
+    s.warn("c")
+    s.fail("d")
+    let x = mdoctor.report.score([s.clone(), s.clone()])
+    assert x.score == 76 && x.warnings == 2 && x.failures == 2 && x.rating == "Good"
+    for _ in 0..30 { s.warn("w") }
+    assert mdoctor.report.score([s.clone()]).score == 0
+}
+
+test "JSON has the original's fields and survives odd text" {
+    let s = mdoctor.report.Section.new("disk", "Disk")
+    s.warn("quote \" slash \\ tab \t é")
+    s.advise("do it")
+    let mods = mdoctor.registry.modules(.MacOs)
+    let text = mdoctor.view.json([s.clone()], mods, mdoctor.report.score([s.clone()]), "2026-01-02T03:04:05Z", "host")
+    let c = std.json.Cursor.new(text)
+    for key in ["version", "timestamp", "hostname", "score", "rating", "warnings", "failures", "actions", "checks"] {
+        assert c.opt_field(key)? is .Some(_)
+    }
+    let first = c.field("checks")?.index(0)?
+    assert first.field("module")?.as_str()? == "disk"
+    assert first.field("category")?.as_str()? == "System"
+    assert first.field("status")?.as_str()? == "warn"
+    assert first.field("message")?.as_str()? == "quote \" slash \\ tab \t é"
+}
+
+test "text from other programs can't control the terminal" {
+    assert mdoctor.view.plain("a\x1b[31mb\nc é") == "a?[31mb?c é"
+}
+
+test "history keeps the newest entries and skips broken lines" {
+    provide { std.sys.MemFs } {
+        let e = mdoctor.history.Entry { timestamp: "t", score: 0, rating: "x", warnings: 0, failures: 0 }
+        for i in 0..mdoctor.history.KEEP + 5 {
+            e.score = i % 101
+            mdoctor.history.save("/h", e)?
+        }
+        let all = mdoctor.history.load("/h")
+        assert all.len() == mdoctor.history.KEEP
+        assert all[all.len() - 1].score == (mdoctor.history.KEEP + 4) % 101
+        assert mdoctor.history.parse("junk\n{}\n").is_empty()
+        assert mdoctor.history.show(all, 3).contains("last 3 of 100")
+        assert mdoctor.history.show([], 3).contains("No history")
+    }
+}
+
+test "Linux families" {
+    assert mdoctor.host.linux_family("ID=ubuntu\nID_LIKE=debian\n") == mdoctor.host.Os.Debian
+    assert mdoctor.host.linux_family("ID=debian\n") == mdoctor.host.Os.Debian
+    assert mdoctor.host.linux_family("ID=manjaro\nID_LIKE=arch\n") == mdoctor.host.Os.Arch
+    assert mdoctor.host.linux_family("ID=fedora\n") == mdoctor.host.Os.OtherLinux
+}
+
+test "every fix has commands" {
+    for os in [mdoctor.host.Os.MacOs, mdoctor.host.Os.Debian, mdoctor.host.Os.Arch] {
+        let h = mdoctor.host.Host { os, name: "", home: "/h" }
+        for m in mdoctor.registry.of_kind(mdoctor.registry.modules(os), .Fix) { assert !mdoctor.fix.commands(m.name, h).is_empty() }
+    }
+}
