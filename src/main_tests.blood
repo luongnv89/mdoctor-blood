@@ -58,6 +58,15 @@ test "mistakes on the command line are refused, never guessed" {
     assert bad(["clean", "-i", "-m", "trash"])
 }
 
+test "--help and --version win over the options of the command they replace" {
+    for line in ["clean --force --help", "clean -i --help", "clean --days 3 -h", "clean -m caches -h", "check --json --help", "update --check --help", "--help clean --force"] {
+        assert parse(mdoctor.text.words(line)) is .Ok(a) && a.command == "help"
+    }
+    for line in ["clean --force --version", "check --json -v"] { assert parse(mdoctor.text.words(line)) is .Ok(a) && a.command == "version" }
+    // Only the options do: the words "help" and "version" are commands like any other.
+    for line in ["clean --forse --help", "clean --days x --help", "help --force", "version --json", "--force"] { assert bad(mdoctor.text.words(line)) }
+}
+
 test "the original's update channels are refused with the reason" {
     for line in ["update --channel main", "update --channel=stable", "update --channel"] {
         assert parse(mdoctor.text.words(line)) is .Err(why) && why.contains("always installs the latest release")

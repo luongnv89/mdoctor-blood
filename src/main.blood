@@ -23,6 +23,7 @@ pub fn parse(argv: Vec<str>) -> Result<Args, str> {
     let a = Args { command: "", operand: "", module: "", json: false, force: false, yes: false, verbose: false, no_color: false, check: false, interactive: false, days: .None }
     let i: u64 = 0
     let dry = false
+    let asked = false
     while i < argv.len() {
         let w = argv[i].clone()
         i += 1
@@ -35,8 +36,14 @@ pub fn parse(argv: Vec<str>) -> Result<Args, str> {
             "--no-color" => a.no_color = true,
             "--check" => a.check = true,
             "--interactive" | "-i" => a.interactive = true,
-            "--help" | "-h" => a.command = "help",
-            "--version" | "-v" => a.command = "version",
+            "--help" | "-h" => {
+                a.command = "help"
+                asked = true
+            },
+            "--version" | "-v" => {
+                a.command = "version"
+                asked = true
+            },
             "-m" | "--module" | "--days" => {
                 if i == argv.len() { return .Err("$w needs a value") }
                 let v = argv[i].clone()
@@ -55,6 +62,8 @@ pub fn parse(argv: Vec<str>) -> Result<Args, str> {
             },
         }
     }
+    // --help and --version replace the command, so the other options have none to belong to.
+    if asked { return .Ok(a) }
     if dry && a.force { return .Err("use either --dry-run or --force, not both") }
     if a.command.is_empty() { a.command = "help" }
     if a.command != "clean" && (a.force || a.yes || a.interactive || a.days is .Some(_)) { return .Err("--force, --yes, --days and --interactive belong to 'mdoctor clean'") }
