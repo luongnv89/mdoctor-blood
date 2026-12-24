@@ -375,7 +375,7 @@ priv fn clean(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>,
         match guard.remove(t.path, .DryRun) {
             .WouldRemove => targets.push(t.clone()),
             .Refused(r) => plan.skipped.push((t.path.clone(), r.why())),
-            .Failed(why) => plan.skipped.push((t.path.clone(), why.clone())),
+            .Failed(why) => plan.skipped.push((t.path.clone(), "$why")),
             .Gone | .Removed => (),
         }
     }
@@ -438,18 +438,18 @@ priv fn delete(guard: mdoctor.safety.Guard, targets: Vec<mdoctor.clean.Target>, 
     let kb: u64 = 0
     let failed: u64 = 0
     for t in targets {
-        let why = match guard.remove(t.path, .Force) {
+        let (why, step): (str, str) = match guard.remove(t.path, .Force) {
             .Removed => {
                 removed += 1
                 kb += sizes.lookup(t.path) ?? 0
                 continue
             },
             .Gone | .WouldRemove => continue,
-            .Refused(r) => r.why(),
-            .Failed(e) => e.clone(),
+            .Refused(r) => (r.why(), r.next_step()),
+            .Failed(e) => ("$e", e.next_step()),
         }
         failed += 1
-        say("  not deleted: ${mdoctor.view.plain(mdoctor.text.tilde(t.path, h.home))} — $why\n")?
+        say("  not deleted: ${mdoctor.view.plain(mdoctor.text.tilde(t.path, h.home))} — $why\n    Next step: $step\n")?
     }
     say("\nDeleted $removed item(s), about ${mdoctor.text.size(kb)}.\n")?
     if failed == 0 { 0 } else { 1 }
