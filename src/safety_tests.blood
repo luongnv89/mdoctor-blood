@@ -7,10 +7,10 @@ priv fn refused(o: Outcome, why: Refusal) -> bool { o == Outcome.Refused(why) }
 
 /// A home directory with one file in the cache, and `whitelist` when it isn't empty.
 priv fn seed(whitelist: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all("/Users/ada/.cache/pip/http")?
+    std.sys.Fs.make_dir_all("/Users/ada/.cache/app/http")?
     std.sys.Fs.make_dir_all("/Users/ada/.config/mdoctor")?
     std.sys.Fs.make_dir_all("/Users/ada/Documents")?
-    std.sys.write_text("/Users/ada/.cache/pip/http/a", "x")?
+    std.sys.write_text("/Users/ada/.cache/app/http/a", "x")?
     std.sys.write_text("/Users/ada/Documents/thesis", "x")?
     if !whitelist.is_empty() { std.sys.write_text(LIST, whitelist)? }
 }
@@ -26,12 +26,12 @@ test "a failed deletion keeps the kind of error, and a refusal stays a refusal" 
         seed("~/.cache/keep\n")?
         std.sys.write_text("/Users/ada/.cache/keep", "x")?
         let g = Guard.open(HOME, LIST)
-        let .Failed(e) = g.remove("/Users/ada/.cache/pip", .Force) else {
+        let .Failed(e) = g.remove("/Users/ada/.cache/app", .Force) else {
             assert false
             return
         }
         assert e == Failure.Io(.Other { code: std.os.EROFS }) && "$e" == "Read-only file system"
-        assert g.remove("/Users/ada/.cache/pip", .DryRun) == Outcome.WouldRemove
+        assert g.remove("/Users/ada/.cache/app", .DryRun) == Outcome.WouldRemove
         assert refused(g.remove("/Users/ada/.cache/keep", .Force), .Whitelisted)
         assert refused(g.remove("/Users/ada/Documents/thesis", .Force), .OutsideRoots)
     }
@@ -39,7 +39,7 @@ test "a failed deletion keeps the kind of error, and a refusal stays a refusal" 
 
 test "every refusal and failure has a next step that is safe to follow" {
     let steps: Vec<str> = []
-    for r in [Refusal.NoHome, Refusal.NotAbsolute, Refusal.Traversal, Refusal.ControlCharacters, Refusal.Protected, Refusal.OutsideRoots, Refusal.SymbolicLink, Refusal.Whitelisted, Refusal.BadWhitelist] { steps.push(r.next_step()) }
+    for r in [Refusal.NoHome, Refusal.NotAbsolute, Refusal.Traversal, Refusal.ControlCharacters, Refusal.Protected, Refusal.OutsideRoots, Refusal.ToolOwned, Refusal.SymbolicLink, Refusal.Whitelisted, Refusal.BadWhitelist] { steps.push(r.next_step()) }
     let kinds: Vec<std.sys.IoKind> = [.NotFound, .Denied, .Exists, .NotDir, .IsDir, .Invalid, .NotEmpty, .TimedOut, .BrokenPipe, .UnexpectedEof, .WouldBlock]
     for code in [std.os.EROFS, std.os.EBUSY, std.os.EIO, 9999] { kinds.push(.Other { code }) }
     for k in kinds {
@@ -69,7 +69,7 @@ test "text checks refuse what is not a plain absolute path" {
 }
 
 test "policy allows only what is strictly inside a cleanable folder" {
-    assert check_policy(HOME, "/Users/ada/.cache/pip") is .None
+    assert check_policy(HOME, "/Users/ada/.cache/app") is .None
     assert check_policy(HOME, "/Users/ada/Library/Caches/x/y") is .None
     assert check_policy(HOME, "/Users/ada/.cache") == .Some(Refusal.OutsideRoots)
     assert check_policy(HOME, "/Users/ada/Library/Caches") == .Some(Refusal.OutsideRoots)
@@ -119,12 +119,12 @@ test "a dry run never deletes, a forced run does" {
         seed("")?
         let g = Guard.open(HOME, LIST)
         assert g.problem is .None && g.entries == 0
-        assert g.remove("/Users/ada/.cache/pip", .DryRun) == Outcome.WouldRemove
-        assert std.sys.Fs.exists("/Users/ada/.cache/pip/http/a")?
-        assert g.remove("/Users/ada/.cache/pip", .Force) == Outcome.Removed
-        assert !std.sys.Fs.exists("/Users/ada/.cache/pip")?
+        assert g.remove("/Users/ada/.cache/app", .DryRun) == Outcome.WouldRemove
+        assert std.sys.Fs.exists("/Users/ada/.cache/app/http/a")?
+        assert g.remove("/Users/ada/.cache/app", .Force) == Outcome.Removed
+        assert !std.sys.Fs.exists("/Users/ada/.cache/app")?
         assert std.sys.Fs.exists("/Users/ada/.cache")?
-        assert g.remove("/Users/ada/.cache/pip", .Force) == Outcome.Gone
+        assert g.remove("/Users/ada/.cache/app", .Force) == Outcome.Gone
     }
 }
 
@@ -141,7 +141,7 @@ test "a forced run refuses everything outside the roots" {
         assert refused(g.remove("//", .Force), .Protected)
         assert refused(g.remove("/Users/ada/.cache/../Documents", .Force), .Traversal)
         assert std.sys.Fs.exists("/Users/ada/Documents/thesis")?
-        assert std.sys.Fs.exists("/Users/ada/.cache/pip/http/a")?
+        assert std.sys.Fs.exists("/Users/ada/.cache/app/http/a")?
     }
 }
 
@@ -181,23 +181,23 @@ test "links are never followed" {
 
 test "the whitelist protects a path, what is in it and what holds it" {
     provide { std.sys.MemFs } {
-        seed("# models\n\n~/.cache/pip/http\n")?
+        seed("# models\n\n~/.cache/app/http\n")?
         let g = Guard.open(HOME, LIST)
         assert g.problem is .None && g.entries == 1
-        assert refused(g.remove("/Users/ada/.cache/pip/http", .Force), .Whitelisted)
-        assert refused(g.remove("/Users/ada/.cache/pip/http/a", .Force), .Whitelisted)
-        assert refused(g.remove("/Users/ada/.cache/pip", .Force), .Whitelisted)
-        assert refused(g.remove("/Users/ada/.CACHE/PIP/HTTP/a", .Force), .Whitelisted)
-        assert std.sys.Fs.exists("/Users/ada/.cache/pip/http/a")?
+        assert refused(g.remove("/Users/ada/.cache/app/http", .Force), .Whitelisted)
+        assert refused(g.remove("/Users/ada/.cache/app/http/a", .Force), .Whitelisted)
+        assert refused(g.remove("/Users/ada/.cache/app", .Force), .Whitelisted)
+        assert refused(g.remove("/Users/ada/.CACHE/APP/HTTP/a", .Force), .Whitelisted)
+        assert std.sys.Fs.exists("/Users/ada/.cache/app/http/a")?
     }
 }
 
 test "a whitelist entry reached through a link still protects" {
     provide { std.sys.MemFs } {
         seed("~/models\n")?
-        std.sys.Fs.symlink("/Users/ada/.cache/pip", "/Users/ada/models")?
+        std.sys.Fs.symlink("/Users/ada/.cache/app", "/Users/ada/models")?
         let g = Guard.open(HOME, LIST)
-        assert refused(g.remove("/Users/ada/.cache/pip", .Force), .Whitelisted)
+        assert refused(g.remove("/Users/ada/.cache/app", .Force), .Whitelisted)
     }
 }
 
@@ -217,12 +217,12 @@ test "a whitelist that can't be trusted stops every deletion" {
         seed("~/ok\nnot/absolute\n")?
         let g = Guard.open(HOME, LIST)
         assert g.problem is .Some(_)
-        assert refused(g.remove("/Users/ada/.cache/pip", .Force), .BadWhitelist)
+        assert refused(g.remove("/Users/ada/.cache/app", .Force), .BadWhitelist)
         // A folder where the file should be.
         let d = Guard.open(HOME, "/Users/ada/Documents")
         assert d.problem is .Some(_)
-        assert refused(d.remove("/Users/ada/.cache/pip", .Force), .BadWhitelist)
-        assert std.sys.Fs.exists("/Users/ada/.cache/pip/http/a")?
+        assert refused(d.remove("/Users/ada/.cache/app", .Force), .BadWhitelist)
+        assert std.sys.Fs.exists("/Users/ada/.cache/app/http/a")?
     }
 }
 
@@ -267,7 +267,7 @@ test "a benchmark needs an existing folder with a plain absolute path" {
         assert scratch_base(HOME, "/mnt\n") == Result<str, str>.Err("contains control characters")
         assert scratch_base(HOME, "/mnt/missing") is .Err(_)
         assert !std.sys.Fs.exists("/mnt/missing")?
-        assert scratch_base(HOME, "/Users/ada/.cache/pip/http/a") == Result<str, str>.Err("not a folder")
+        assert scratch_base(HOME, "/Users/ada/.cache/app/http/a") == Result<str, str>.Err("not a folder")
     }
 }
 
@@ -339,5 +339,86 @@ test "an update removes its own files beside the program and nothing else" {
         std.sys.Fs.symlink("/usr/local/bin", u.folder())?
         assert u.remove() is .Failed(_)
         assert std.sys.Fs.read_text("/usr/local/bin/mdoctor")? == "old"
+    }
+}
+
+test "nothing deletes in a folder that belongs to a tool" {
+    for dir in TOOL_FOLDERS {
+        for path in ["$HOME/$dir", "$HOME/$dir/entry", "$HOME/${std.text.ascii_lower_str(dir)}/entry"] { assert check_policy(HOME, path) == .Some(Refusal.ToolOwned) }
+        assert check_policy(HOME, "$HOME/${dir}x") != .Some(Refusal.ToolOwned)
+    }
+    provide { std.sys.MemFs } {
+        seed("")?
+        std.sys.Fs.make_dir_all("$HOME/.cache/uv/wheels")?
+        // Also not through a link in the folders above.
+        std.sys.Fs.symlink("$HOME/.cache", "$HOME/.cache/app/same")?
+        let g = Guard.open(HOME, LIST)
+        for path in ["$HOME/.cache/uv", "$HOME/.cache/uv/wheels", "$HOME/.cache/app/same/uv"] { assert refused(g.remove(path, .Force), .ToolOwned) }
+        assert std.sys.Fs.exists("$HOME/.cache/uv/wheels")?
+    }
+}
+
+test "a command may delete in the folder of a tool, or where mdoctor may" {
+    for dir in TOOL_FOLDERS {
+        assert check_tool_policy(HOME, "$HOME/$dir") is .None && check_tool_policy(HOME, "$HOME/$dir/entry") is .None
+        assert check_tool_policy(HOME, "$HOME/${dir}x") is .None == dir.starts_with(".cache/") || dir.starts_with("Library/Caches/")
+    }
+    for root in ROOTS {
+        assert check_tool_policy(HOME, "$HOME/$root") == .Some(Refusal.OutsideRoots)
+        assert check_tool_policy(HOME, "$HOME/$root/entry") is .None
+    }
+    for path in ["$HOME/go", "$HOME/go/pkg", "$HOME/code", "$HOME/.local/share/pnpm", "$HOME/miniconda3", "/data/uv", "/tmp/uv"] { assert check_tool_policy(HOME, path) == .Some(Refusal.OutsideRoots) }
+    for path in ["/", "/Users", HOME, "$HOME/Library", "/usr/lib/uv", "/var/cache/apt"] { assert check_tool_policy(HOME, path) == .Some(Refusal.Protected) }
+    for home in ["", "/", "ada"] { assert check_tool_policy(home, "/x/.cache/pip") == .Some(Refusal.NoHome) }
+}
+
+/// What the guard says to a command that deletes in `folder`.
+priv fn verdict(g: Guard, folder: str) -> str needs { std.sys.Fs } {
+    match g.allows(folder) {
+        .None => "allowed",
+        .Some(.Refused(r)) => r.why(),
+        .Some(.Failed(e)) => "$e",
+        .Some(_) => "gone",
+    }
+}
+
+test "one whitelisted path refuses the whole folder of a command" {
+    for (line, dir, allowed) in [
+        ("~/.cache/uv", ".cache/uv", false), ("~/.cache/uv/wheels/mine", ".cache/uv", false), ("~/.cache", ".cache/uv", false), ("~/.CACHE/UV", ".cache/uv", false),
+        ("~/.cache/uvx", ".cache/uv", true), ("~/.cache/pip", ".cache/uv", true),
+        // Through a link: `models` leads into the folder, and `mine` is a folder reached through one.
+        ("~/models", ".cache/uv", false), ("~/.cache/app/uv", ".cache/linked/uv", false),
+        // Nothing is there yet.
+        ("~/go/pkg/mod/mine", "go/pkg/mod", false), ("~/go/bin", "go/pkg/mod", true), ("~/.CACHE/LINKED/UV", ".cache/linked/uv", false),
+    ] {
+        provide { std.sys.MemFs } {
+            seed("$line\n")?
+            for d in [".cache/uv/wheels", ".cache/app/uv"] { std.sys.Fs.make_dir_all("$HOME/$d")? }
+            std.sys.Fs.symlink("$HOME/.cache/uv/wheels", "$HOME/models")?
+            std.sys.Fs.symlink("$HOME/.cache/app", "$HOME/.cache/linked")?
+            let g = Guard.open(HOME, LIST)
+            assert verdict(g, "$HOME/$dir") == (if allowed { "allowed" } else { "protected by your whitelist" })
+        }
+    }
+}
+
+test "a command is refused for a folder that isn't what it seems" {
+    provide { std.sys.MemFs } {
+        seed("")?
+        for d in [".cache/uv", ".cache/good", ".cache/holds", "code"] { std.sys.Fs.make_dir_all("$HOME/$d")? }
+        std.sys.Fs.make_dir_all("/data/caches")?
+        for (to, from) in [("$HOME/.cache/uv", ".cache/link"), ("$HOME/Documents", ".cache/holds/wheels"), ("/data/caches", ".cache/away"), ("$HOME/code", ".cache/code")] { std.sys.Fs.symlink(to, "$HOME/$from")? }
+        std.sys.write_text("$HOME/.cache/file", "x")?
+        let g = Guard.open(HOME, LIST)
+        assert verdict(g, "$HOME/.cache/good") == "allowed"
+        for d in ["$HOME/.cache/link", "$HOME/.cache/holds"] { assert verdict(g, d) == "a symbolic link" }
+        // Also when the folder itself doesn't exist yet.
+        for d in ["$HOME/.cache/away/uv", "$HOME/.cache/code/new/uv", "/data/uv", "$HOME/new/uv"] { assert verdict(g, d) == "outside the folders mdoctor may clean" }
+        assert verdict(g, "$HOME/.cache/new/uv") == "allowed"
+        assert verdict(g, "$HOME/.cache/../code") == "contains '..'" && verdict(g, ".cache/uv") == "not an absolute path" && verdict(g, "/") == "a protected folder"
+        assert g.allows("$HOME/.cache/file") is .Some(.Failed(_))
+        std.sys.write_text(LIST, "not/absolute\n")?
+        assert verdict(Guard.open(HOME, LIST), "$HOME/.cache/good") == "the whitelist could not be read"
+        assert verdict(Guard.open("", LIST), "$HOME/.cache/good") == "the home directory is unknown"
     }
 }

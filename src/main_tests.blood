@@ -286,14 +286,14 @@ priv const CACHED: str = "/home/ada/.npm/entry"
 priv const LOG: str = "/home/ada/.mdoctor-blood/cleanup.jsonl"
 
 /// The files are in memory. `ps` and `du` are real, but they only read, and the home folder they are
-/// asked about doesn't exist.
-priv bundle Machine = { std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture, mdoctor.probe.Trace.Off }
+/// asked about doesn't exist. No tool is installed, and `Unstarted` would not start its command.
+priv bundle Machine = { std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Signals.Test, Unstarted, mdoctor.probe.Trace.Off }
 
 /// Runs `line` with `typed` as standard input.
-priv fn cleaned(line: str, typed: str, terminal: bool) -> Ran needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, mdoctor.probe.Trace } fails { std.sys.IoError, std.Malformed } { cleaned_as(mdoctor.view.Paint { on: false }, line, typed, terminal)? }
+priv fn cleaned(line: str, typed: str, terminal: bool) -> Ran needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Trace } fails { std.sys.IoError, std.Malformed } { cleaned_as(mdoctor.view.Paint { on: false }, line, typed, terminal)? }
 
 /// Like `cleaned`, with the layout of `p`.
-priv fn cleaned_as(p: mdoctor.view.Paint, line: str, typed: str, terminal: bool) -> Ran needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, mdoctor.probe.Trace } fails { std.sys.IoError, std.Malformed } {
+priv fn cleaned_as(p: mdoctor.view.Paint, line: str, typed: str, terminal: bool) -> Ran needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Trace } fails { std.sys.IoError, std.Malformed } {
     for f in [TRASHED, CACHED] {
         std.sys.Fs.make_dir_all(std.path.parent(f) ?? "/")?
         std.sys.write_text(f, "x")?
@@ -453,7 +453,7 @@ test "MDOCTOR_CLEANUP_WHITELIST_FILE names the whitelist, and empty means the us
 }
 
 /// Everything `main` needs. The files are in memory; the programs it starts are real.
-priv bundle Whole = { Machine, std.sys.Signals.Test, Unstarted }
+priv bundle Whole = { Machine }
 
 /// Runs `line` as `main` does.
 priv fn ran(line: str, terminal: bool) -> Said needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Trace } fails { std.sys.IoError, std.Malformed } { ran_on(line, terminal, 80)? }
@@ -722,6 +722,207 @@ test "a forced run with nothing to delete asks nothing, but records what it left
     }
     let none = provide { Machine } { cleaned("clean --force -m crash_reports", "", false)? }
     assert none.status == 0 && none.log.is_empty() && none.out.ends_with("Total: 0 item(s), about 0 KB.\n")
+}
+
+/// What a tool does when its command runs.
+@derive(Copy, Eq)
+priv enum Act {
+    Cleans
+    /// Ends without an error, but its cache is still there.
+    Nothing
+    Complains
+    TimesOut
+    /// Ctrl-C while it runs, and as it ends.
+    Stopped
+    StoppedLate
+}
+
+/// Where the recorder writes the commands that ran, one per line with the folder they ran in.
+priv const STARTED: str = "/started"
+
+/// Stands in for every tool: it records the command and starts nothing. `Cleans` empties the folders
+/// that the command names, as the real tool does.
+priv layer Recorder(act: Act): mdoctor.probe.Solo needs { mdoctor.probe.Solo, std.sys.Fs, std.sys.Signals.TestControl } {
+    fn run(p: mdoctor.probe.Probe, signals: std.sys.SignalWatcher) -> mdoctor.probe.Reply fails { std.sys.IoError, mdoctor.probe.Interrupted } {
+        std.sys.write_text(STARTED, "${std.sys.Fs.read_text(STARTED) ?? ""}${p.cwd} ${p.key()}\n")?
+        if act == .Cleans || act == .StoppedLate {
+            for w in p.argv {
+                let dir = if (try w.find("=")).ok() is .Some(at) { w[at + 1..].clone() } else { w.clone() }
+                if !dir.starts_with("/") || w.starts_with("GOPATH=") { continue }
+                for e in std.sys.Fs.list(dir)? { std.sys.Fs.remove_tree("$dir/${e.name}")? }
+            }
+        }
+        match act {
+            .Cleans | .Nothing => mdoctor.probe.Reply { started: true, code: 0 },
+            .Complains => mdoctor.probe.Reply { started: true, code: 2, err: "\x1b[31mlocked \"é\"\nmore" },
+            .TimesOut => mdoctor.probe.Reply { started: true, timed_out: true },
+            .Stopped => { fail mdoctor.probe.Interrupted { signal: .Int } },
+            .StoppedLate => {
+                std.sys.Signals.Test.inject(.Int)
+                mdoctor.probe.Reply { started: true, code: 0 }
+            },
+        }
+    }
+}
+
+priv const UV_FILE: str = "/home/ada/.cache/uv/wheels/a"
+priv const UV: str = "env UV_NO_CACHE=0 UV_CACHE_DIR=/home/ada/.cache/uv uv --no-config cache clean"
+
+/// Puts the programs `names` on `PATH`, and a file in the cache of uv.
+priv fn install(names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/tools")?
+    for n in names { std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/tools/$n"), .Truncate, 0o755)?)? }
+    std.sys.Fs.make_dir_all("/home/ada/.cache/uv/wheels")?
+    std.sys.write_text(UV_FILE, "x")?
+}
+
+/// The commands that ran.
+priv fn started() -> str needs { std.sys.Fs } { std.sys.Fs.read_text(STARTED) ?? "" }
+
+/// While the user reads the question, another program removes the program `uv`.
+priv layer std.sys.Stdio.Uninstalls: std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.remove("/tools/uv")?
+        std.sys.Stdio.read_in(mut into)?
+    }
+    ..
+}
+
+test "a tool cleans its own cache: shown first, then run once in /" {
+    provide { Machine, Recorder(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        install(["uv"])?
+        let preview = cleaned("clean -m dev_caches", "", false)?
+        assert preview.status == 0 && started() == "" && std.sys.Fs.exists(UV_FILE)?
+        assert preview.out.contains("\ndev_caches — 1 item(s) cleaned by their own tools, 0 KB\n") && preview.out.contains("  everything in ~/.cache/uv\n               $UV\n")
+        assert preview.out.contains("\nTotal: 2 item(s), about 0 KB.\n")
+    }
+    provide { Machine, Recorder(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        install(["uv"])?
+        let r = cleaned("clean --force -m dev_caches", "y\n", true)?
+        assert r.status == 0 && r.err.ends_with("\nRunning $UV...\n") && started() == "/ $UV\n" && !std.sys.Fs.exists(UV_FILE)? && !r.npm
+        assert r.out.contains("Delete these 2 item(s) for good? [y/N]") && r.out.contains("  dev_caches     2 deleted, 0 failed, 0 skipped\n")
+        assert logged(r)? == ["1970-01-01T00:00:00Z dev_caches /home/ada/.cache/uv cleaned: ", "1970-01-01T00:00:00Z dev_caches $CACHED deleted: "]
+        assert std.json.decode<mdoctor.cleanup_log.Entry>(r.log.lines()[0])?.command == UV
+    }
+}
+
+/// The first command that runs changes the cache of Yarn, which comes later: a link appears in it, or
+/// it is emptied.
+priv layer Meddler(link: bool): mdoctor.probe.Solo needs { mdoctor.probe.Solo, std.sys.Fs } {
+    fn run(p: mdoctor.probe.Probe, signals: std.sys.SignalWatcher) -> mdoctor.probe.Reply fails { std.sys.IoError, mdoctor.probe.Interrupted } {
+        if link { std.sys.Fs.symlink("/home/ada/Documents", "/home/ada/.cache/yarn/link")? } else { std.sys.Fs.remove_tree("/home/ada/.cache/yarn/v6")? }
+        mdoctor.probe.Solo.run(p, signals)?
+    }
+}
+
+test "the guard looks again right before each command" {
+    for (link, status, counts, line) in [
+        (true, 1u8, "2 deleted, 1 failed, 0 skipped", "failed: a symbolic link"),
+        (false, 0, "2 deleted, 0 failed, 1 skipped", "skipped: already gone"),
+    ] {
+        provide { Machine, Recorder(.Cleans), Meddler(link), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            install(["uv", "yarn"])?
+            std.sys.Fs.make_dir_all("/home/ada/.cache/yarn/v6")?
+            std.sys.write_text("/home/ada/.cache/yarn/v6/a", "x")?
+            let r = cleaned("clean --force --yes -m dev_caches", "", false)?
+            assert r.status == status && started() == "/ $UV\n" && r.out.contains("  dev_caches     $counts\n")
+            assert logged(r)?.contains("1970-01-01T00:00:00Z dev_caches /home/ada/.cache/yarn $line")
+        }
+    }
+}
+
+test "a declined or unanswered question runs no command" {
+    for typed in ["n\n", ""] {
+        provide { Machine, Recorder(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            install(["uv"])?
+            let _ = cleaned("clean --force -m dev_caches", typed, true)?
+            assert started() == "" && std.sys.Fs.exists(UV_FILE)?
+        }
+    }
+}
+
+test "a command that would remove a whitelisted path never starts" {
+    for line in ["~/.cache/uv", "~/.cache/uv/wheels/a", "~/.cache"] {
+        provide { Machine, Recorder(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            install(["uv"])?
+            std.sys.Fs.make_dir_all("/home/ada/.config/mdoctor")?
+            std.sys.write_text("/home/ada/.config/mdoctor/cleanup_whitelist", "$line\n")?
+            let r = cleaned("clean --force --yes", "", false)?
+            assert r.status == 0 && started() == "" && std.sys.Fs.exists(UV_FILE)? && !r.npm
+            assert r.out.contains("  ~/.cache/uv — protected by your whitelist, so '$UV' is not run\n")
+        }
+    }
+}
+
+test "a tool that fails is reported, its cache stays and the rest goes on" {
+    for (act, why) in [
+        (Act.Nothing, "the command ended without an error, but removed nothing"),
+        (Act.Complains, "the command failed: ?[31mlocked \"é\""),
+        (Act.TimesOut, "the command was stopped after 10 minutes"),
+    ] {
+        provide { Machine, Recorder(act), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            install(["uv"])?
+            let r = cleaned("clean --force --yes", "", false)?
+            assert r.status == 1 && started() == "/ $UV\n" && std.sys.Fs.exists(UV_FILE)? && !r.npm && !r.trash
+            assert r.out.contains("  not cleaned: ~/.cache/uv — $why\n    Command: $UV\n    Next step: ") && !r.out.contains("\x1b")
+            assert r.out.contains("  dev_caches     1 deleted, 1 failed, 0 skipped\n")
+            assert logged(r)?.contains("1970-01-01T00:00:00Z dev_caches /home/ada/.cache/uv failed: $why")
+        }
+    }
+    // The program is there for `which`, but doesn't start.
+    provide { Machine, std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        install(["uv"])?
+        let r = cleaned("clean --force --yes", "", false)?
+        assert r.status == 1 && std.sys.Fs.exists(UV_FILE)? && r.out.contains("the command could not be started")
+    }
+}
+
+test "the cache of a missing tool is reported and stays" {
+    for (line, why) in [
+        ("clean --force --yes", "only uv may clean it, and 'uv' was not found"),
+        ("clean --force --yes -m dev_caches", "only uv may clean it, and 'uv' was not found"),
+        ("clean --force --yes -m caches", "left to 'mdoctor clean -m dev_caches'"),
+    ] {
+        provide { Machine, Recorder(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            install(["pip3"])?
+            let r = cleaned(line, "", false)?
+            assert r.status == 0 && started() == "" && std.sys.Fs.exists(UV_FILE)?
+            assert r.out.contains("\nLeft alone\n  ~/.cache/uv — $why\n")
+        }
+    }
+}
+
+test "after a signal nothing more is cleaned or deleted" {
+    for (act, cleaned_it) in [(Act.Stopped, false), (Act.StoppedLate, true)] {
+        provide { Machine, Recorder(act), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            install(["uv", "yarn"])?
+            std.sys.Fs.make_dir_all("/home/ada/.cache/yarn/v6")?
+            std.sys.write_text("/home/ada/.cache/yarn/v6/a", "x")?
+            let r = cleaned("clean --force --yes", "", false)?
+            assert r.status == 130 && r.trash && r.npm && std.sys.Fs.exists("/home/ada/.cache/yarn/v6/a")?
+            assert started() == "/ $UV\n" && std.sys.Signals.Test.open_count() == 0
+            assert r.err == "mdoctor: interrupted. Nothing more was deleted.\n"
+            assert logged(r)? == ["1970-01-01T00:00:00Z dev_caches /home/ada/.cache/uv ${if cleaned_it { "cleaned: " } else { "failed: the command was interrupted" }}"]
+        }
+    }
+}
+
+test "a command that a fresh plan doesn't hold is not run" {
+    provide { Machine, Recorder(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?), std.sys.Stdio.Uninstalls } {
+        install(["uv"])?
+        let r = cleaned("clean --force -m dev_caches", "y\n", true)?
+        assert r.status == 0 && started() == "" && std.sys.Fs.exists(UV_FILE)? && !r.npm
+        assert logged(r)?[0] == "1970-01-01T00:00:00Z dev_caches /home/ada/.cache/uv skipped: only uv may clean it, and 'uv' was not found"
+    }
+}
+
+test "a narrow terminal still shows the whole command" {
+    provide { Machine, Recorder(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        install(["uv"])?
+        let r = cleaned_as(mdoctor.view.Paint { on: false, styled: true, width: 40 }, "clean -m dev_caches", "", true)?
+        let joined = r.out.replace("│", "").replace(" ", "").replace("\n", "")
+        assert joined.contains(UV.replace(" ", ""))
+    }
 }
 
 test "the score matches the original's formula" {

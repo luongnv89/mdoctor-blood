@@ -15,7 +15,7 @@ priv layer std.sys.Fs.AlmostFull: std.sys.Fs needs { std.sys.Fs } {
 priv fn put(mut l: Log, path: str) needs { std.sys.Fs, std.sys.Stdio } { l.add("2026-01-02T03:04:05Z", "trash", path, .Deleted, "") }
 
 /// One line of the log, as it must be in the file.
-priv fn line(path: str) -> str { "{\"timestamp\":\"2026-01-02T03:04:05Z\",\"module\":\"trash\",\"path\":\"$path\",\"outcome\":\"deleted\",\"reason\":\"\"}\n" }
+priv fn line(path: str) -> str { "{\"timestamp\":\"2026-01-02T03:04:05Z\",\"module\":\"trash\",\"path\":\"$path\",\"outcome\":\"deleted\",\"reason\":\"\",\"command\":\"\"}\n" }
 
 /// A log file that already holds `bytes` bytes.
 priv fn fill(bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -43,7 +43,7 @@ test "odd paths and reasons come back as they were, each on one line" {
         let lines = std.sys.Fs.read_text(file(HOME))?.lines()
         assert lines.len() == paths.len()
         for i in 0..lines.len() {
-            assert std.json.decode<Entry>(lines[i])? == Entry { timestamp: "t", module: "trash", path: paths[i].clone(), outcome: "failed", reason: "why ${paths[i]}" }
+            assert std.json.decode<Entry>(lines[i])? == Entry { timestamp: "t", module: "trash", path: paths[i].clone(), outcome: "failed", reason: "why ${paths[i]}", command: "" }
         }
     }
 }
@@ -123,5 +123,20 @@ test "a line that only partly fits on the disk is taken back" {
         put(mut l, "/a")
         assert !l.complete() && std.sys.Fs.read_text(file(HOME))? == "xxx"
         assert std.sys.Stdio.Capture.stderr_text()?.contains("No space left on device")
+    }
+}
+
+test "a command is one item, with a line for each folder it cleans" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let l = Log.start(HOME, ["dev_caches"])
+        l.add_command("t", "dev_caches", ["/a", "/b"], "tool clean 'x y'", .Cleaned, "")
+        l.add_command("t", "dev_caches", ["/c"], "other", .Failed, "why")
+        assert l.counts[0].deleted == 1 && l.counts[0].failed == 1 && l.counts[0].skipped == 0
+        let seen: Vec<str> = []
+        for line in std.sys.Fs.read_text(file(HOME))?.lines() {
+            let e = std.json.decode<Entry>(line)?
+            seen.push("${e.path} ${e.outcome} ${e.reason} ${e.command}")
+        }
+        assert seen == ["/a cleaned  tool clean 'x y'", "/b cleaned  tool clean 'x y'", "/c failed why other"]
     }
 }

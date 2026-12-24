@@ -786,11 +786,13 @@ test "a step names a cleanup module only for what that module cleans" {
             "~/Library/Caches/Homebrew (3.00 GB): run 'brew cleanup --prune=all' to delete the downloads of Homebrew",
             "The rest of ~/Library/Caches (2.00 GB): preview what can go with 'mdoctor clean -m caches'",
         ]
-        // On Linux, `caches` cleans all of ~/.cache, and nothing cleans ~/.Trash.
+        // On Linux, `caches` cleans ~/.cache but for the folders of tools, and nothing cleans ~/.Trash.
         let b = mdoctor.probe.Answers.new()
-        sized(mut b, [("/home/ada/.cache/uv", 2 * GB), ("/home/ada/.cache/huggingface", 2 * GB), ("/home/ada/.Trash/x", 0), ("/home/ada/.Trash", 2 * GB), ("/home/ada/.local/share/steam", GB)])?
+        sized(mut b, [("/home/ada/.cache/uv/x", 0), ("/home/ada/.cache/uv", 2 * GB), ("/home/ada/.cache/huggingface", 2 * GB), ("/home/ada/.Trash/x", 0), ("/home/ada/.Trash", 2 * GB), ("/home/ada/.local/share/steam", GB), ("/home/ada/.local/share/pnpm/store", 0), ("/home/ada/.local/share/pnpm", 3 * GB)])?
         assert storage(debian(), b).actions == [
-            "~/.cache (4.00 GB): preview what can go with 'mdoctor clean -m caches'",
+            "~/.local/share/pnpm (3.00 GB): run 'pnpm store prune' to delete the packages that no project uses",
+            "~/.cache/uv (2.00 GB): preview what can go with 'mdoctor clean -m dev_caches'",
+            "The rest of ~/.cache (2.00 GB): preview what can go with 'mdoctor clean -m caches'",
             "~/.Trash (2.00 GB): review it and remove what you no longer need",
             "~/.local/share/steam (1.00 GB): an app keeps its data here, so delete what you no longer need in the app itself",
         ]

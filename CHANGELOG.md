@@ -10,6 +10,7 @@ The first version: [mdoctor](https://github.com/luongnv89/mdoctor) 5.0.0, rewrit
 
 - `check` runs the health checks, gives a score and saves a Markdown report. `--json` writes the same fields as the original.
 - `clean` shows what a cleanup would delete. With `--force` it asks, deletes and writes a log. `--interactive` lets you choose the modules.
+- `clean` cleans the caches of pip, uv, pre-commit, Go, Yarn 1 and CocoaPods with [the command of the tool](docs/safety.md#caches-that-their-own-tool-cleans). A tool that is missing or fails is reported, and its files stay.
 - `fix` prints the commands that solve a problem, and never runs them.
 - `diagnose` finds out why a machine is slow.
 - `benchmark` measures disk, network and CPU speed.

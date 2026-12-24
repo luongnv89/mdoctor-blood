@@ -1,0 +1,140 @@
+namespace mdoctor.tools
+
+priv const HOME: str = "/Users/ada"
+
+priv fn machine(os: mdoctor.host.Os) -> mdoctor.host.Host { mdoctor.host.Host { os, name: "", home: HOME } }
+
+priv fn tool(name: str) -> Tool needs { std.test.Asserts } {
+    for t in all(machine(.MacOs), Map.new()) {
+        if t.name == name { return t.clone() }
+    }
+    assert false
+    Tool { name: "", programs: [], folders: [] }
+}
+
+/// A command of the words in `line`.
+priv fn typed(line: str) -> Command { Command { module: "m", argv: mdoctor.text.words(line), what: "everything", folders: [], filled: [] } }
+
+test "each tool cleans one folder, which its command names" {
+    provide { std.sys.MemFs } {
+        let cases = [
+            ("pip", "/c/x", "env PIP_CACHE_DIR=/c/x p cache purge"),
+            ("uv", "/c/x", "env UV_NO_CACHE=0 UV_CACHE_DIR=/c/x p --no-config cache clean"),
+            ("pre-commit", "/c/x", "env PRE_COMMIT_HOME=/c/x p clean"),
+            // An old Go cleans pkg/mod in GOPATH: that must be this folder, or be in it.
+            ("Go", "/g/pkg/mod", "env GOTOOLCHAIN=local GOPATH=/g GOMODCACHE=/g/pkg/mod p clean -modcache"),
+            ("Go", "/c/x", "env GOTOOLCHAIN=local GOPATH=/c/x GOMODCACHE=/c/x p clean -modcache"),
+            ("Yarn", "/c/x", "env COREPACK_ENABLE_NETWORK=0 YARN_IGNORE_PATH=1 p cache clean --cache-folder /c/x"),
+            ("CocoaPods", "/c/x", "env CP_CACHE_DIR=/c/x p cache clean --all"),
+        ]
+        for (name, dir, want) in cases {
+            let .Ok(c) = tool(name).command("m", .Some("p"), dir) else { assert false }
+            assert std.text.join(c.argv, " ") == want && c.probe().argv == c.argv && c.probe().cwd == "/" && !c.root
+            assert c.folders[0] == dir && c.folders.len() == (if name == "pre-commit" { 2 } else { 1 }) && c.refused() is .None
+        }
+        // Every tool that is run is among them.
+        for t in all(machine(.MacOs), Map.new()) { assert t.programs.is_empty() || (cases.any { x => x.0 == t.name }) }
+        assert tool("Go").command("m", .Some("go"), "/a:/b") is .Err(why) && why.contains("':'")
+        assert tool("uv").command("m", .None, "/c/x") is .Err(why) && why == "only uv may clean it, and 'uv' was not found"
+        for name in ["pnpm", "conda"] { assert tool(name).command("m", .Some("p"), "/c/x") is .Err(why) && why.contains("Run it yourself") }
+    }
+}
+
+test "the guard knows exactly the usual folders of the tools" {
+    let usual: Vec<str> = ["$HOME/.pre-commit"]
+    for t in all(machine(.MacOs), Map.new()) {
+        for d in t.folders { usual.push(d.clone()) }
+    }
+    let known = ["$HOME/$d" for d in mdoctor.safety.TOOL_FOLDERS]
+    usual.sort()
+    known.sort()
+    assert usual == known
+    for t in all(machine(.Debian), Map.new()) {
+        for d in t.folders { assert known.contains(d) && !d.contains("Library") }
+    }
+}
+
+test "an option that turns off a check is refused, and one that skips a question is not" {
+    for line in ["npm cache clean --force", "uv cache clean --force=true", "conda clean -f", "conda clean --force-pkgs-dirs -y"] { assert typed(line).refused() is .Some(why) && why.contains("turns off a check") }
+    for line in ["conda clean --all -y", "pod cache clean --all", "tool --no-force-x", "tool -ff"] { assert typed(line).refused() is .None }
+}
+
+test "root is only for a command that says so, and never asks for a password" {
+    for line in ["sudo apt-get clean", "sudo -n apt-get clean", "env doas x", "su -c x"] { assert typed(line).refused() is .Some(why) && why.contains("without saying that it needs root") }
+    let c = typed("apt-get clean")
+    assert c.probe().argv == ["apt-get", "clean"]
+    c.root = true
+    assert c.refused() is .None && c.probe().argv == ["sudo", "-n", "apt-get", "clean"] && c.line() == "sudo -n apt-get clean"
+}
+
+test "a refused command is blocked whatever the guard says" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("$HOME/.cache/uv")?
+        std.sys.write_text("$HOME/.cache/uv/a", "x")?
+        let g = mdoctor.safety.Guard.open(HOME, "$HOME/none")
+        let .Ok(c) = tool("uv").command("m", .Some("uv"), "$HOME/.cache/uv") else { assert false }
+        assert c.blocked(g) is .None
+        c.argv.push("--force")
+        assert c.blocked(g) is .Some(b) && !b.gone && b.why.contains("--force")
+        // The legacy folder of pre-commit counts too, also when only that one is protected.
+        std.sys.write_text("$HOME/list", "~/.pre-commit/mine\n")?
+        std.sys.Fs.make_dir_all("$HOME/.cache/pre-commit")?
+        std.sys.write_text("$HOME/.cache/pre-commit/a", "x")?
+        let .Ok(d) = tool("pre-commit").command("m", .Some("pre-commit"), "$HOME/.cache/pre-commit") else { assert false }
+        assert d.blocked(g) is .None
+        assert d.blocked(mdoctor.safety.Guard.open(HOME, "$HOME/list")) is .Some(b) && b.folder == "$HOME/.pre-commit"
+        std.sys.Fs.remove_tree("$HOME/.cache/uv/a")?
+        let .Ok(e) = tool("uv").command("m", .Some("uv"), "$HOME/.cache/uv") else { assert false }
+        assert e.blocked(g) is .Some(b) && b.gone
+    }
+}
+
+/// Folders called `locked` can't be listed.
+priv layer std.sys.Fs.Closed: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir.ends_with("/locked") { fail std.sys.io_of(std.os.EACCES, dir) }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "a folder that can't be read counts as one file" {
+    provide { std.sys.MemFs, std.sys.Fs.Closed } {
+        std.sys.Fs.make_dir_all("/c/x/locked/y")?
+        assert removable(["/c"], [], 99) == 1 && removable(["/c/x/locked"], [], 99) == 1
+        std.sys.write_text("/c/a", "x")?
+        assert removable(["/c"], [], 99) == 2
+    }
+}
+
+test "only what a command removes is counted" {
+    provide { std.sys.MemFs } {
+        for f in ["http/a/b", "http-v2/a", "wheels/x/a-1.whl", "wheels/x/origin.json", "selfcheck/a"] {
+            std.sys.Fs.make_dir_all(std.path.parent("/c/$f")?)?
+            std.sys.write_text("/c/$f", "x")?
+        }
+        std.sys.Fs.make_dir_all("/c/empty/deep")?
+        assert removable(["/c"], tool("pip").parts, 99) == 3 && removable(["/c"], [], 99) == 5
+        assert removable(["/c"], [], 2) == 2 && removable(["/c/empty"], [], 99) == 0 && removable(["/missing"], [], 99) == 0
+        assert removable(["/c", "/c/http"], [], 99) == 6
+        // A link counts once and is not followed.
+        std.sys.Fs.symlink("/c", "/c/empty/loop")?
+        assert removable(["/c/empty"], [], 99) == 1
+    }
+}
+
+test "a command did its work only when it ended well and something is gone" {
+    let c = typed("tool clean")
+    let done = mdoctor.probe.Reply { started: true, code: 0 }
+    assert c.problem(done, 5, 4) is .None && c.problem(done, 1, 0) is .None
+    for after in [5u64, 6] { assert c.problem(done, 5, after) == .Some("the command ended without an error, but removed nothing") }
+    assert c.problem(mdoctor.probe.Reply {}, 5, 0) == .Some("the command could not be started")
+    assert c.problem(mdoctor.probe.Reply { started: true, timed_out: true }, 5, 0) == .Some("the command was stopped after 10 minutes")
+    assert c.problem(mdoctor.probe.Reply { started: true, code: 3 }, 5, 0) == .Some("the command failed: tool ended with exit status 3")
+}
+
+test "a command can be copied into a shell" {
+    let c = typed("env")
+    for w in ["A=/Users/Ada L/.cache", "it's", "é/ü", "$$(rm x)", "plain-1.0_x/y"] { c.argv.push(w.clone()) }
+    assert c.line() == "env 'A=/Users/Ada L/.cache' 'it'\\''s' é/ü '$$(rm x)' plain-1.0_x/y"
+}

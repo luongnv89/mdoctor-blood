@@ -6,7 +6,7 @@ What `mdoctor clean` can delete, how to protect a path from it, and what to do w
 
 This page is about this program, not about the original mdoctor, which cleans more and has other rules. Both are called `mdoctor`. `mdoctor version` must end with `(Blood)`. If you built this one yourself, use its path, such as `./mdoctor`.
 
-`mdoctor clean --force` is the only command that deletes files mdoctor didn't make itself. `mdoctor fix` only prints commands, and the checks and the whitelist below don't cover those when you run them. The exception is `mdoctor clean` itself, which `mdoctor fix disk` prints with `--force`.
+`mdoctor clean --force` is the only command that deletes files mdoctor didn't make itself, or lets another tool do it. `mdoctor fix` only prints commands, and the checks and the whitelist below don't cover those when you run them. The exception is `mdoctor clean` itself, which `mdoctor fix disk` prints with `--force`.
 
 ## What can be deleted
 
@@ -29,13 +29,45 @@ With an age limit, an item is deleted when its last change was more days ago. Wi
 
 > **`--days N` replaces every limit in the table at once**, and so does `DAYS_OLD_OVERRIDE`. `mdoctor clean --force --days 1` also deletes iOS backups that are a few days old. Use `--days` together with `-m`.
 
+### Caches that their own tool cleans
+
+`dev_caches` runs these commands. The preview shows each one in full, with its folder and size:
+
+| Tool | Command | What it deletes |
+|---|---|---|
+| pip | `pip3 cache purge` | Downloads and built packages in `~/.cache/pip`, on a Mac also in `~/Library/Caches/pip` |
+| uv | `uv cache clean` | All of `~/.cache/uv` |
+| pre-commit | `pre-commit clean` | All of `~/.cache/pre-commit`, and `~/.pre-commit` of old versions |
+| Go | `go clean -modcache` | All of `~/go/pkg/mod`: the downloads, and the modules unpacked from them |
+| Yarn 1 | `yarn cache clean` | All of `~/.cache/yarn`, on a Mac also of `~/Library/Caches/Yarn` |
+| CocoaPods | `pod cache clean --all` | `Pods` in `~/Library/Caches/CocoaPods`, on a Mac |
+
+If you moved a cache with `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `PRE_COMMIT_HOME`, `GOMODCACHE`, `GOPATH`, `YARN_CACHE_FOLDER`, `CP_CACHE_DIR` or `XDG_CACHE_HOME`, that folder gets a command too. It must be in one of the known folders, such as `~/.cache`.
+
+- **The command names the folder**, for example `env PIP_CACHE_DIR=/home/ada/.cache/pip pip3 cache purge`. This wins over the settings of the tool, so the command can't clean another folder than the one in the preview. It runs in `/`, where no project changes what the tool does.
+- **The tool's own checks stay on.** No option such as `--force` is passed. uv, for example, waits when another uv uses the cache. mdoctor stops a command after 10 minutes.
+- **No `sudo`.** No command needs it. One that did would have to be marked for it in the code. It would then run with `sudo -n`, which fails instead of asking for a password.
+- **There is no second way.** If the tool isn't on your `PATH`, fails, or removes nothing, mdoctor reports that and leaves the files alone. No module deletes these folders itself, also when a variable puts one in a folder that mdoctor empties, such as `~/.npm`: they are left to the command.
+
+These caches mdoctor leaves alone, because their command can't be held to the folder:
+
+| Folder | Why | What you can run |
+|---|---|---|
+| `~/.local/share/pnpm/store`, on a Mac `~/Library/pnpm/store` | The command also deletes in pnpm's other folders, such as that of your global packages | `pnpm store prune` |
+| `~/miniconda3/pkgs`, `~/anaconda3/pkgs` and those in `CONDA_PKGS_DIRS` | conda always adds the package folders from its settings files | `conda clean --all` |
+
+mdoctor doesn't know a folder that you set only in a settings file of the tool, such as `pip.conf` or `uv.toml`. If it is in `~/.cache`, on a Mac `~/Library/Caches`, `caches` deletes it like any other folder there. [Protect it](#protect-a-path) if you don't want that.
+
+### Caches that mdoctor deletes itself
+
 `dev_caches` empties these folders in your home directory:
 
-- npm, Yarn, pnpm: `.npm`, `.yarn/cache`, `.cache/yarn`, `.local/share/pnpm/store`
-- Python: `.cache/pip`, `.cache/uv`, `.cache/pre-commit`, `miniconda3/pkgs`, `anaconda3/pkgs`
-- Java: `.m2/repository`, `.gradle/caches`
-- Go, Rust, Puppeteer: `go/pkg/mod/cache`, `.cargo/registry/cache`, `.cache/puppeteer`
-- on a Mac also `Library/pnpm/store` and the folders `npm`, `Yarn`, `pip` and `CocoaPods` in `Library/Caches`
+| Folder | Why not the tool's own command |
+|---|---|
+| `.npm`, on a Mac also `Library/Caches/npm` | `npm cache clean` refuses to work without `--force` |
+| `.yarn/cache` | The command of Yarn 2 and later cleans the cache of the current project or the one in `~/.yarn/berry`, not this folder |
+| `.m2/repository`, `.gradle/caches`, `.cargo/registry/cache` | Maven, Gradle and Cargo have no command that empties it |
+| `.cache/puppeteer` | Its command comes through `npx`, which can download it first |
 
 ### What comes back and what doesn't
 
@@ -49,11 +81,12 @@ With an age limit, an item is deleted when its last change was more days ago. Wi
 
 ## What is never deleted
 
-A path is deleted only if it passes every check in [`src/safety.blood`](../src/safety.blood), once for the preview and again right before the deletion. This leaves alone:
+A path is deleted only if it passes every check in [`src/safety.blood`](../src/safety.blood), once for the preview and again right before the deletion. The folder of a [tool's command](#caches-that-their-own-tool-cleans) is checked there too, both times. This leaves alone:
 
-- everything outside 20 known cache, log and trash folders in your home directory, and those folders themselves
+- everything outside 15 known cache, log and trash folders and the caches of the tools above, all in your home directory. The 15 folders themselves stay too
 - system folders, and standard folders such as `Documents`, `Desktop` and `.ssh`
-- what a symbolic link leads to. A link directly in one of the folders stays too. One deeper inside goes with its folder, but is never followed
+- a tool's cache that is a symbolic link, or has one directly in it
+- otherwise what a symbolic link leads to. A link directly in one of the folders stays too. One deeper inside goes with its folder, but is never followed
 - what your [whitelist](#protect-a-path) protects
 
 If your home directory is itself in a system folder, such as `/root` or `/var/home/ada`, nothing is deleted at all.
@@ -64,7 +97,7 @@ Some modules leave more alone:
 - `caches` skips Homebrew's folder when Homebrew is installed. `brew cleanup` is for that.
 - `crash_reports` only lists core dumps, and everything in `/var/crash` and `/var/lib/systemd/coredump`.
 
-mdoctor never uses `sudo`.
+mdoctor never uses `sudo`, also not for the command of a tool.
 
 ## Protect a path
 
@@ -85,7 +118,7 @@ $ mdoctor clean -m caches
 Whitelist: ~/.config/mdoctor/cleanup_whitelist (2 entries)
 
 caches — 1 item(s), 8 KB
-         8 KB  ~/.cache/pip
+         8 KB  ~/.cache/fontconfig
 
 Left alone
   ~/.cache/huggingface — protected by your whitelist
@@ -105,7 +138,7 @@ These mistakes give no message, and nothing is protected:
 The other rules:
 
 - Start a path with `/` or `~/`. mdoctor doesn't understand `$HOME`, and cleans nothing until such a line is fixed. The same goes for a file that it can't read.
-- A path protects itself and everything in it. mdoctor deletes a listed item as a whole or not at all, so `~/.cache/huggingface/hub` protects all of `~/.cache/huggingface`.
+- A path protects itself and everything in it. mdoctor deletes a listed item as a whole or not at all, and runs a tool's command only if nothing in its folder is protected, so `~/.cache/huggingface/hub` protects all of `~/.cache/huggingface`.
 - A `*` protects the whole folder that holds it: `~/.cache/hug*` protects all of `~/.cache`.
 - Upper and lower case are the same.
 
@@ -129,12 +162,13 @@ mdoctor can't restore anything. What you can do is find out what is gone, and ge
 2. **Find out what was deleted.** Forced runs write a log:
 
    ```sh
-   grep -E '"outcome":"(deleted|failed)"' ~/.mdoctor-blood/cleanup.jsonl
+   grep -E '"outcome":"(deleted|cleaned|failed)"' ~/.mdoctor-blood/cleanup.jsonl
    ```
 
    Each line has the time, the module and the path. The README describes [the format](../README.md#cleanup-log). When you read it, keep in mind:
 
    - A deleted folder is one line. The files that were in it are not named.
+   - `cleaned` means that a tool removed files in that folder with the `command` in the line.
    - `failed` can mean that a part of a folder is gone.
    - Older lines are in `cleanup.jsonl.1`. Lines older than those are lost, because each file holds at most 1 MiB.
    - The log can have gaps. mdoctor said so during the cleanup if it could not write it. If the cleanup was interrupted, for example with Ctrl-C, a part of the item it was working on can be gone without a line. Compare the log with your saved preview.
@@ -160,5 +194,7 @@ If mdoctor deleted something that this page says is left alone, please [report i
 
 - There is no undo.
 - On macOS, `clean --force` has been tested only with an in-memory file system, not on real files yet. See the [status](../README.md#status).
+- CocoaPods could not be tried. Its command follows from its source code.
+- A pip older than 23.3 doesn't know the downloads of newer versions and leaves them there.
 - A running program is recognized by its name. One that keeps its cache under another name isn't noticed.
 - You can get back less space than the sizes say, for example when files are shared by hard links.

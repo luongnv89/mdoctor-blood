@@ -1,4 +1,5 @@
-/// Plans what `mdoctor clean` may delete. Planning only reads; `mdoctor.safety` does the deleting.
+/// Plans what `mdoctor clean` may delete. Planning only reads; `mdoctor.safety` does the deleting, or a
+/// command from `mdoctor.tools`.
 namespace mdoctor.clean
 
 /// One file or folder to delete.
@@ -29,12 +30,14 @@ pub fn Note.text(n: Note, remark: str) -> str { "${n.size}  ${n.path} $remark" }
 
 pub struct Plan {
     pub targets: Vec<Target>
+    /// What is cleaned by the tool that owns it.
+    pub commands: Vec<mdoctor.tools.Command>
     pub skipped: Vec<Skipped>
     /// The files that are only listed. Those with the same heading follow each other.
     pub notes: Vec<Note>
 }
 
-pub fn Plan.new() -> Plan { Plan { targets: [], skipped: [], notes: [] } }
+pub fn Plan.new() -> Plan { Plan { targets: [], commands: [], skipped: [], notes: [] } }
 
 /// Leaves `path` alone. `plan` fills in the module.
 priv fn Plan.leave(mut p: Plan, path: str, why: str) { p.skipped.push(Skipped { module: "", path: path.clone(), why: why.clone() }) }
@@ -45,6 +48,11 @@ pub struct Context {
     /// Names of the running programs. `.None` when they could not be listed.
     pub running: Option<Vec<str>>
     pub has_brew: bool
+    /// The tools that own a cache here, and the program of each that is installed.
+    pub tools: Vec<mdoctor.tools.Tool>
+    pub programs: Map<str, str>
+    /// The plan also covers `dev_caches`, which reports the folders of the tools.
+    pub dev_caches: bool
     pub now_ns: i64
     /// Replaces each module's own age limit.
     pub days: Option<u64>
@@ -102,16 +110,11 @@ priv fn browsers(h: mdoctor.host.Host) -> Vec<Browser> {
     ]
 }
 
-/// Package caches that tools fill again when they need them.
+/// Package caches that tools fill again when they need them, and that mdoctor deletes itself. Those of
+/// the tools in `mdoctor.tools` are not among them. docs/safety.md says why each of these is.
 priv fn dev_dirs(h: mdoctor.host.Host) -> Vec<str> {
-    let v: Vec<str> = [
-        ".npm", ".yarn/cache", ".cache/yarn", ".local/share/pnpm/store", ".cache/pip", "miniconda3/pkgs", "anaconda3/pkgs",
-        ".m2/repository", ".gradle/caches", "go/pkg/mod/cache", ".cargo/registry/cache", ".cache/uv", ".cache/pre-commit",
-        ".cache/puppeteer",
-    ]
-    if h.mac() {
-        for d in ["Library/Caches/npm", "Library/Caches/Yarn", "Library/pnpm/store", "Library/Caches/pip", "Library/Caches/CocoaPods"] { v.push(d.clone()) }
-    }
+    let v: Vec<str> = [".npm", ".yarn/cache", ".m2/repository", ".gradle/caches", ".cargo/registry/cache", ".cache/puppeteer"]
+    if h.mac() { v.push("Library/Caches/npm") }
     v
 }
 
@@ -155,13 +158,29 @@ pub struct Cleaner {
 /// none, or when what it empties there has nothing in it.
 pub fn cleaner(path: str, h: mdoctor.host.Host) -> Option<Cleaner> needs { std.sys.Fs } {
     if h.home.is_empty() { return .None }
+    // `caches` leaves them to their tools. One that isn't installed or can't be used is reported by
+    // `dev_caches` itself.
+    let cleaned: Vec<Place> = []
+    for t in mdoctor.tools.all(h, Map.new()) {
+        for d in t.folders {
+            let runs = !t.programs.is_empty()
+            if path == d || path.starts_with("$d/") {
+                return if runs && holds_target(Place { dir: d.clone() }) { .Some(Cleaner { module: "dev_caches", places: [Place { dir: path.clone() }] }) } else { .None }
+            }
+            if runs { cleaned.push(Place { dir: d.clone() }) }
+        }
+    }
     // `caches` leaves it to 'brew cleanup'.
     for p in places("caches", h) {
         if "$path/".starts_with("${p.dir}/$BREW_CACHE/") { return .None }
     }
     for m in mdoctor.registry.of_kind(mdoctor.registry.modules(h.os), .Clean) {
         let inside: Vec<Place> = []
-        for p in places(m.name, h) {
+        let all = places(m.name, h)
+        if m.name == "dev_caches" {
+            for p in cleaned { all.push(p.clone()) }
+        }
+        for p in all {
             let around = path == p.dir || path.starts_with("${p.dir}/")
             if (!around && !p.dir.starts_with("$path/")) || !holds_target(p) { continue }
             if around { return .Some(Cleaner { module: m.name.clone(), places: [Place { dir: path.clone(), days: p.days }] }) }
@@ -231,12 +250,16 @@ pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
     if home.is_empty() { return }
     let mac = c.host.mac()
     let before = p.skipped.len()
+    let first = p.targets.len()
     match module {
-        "trash" | "ios_backups" | "xcode" | "dev_caches" => for d in places(module, c.host) {
-            match d.days {
-                .None => children(module, d.dir, mut p),
-                .Some(limit) => old_dirs(module, d.dir, c.days ?? limit, c, mut p),
+        "trash" | "ios_backups" | "xcode" | "dev_caches" => {
+            for d in places(module, c.host) {
+                match d.days {
+                    .None => children(module, d.dir, mut p),
+                    .Some(limit) => old_dirs(module, d.dir, c.days ?? limit, c, mut p),
+                }
             }
+            if module == "dev_caches" { tool_caches(module, c, mut p) }
         },
         "caches" => for d in places(module, c.host) { caches(d.dir, c, mut p) },
         "logs" => {
@@ -254,7 +277,89 @@ pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
         },
         _ => (),
     }
+    // `caches` looks at each entry itself, before it asks whether a program uses it.
+    if module != "caches" { leave_to_tools(c, first, mut p) }
     for i in before..p.skipped.len() { p.skipped[i].module = module.clone() }
+}
+
+/// Plans the command of each tool that owns a cache, or leaves its folders alone with the reason.
+priv fn tool_caches(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
+    for t in c.tools {
+        let seen: Vec<str> = []
+        for d in t.folders {
+            // Two settings can name the same folder, also through a link.
+            let real = std.sys.Fs.resolve(d) ?? d.clone()
+            if (seen.any { s => mdoctor.safety.covers(s, real) }) { continue }
+            seen.push(real)
+            match t.command(module, c.programs.lookup(t.name), d) {
+                .Ok(x) => if !x.filled.is_empty() { p.commands.push(x.clone()) },
+                .Err(why) => if mdoctor.tools.removable([d.clone()], t.parts, 1) > 0 { p.leave(d, why) },
+            }
+        }
+    }
+}
+
+/// A folder that a tool owns.
+priv struct Owned {
+    tool: str
+    dir: str
+    /// The folder with its links resolved.
+    real: str
+    parts: Vec<mdoctor.tools.Part>
+}
+
+priv fn owned_folders(c: Context) -> Vec<Owned> needs { std.sys.Fs } {
+    let v: Vec<Owned> = []
+    for t in c.tools {
+        for d in t.folders { v.push(Owned { tool: t.name.clone(), dir: d.clone(), real: std.sys.Fs.resolve(d) ?? d.clone(), parts: t.parts.clone() }) }
+    }
+    v
+}
+
+/// Why something that holds the folder `o`, or is in it, is left alone.
+priv fn Owned.why(o: Owned, home: str) -> str { "only ${o.tool} may clean its cache in ${mdoctor.text.tilde(o.dir, home)}" }
+
+priv const LEFT_TO_DEV: str = "left to 'mdoctor clean -m dev_caches'"
+
+/// The folder in `all` that `path` is, lies in or holds, and whether `path` is it or lies in it.
+priv fn owned(all: Vec<Owned>, path: str) -> Option<(Owned, bool)> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    for o in all {
+        if mdoctor.safety.covers(o.dir, path) || mdoctor.safety.covers(o.real, real) { return .Some((o.clone(), true)) }
+        if mdoctor.safety.covers(path, o.dir) || mdoctor.safety.covers(real, o.real) { return .Some((o.clone(), false)) }
+    }
+    .None
+}
+
+/// Takes the targets from number `first` on out of `p` that are in the folder of a tool or hold one:
+/// a variable can put it in a folder that a module empties. mdoctor never deletes there itself, also
+/// when the tool is missing or its command is refused.
+priv fn leave_to_tools(c: Context, first: u64, mut p: Plan) needs { std.sys.Fs } {
+    if p.targets.len() == first { return }
+    let tools = owned_folders(c)
+    let told = Set.new()
+    let keep: Vec<Target> = [t.clone() for t in p.targets[0..first]]
+    for t in p.targets[first..].to_vec() {
+        // The guard refuses a link and says so, wherever it leads.
+        let link = (try std.sys.Fs.lstat(t.path)).ok() is .Some(st) && st.kind is .Symlink && !tools.any { o => o.dir == t.path }
+        if link {
+            keep.push(t.clone())
+            continue
+        }
+        let .Some((o, inside)) = owned(tools, t.path) else {
+            keep.push(t.clone())
+            continue
+        }
+        if !inside {
+            p.leave(t.path, o.why(c.host.home))
+            continue
+        }
+        // One line for the folder, not one for each entry. `tool_caches` gives it when the tool has
+        // something to remove there.
+        if !told.insert(o.dir.clone()) || c.dev_caches && mdoctor.tools.removable([o.dir.clone()], o.parts, 1) > 0 { continue }
+        p.leave(o.dir, if c.dev_caches { "only ${o.tool} may clean it" } else { LEFT_TO_DEV })
+    }
+    p.targets = keep
 }
 
 /// Why a browser's cache must be left alone right now.
@@ -271,10 +376,16 @@ priv fn caches(dir: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
         p.leave(dir, "can't tell which apps are running")
         return
     }
+    let tools = owned_folders(c)
     for e in entries(dir, mut p) {
         let path = "$dir/${e.name}"
         if e.name == BREW_CACHE && c.has_brew {
             p.leave(path, "left to 'brew cleanup'")
+            continue
+        }
+        if owned(tools, path) is .Some((o, _)) {
+            // In a plan with `dev_caches` the folder itself has its line there.
+            if o.dir != path { p.leave(path, o.why(c.host.home)) } else if !c.dev_caches { p.leave(path, LEFT_TO_DEV) }
             continue
         }
         if cache_owner(c, e.name, path) is .Some(app) {
@@ -403,6 +514,14 @@ pub fn dropped(a: Vec<Target>, b: Plan) -> Vec<Skipped> {
     [Skipped { module: t.module.clone(), path: t.path.clone(), why: reason(reasons, t) } for t in a if !later.contains(t.path)]
 }
 
+/// The commands of `a` that `b` holds too, unchanged.
+pub fn commands_in_both(a: Vec<mdoctor.tools.Command>, b: Vec<mdoctor.tools.Command>) -> Vec<mdoctor.tools.Command> { [x.clone() for x in a if b.contains(x)] }
+
+/// The commands of `a` that `commands_in_both` drops, like `dropped`.
+pub fn dropped_commands(a: Vec<mdoctor.tools.Command>, b: Plan) -> Vec<Skipped> {
+    dropped([Target { module: x.module.clone(), path: x.place() } for x in a if !b.commands.contains(x)], b)
+}
+
 priv fn reason(reasons: Map<str, str>, t: Target) -> str {
     let end = t.path.len()
     while end > 0 {
@@ -410,6 +529,25 @@ priv fn reason(reasons: Map<str, str>, t: Target) -> str {
         end = std.text.rfind(t.path[0..end], "/") ?? 0
     }
     "changed since the preview"
+}
+
+/// The folders that `commands` clean, to measure them like targets.
+pub fn command_folders(commands: Vec<mdoctor.tools.Command>) -> Vec<Target> {
+    let v: Vec<Target> = []
+    for x in commands {
+        for d in x.filled { v.push(Target { module: x.module.clone(), path: d.clone() }) }
+    }
+    v
+}
+
+/// The size of what `x` cleans in `sizes`.
+pub fn command_size(x: mdoctor.tools.Command, sizes: Map<str, u64>) -> u64 { x.filled.fold(0u64, { n, d => n + (sizes.lookup(d) ?? 0) }) }
+
+/// What `x` freed, from the sizes `before` and `after` it ran. Something new can be there by then.
+pub fn freed(x: mdoctor.tools.Command, before: Map<str, u64>, after: Map<str, u64>) -> u64 {
+    let had = command_size(x, before)
+    let left = command_size(x, after)
+    if had > left { had - left } else { 0 }
 }
 
 /// Commands that measure `targets`, 100 paths at a time.

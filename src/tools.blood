@@ -1,0 +1,291 @@
+/// Cleans a cache with the command of the tool that owns it. Every module that cleans this way
+/// follows these rules:
+///
+/// 1. The command itself names the folder, in the way that wins over every setting of the tool. So it
+///    can only clean the folder that the preview shows. mdoctor doesn't ask a tool where its cache is:
+///    the answer can change before the command runs, and some tools download another version of
+///    themselves to give it. A tool that can't be held to one folder is not run.
+/// 2. The preview shows the command with its folders. Only a forced run starts it, and only if a plan
+///    made after the user agreed holds the same command.
+/// 3. `Guard.allows` accepts each folder, once for the preview and again right before the run. One
+///    whitelisted path in them stops the whole command.
+/// 4. No option turns off a check of the tool. One that only skips a question is allowed: the user has
+///    answered mdoctor.
+/// 5. A command that needs root says so in `root`. It then gets `sudo -n`, which fails instead of
+///    asking for a password. None needs it yet.
+/// 6. A tool that is missing, fails or removes nothing is reported. mdoctor never deletes the files
+///    instead.
+namespace mdoctor.tools
+
+/// Files that a command removes.
+@derive(Eq)
+pub struct Part {
+    /// Where they are in the folder. Empty: anywhere.
+    pub dir: str
+    /// How their names end. Empty: any name.
+    pub ending: str = ""
+}
+
+/// A program that has a command to clean its own cache.
+pub struct Tool {
+    pub name: str
+    /// What it can be called on `PATH`, the best name first. Empty when mdoctor doesn't run it.
+    pub programs: Vec<str>
+    /// The folders its cache can be in. Each gets a command of its own.
+    pub folders: Vec<str>
+    /// Folders that its command always cleans too.
+    always: Vec<str> = []
+    /// What the command removes, for the reader and as files. Without parts: every file.
+    what: str = "everything"
+    pub parts: Vec<Part> = []
+    /// The command for the user, and why mdoctor doesn't run it.
+    by_hand: str = ""
+}
+
+/// A command that the preview shows and a forced run starts.
+@derive(Eq)
+pub struct Command {
+    pub module: str
+    /// Without `sudo`, also when it needs that.
+    pub argv: Vec<str>
+    pub root: bool = false
+    pub what: str
+    pub parts: Vec<Part> = []
+    /// Every folder it can delete in. The guard judges them all.
+    pub folders: Vec<str>
+    /// Those that hold something to remove.
+    pub filled: Vec<str>
+}
+
+/// The variables that say where a tool keeps its cache.
+priv const SETTINGS: [str; 9] = [
+    "XDG_CACHE_HOME", "PIP_CACHE_DIR", "UV_CACHE_DIR", "PRE_COMMIT_HOME", "GOMODCACHE", "GOPATH", "YARN_CACHE_FOLDER", "CP_CACHE_DIR", "CONDA_PKGS_DIRS",
+]
+
+/// The values of the variables in `SETTINGS` that are set.
+pub fn settings() -> Map<str, str> needs { std.sys.Env } {
+    let m: Map<str, str> = Map.new()
+    for name in SETTINGS {
+        let value = std.sys.Env.var(name) ?? ""
+        if !value.is_empty() { m.insert(name.clone(), value) }
+    }
+    m
+}
+
+/// The tools that own a cache on this machine. `set` are the values from `settings`.
+pub fn all(h: mdoctor.host.Host, set: Map<str, str>) -> Vec<Tool> {
+    let mac = h.mac()
+    // Its usual folders, on every system and on a Mac, then those that variables name.
+    let shared = set.lookup("XDG_CACHE_HOME") ?? ""
+    let gopath = (set.lookup("GOPATH") ?? "").split(":")[0].clone()
+    let v: Vec<Tool> = [
+        Tool {
+            name: "pip"
+            programs: ["pip3", "pip"]
+            folders: places(h, [".cache/pip"], ["Library/Caches/pip"], [set.lookup("PIP_CACHE_DIR") ?? "", under(shared, "pip")])
+            what: "downloads and built packages"
+            parts: [Part { dir: "http" }, Part { dir: "http-v2" }, Part { dir: "wheels", ending: ".whl" }]
+        },
+        Tool { name: "uv", programs: ["uv"], folders: places(h, [".cache/uv"], [], [set.lookup("UV_CACHE_DIR") ?? "", under(shared, "uv")]) },
+        Tool {
+            name: "pre-commit"
+            programs: ["pre-commit"]
+            folders: places(h, [".cache/pre-commit"], [], [set.lookup("PRE_COMMIT_HOME") ?? "", under(shared, "pre-commit")])
+            always: ["${h.home}/.pre-commit"]
+        },
+        Tool { name: "Go", programs: ["go"], folders: places(h, ["go/pkg/mod"], [], [set.lookup("GOMODCACHE") ?? "", under(gopath, "pkg/mod")]) },
+        Tool {
+            name: "Yarn"
+            programs: ["yarn"]
+            folders: places(h, [".cache/yarn"], ["Library/Caches/Yarn"], [set.lookup("YARN_CACHE_FOLDER") ?? "", under(shared, "yarn")])
+        },
+        Tool {
+            name: "pnpm"
+            programs: []
+            folders: places(h, [".local/share/pnpm/store"], ["Library/pnpm/store"], [])
+            by_hand: "'pnpm store prune' deletes what no project uses. Run it yourself: it also deletes outside this folder"
+        },
+        Tool {
+            name: "conda"
+            programs: []
+            folders: places(h, ["miniconda3/pkgs", "anaconda3/pkgs"], [], (set.lookup("CONDA_PKGS_DIRS") ?? "").replace(",", ":").split(":"))
+            by_hand: "'conda clean --all' deletes what no environment uses. Run it yourself: it can't be held to this folder"
+        },
+    ]
+    if mac {
+        v.push(Tool {
+            name: "CocoaPods"
+            programs: ["pod"]
+            folders: places(h, ["Library/Caches/CocoaPods"], [], [set.lookup("CP_CACHE_DIR") ?? ""])
+            what: "downloaded pods"
+            parts: [Part { dir: "Pods" }]
+        })
+    }
+    v
+}
+
+priv fn under(dir: str, name: str) -> str { if dir.is_empty() { "" } else { "$dir/$name" } }
+
+/// The folders `usual`, on a Mac also `mac`, both in the home folder, and those of `named` that are
+/// full paths: what another one means depends on the tool.
+priv fn places(h: mdoctor.host.Host, usual: Vec<str>, mac: Vec<str>, named: Vec<str>) -> Vec<str> {
+    let v = ["${h.home}/$d" for d in usual]
+    if h.mac() {
+        for d in mac { v.push("${h.home}/$d") }
+    }
+    for d in named {
+        if mdoctor.safety.check_text(d) is .Some(_) { continue }
+        let dir = std.path.normalize(d)
+        if !v.contains(dir) { v.push(dir) }
+    }
+    v
+}
+
+/// The program of each tool that is on `PATH`, by the tool's name.
+pub fn installed(tools: Vec<Tool>) -> Map<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let m: Map<str, str> = Map.new()
+    for t in tools {
+        for p in t.programs {
+            if std.sys.which(p, .BinaryOnly) is .Some(_) {
+                m.insert(t.name.clone(), p.clone())
+                break
+            }
+        }
+    }
+    m
+}
+
+/// The command that cleans `folder` for `module`, or why there is none. `program` is what the tool is
+/// called here.
+pub fn Tool.command(t: Tool, module: str, program: Option<str>, folder: str) -> Result<Command, str> needs { std.sys.Fs } {
+    if t.programs.is_empty() { return .Err(t.by_hand.clone()) }
+    let .Some(name) = program else { return .Err("only ${t.name} may clean it, and '${t.programs[0]}' was not found") }
+    // GOPATH is a list.
+    if t.name == "Go" && folder.contains(":") { return .Err("Go can't be held to a folder with ':' in its path") }
+    let folders: Vec<str> = [folder.clone()]
+    for d in t.always { folders.push(d.clone()) }
+    let filled = [d.clone() for d in folders if removable([d.clone()], t.parts, 1) > 0]
+    .Ok(Command { module: module.clone(), argv: t.argv(name, folder), what: t.what.clone(), parts: t.parts.clone(), folders, filled })
+}
+
+/// The words of the command that cleans `f` and no other folder.
+priv fn Tool.argv(t: Tool, program: str, f: str) -> Vec<str> {
+    match t.name {
+        "pip" => ["env", "PIP_CACHE_DIR=$f", program.clone(), "cache", "purge"],
+        // With its setting no-cache, uv would clean a temporary folder instead.
+        "uv" => ["env", "UV_NO_CACHE=0", "UV_CACHE_DIR=$f", program.clone(), "--no-config", "cache", "clean"],
+        "pre-commit" => ["env", "PRE_COMMIT_HOME=$f", program.clone(), "clean"],
+        // Before 1.15, Go knows no GOMODCACHE and cleans pkg/mod in GOPATH.
+        "Go" => ["env", "GOTOOLCHAIN=local", "GOPATH=${if f.ends_with("/pkg/mod") { f[0..f.len() - "/pkg/mod".len()] } else { f }}", "GOMODCACHE=$f", program.clone(), "clean", "-modcache"],
+        // Neither Corepack nor the setting yarn-path may put another Yarn in its place.
+        "Yarn" => ["env", "COREPACK_ENABLE_NETWORK=0", "YARN_IGNORE_PATH=1", program.clone(), "cache", "clean", "--cache-folder", f.clone()],
+        "CocoaPods" => ["env", "CP_CACHE_DIR=$f", program.clone(), "cache", "clean", "--all"],
+        _ => [],
+    }
+}
+
+/// How many files in `dirs` are among `parts`, counted up to `limit`. Links count, and are not
+/// followed. A folder in them that can't be read counts as one file, because something can be in it.
+pub fn removable(dirs: Vec<str>, parts: Vec<Part>, limit: u64) -> u64 needs { std.sys.Fs } {
+    let every: Vec<Part> = if parts.is_empty() { [Part { dir: "" }] } else { parts.clone() }
+    let n: u64 = 0
+    for d in dirs {
+        for part in every {
+            let todo: Vec<str> = [if part.dir.is_empty() { d.clone() } else { "$d/${part.dir}" }]
+            while todo.try_pop() is .Some(dir) {
+                let found = try { std.sys.Fs.list(dir)? } catch {
+                    std.sys.IoError { kind: .NotFound, .. } => [],
+                    std.sys.IoError { .. } => {
+                        n += 1
+                        []
+                    },
+                }
+                for e in found {
+                    if e.kind is .Dir { todo.push("$dir/${e.name}") } else if e.name.ends_with(part.ending) { n += 1 }
+                    if n >= limit { return n }
+                }
+            }
+        }
+    }
+    n
+}
+
+/// Programs that give root.
+priv const BECOME_ROOT: [str; 3] = ["sudo", "doas", "su"]
+
+/// Why mdoctor doesn't run `c` whatever its folders are. The options that turn off a check are called
+/// `--force` in npm, uv and pnpm, and `--force-pkgs-dirs` in conda.
+pub fn Command.refused(c: Command) -> Option<str> {
+    for word in c.argv {
+        if word == "-f" || word.starts_with("--force") { return .Some("'$word' turns off a check of the tool") }
+        for program in BECOME_ROOT {
+            if word == program { return .Some("it uses '$word' without saying that it needs root") }
+        }
+    }
+    .None
+}
+
+/// Why a command must not run.
+pub struct Blocked {
+    /// The folder that is the reason, or the first one.
+    pub folder: str
+    /// Nothing is there any more.
+    pub gone: bool = false
+    pub why: str
+    pub step: str
+}
+
+/// Whether `c` may run right now: `.None`, or what is in the way.
+pub fn Command.blocked(c: Command, g: mdoctor.safety.Guard) -> Option<Blocked> needs { std.sys.Fs } {
+    if c.refused() is .Some(why) { return .Some(Blocked { folder: c.place(), why, step: "Please report this as a bug in mdoctor." }) }
+    for d in c.folders {
+        match g.allows(d) {
+            .None => (),
+            .Some(.Refused(r)) => return .Some(Blocked { folder: d.clone(), why: r.why(), step: r.next_step() }),
+            .Some(.Failed(e)) => return .Some(Blocked { folder: d.clone(), why: "$e", step: "Look at the folder and its permissions." }),
+            .Some(_) => return .Some(Blocked { folder: d.clone(), gone: true, why: "already gone", step: "" }),
+        }
+    }
+    if removable(c.folders, c.parts, 1) == 0 { return .Some(Blocked { folder: c.place(), gone: true, why: "already gone", step: "" }) }
+    .None
+}
+
+/// The folder to name when the command as a whole is meant.
+pub fn Command.place(c: Command) -> str { if c.folders.is_empty() { "" } else { c.folders[0].clone() } }
+
+/// The words that are started.
+priv fn Command.words(c: Command) -> Vec<str> {
+    let v: Vec<str> = if c.root { ["sudo", "-n"] } else { [] }
+    for w in c.argv { v.push(w.clone()) }
+    v
+}
+
+/// The command as the user could type it.
+pub fn Command.line(c: Command) -> str { std.text.join([quoted(w) for w in c.words()], " ") }
+
+/// `w` for a shell. A path can hold spaces.
+priv fn quoted(w: str) -> str {
+    for i in 0..w.len() {
+        let b = w.byte(i)
+        // Part of a letter that isn't ASCII.
+        if b > 127 { continue }
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || "-_./=:,+@%".contains(w[i..i + 1])) { return "'${w.replace("'", "'\\''")}'" }
+    }
+    w.clone()
+}
+
+/// How long a command may take: 10 minutes.
+priv const SECS: u64 = 600
+
+/// The command to start. It runs in `/`, so that no project file changes what the tool does.
+pub fn Command.probe(c: Command) -> mdoctor.probe.Probe { mdoctor.probe.Probe { argv: c.words(), secs: SECS, cwd: "/" } }
+
+/// What went wrong in a run of `c`, or `.None` when it did its work. `before` and `after` are the
+/// numbers of removable files: a tool can end without an error and have cleaned nothing.
+pub fn Command.problem(c: Command, r: mdoctor.probe.Reply, before: u64, after: u64) -> Option<str> {
+    if !r.started { return .Some("the command could not be started") }
+    if r.timed_out { return .Some("the command was stopped after ${SECS / 60} minutes") }
+    if r.code != 0 { return .Some("the command failed: ${mdoctor.view.plain(mdoctor.probe.complaint(c.probe(), r))}") }
+    if after >= before { return .Some("the command ended without an error, but removed nothing") }
+    .None
+}
