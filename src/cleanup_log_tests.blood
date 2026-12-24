@@ -1,0 +1,136 @@
+namespace mdoctor.cleanup_log
+
+priv const HOME: str = "/home/ada"
+priv const FOLDER: str = "/home/ada/.mdoctor-blood"
+
+/// Refuses to open a file with another mode than 0600, because the files in memory have none.
+priv layer std.sys.Fs.OnlyPrivate: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if mode != 384 { fail std.sys.io_of(std.os.EINVAL, path.display_safe()) }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+/// A disk that is full after 10 more bytes.
+priv layer std.sys.Fs.AlmostFull: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let _ = std.sys.Fs.write_at(fd, at, bytes[0..10])?
+        fail std.sys.io_of(std.os.ENOSPC, "")
+    }
+    ..
+}
+
+priv fn put(mut l: Log, path: str) needs { std.sys.Fs, std.sys.Stdio } { l.add("2026-01-02T03:04:05Z", "trash", path, .Deleted, "") }
+
+/// One line of the log, as it must be in the file.
+priv fn line(path: str) -> str { "{\"timestamp\":\"2026-01-02T03:04:05Z\",\"module\":\"trash\",\"path\":\"$path\",\"outcome\":\"deleted\",\"reason\":\"\"}\n" }
+
+/// A log file that already holds `bytes` bytes.
+priv fn fill(bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(FOLDER)?
+    std.sys.write_text(file(HOME), std.text.repeat("x", bytes))?
+}
+
+test "records are added to a private file, one line each" {
+    provide { std.sys.MemFs, std.sys.Fs.OnlyPrivate, std.sys.Stdio.Capture } {
+        let l = Log.start(HOME, ["trash"])
+        put(mut l, "/a")
+        put(mut l, "/b")
+        let next = Log.start(HOME, ["trash"])
+        put(mut next, "/c")
+        assert std.sys.Fs.read_text(file(HOME))? == "${line("/a")}${line("/b")}${line("/c")}"
+        assert l.complete() && next.complete() && std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "odd paths and reasons come back as they were, each on one line" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let l = Log.start(HOME, ["trash"])
+        let paths = ["/a\nb", "/quote \" slash \\ é", "/\x1b[31m\t\x7f", "/$$(rm x) {}"]
+        for p in paths { l.add("t", "trash", p, .Failed, "why $p") }
+        let lines = std.sys.Fs.read_text(file(HOME))?.lines()
+        assert lines.len() == paths.len()
+        for i in 0..lines.len() {
+            assert std.json.decode<Entry>(lines[i])? == Entry { timestamp: "t", module: "trash", path: paths[i].clone(), outcome: "failed", reason: "why ${paths[i]}" }
+        }
+    }
+}
+
+test "a full file becomes the older one, and only two are kept" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let one = line("/a").len()
+        // The last line that fits, then the first that doesn't.
+        fill(LIMIT - one)?
+        let l = Log.start(HOME, ["trash"])
+        put(mut l, "/a")
+        assert std.sys.Fs.lstat(file(HOME))?.len == LIMIT && !std.sys.Fs.exists(older_file(HOME))?
+        put(mut l, "/b")
+        assert std.sys.Fs.lstat(older_file(HOME))?.len == LIMIT
+        assert std.sys.Fs.read_text(file(HOME))? == line("/b")
+        // The next full file replaces the older one.
+        fill(LIMIT - one + 1)?
+        put(mut l, "/c")
+        assert std.sys.Fs.lstat(older_file(HOME))?.len == LIMIT - one + 1
+        assert std.sys.Fs.read_text(file(HOME))? == line("/c")
+        assert std.sys.Fs.list(FOLDER)?.len() == 2 && l.complete()
+    }
+}
+
+test "one long run stays within the limit" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let l = Log.start(HOME, ["trash"])
+        let long = "/${std.text.repeat("x", 100_000)}"
+        for _ in 0..25 { put(mut l, long) }
+        assert l.complete() && l.counts[0].deleted == 25
+        // 10 lines of 100 kB fit in one file.
+        assert std.sys.Fs.read_text(older_file(HOME))?.lines().len() == 10
+        assert std.sys.Fs.read_text(file(HOME))?.lines().len() == 5
+    }
+}
+
+test "a link in place of the log is not followed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all(FOLDER)?
+        std.sys.write_text("/home/ada/thesis", "x")?
+        std.sys.Fs.symlink("/home/ada/thesis", file(HOME))?
+        let l = Log.start(HOME, ["trash"])
+        put(mut l, "/a")
+        assert !l.complete() && std.sys.Fs.read_text("/home/ada/thesis")? == "x"
+        assert std.sys.Stdio.Capture.stderr_text()?.lines().len() == 1
+    }
+}
+
+test "every way the log can fail gives one warning, and the counts go on" {
+    for problem in ["folder", "file", "older"] {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            std.sys.Fs.make_dir_all(HOME)?
+            match problem {
+                // Something else stands where the folder, the file or the older file should be.
+                "folder" => std.sys.write_text(FOLDER, "x")?,
+                "file" => std.sys.Fs.make_dir_all(file(HOME))?,
+                _ => {
+                    fill(LIMIT)?
+                    std.sys.Fs.make_dir_all("${older_file(HOME)}/x")?
+                },
+            }
+            let l = Log.start(HOME, ["trash", "logs"])
+            for p in ["/a", "/b"] { put(mut l, p) }
+            l.add("t", "logs", "/c", .Skipped, "why")
+            assert !l.complete()
+            assert l.counts[0].deleted == 2 && l.counts[1].skipped == 1
+            let warnings = std.sys.Stdio.Capture.stderr_text()?.lines()
+            assert warnings.len() == 1 && warnings[0].starts_with("mdoctor: could not write the cleanup log ${file(HOME)}: ")
+        }
+    }
+}
+
+test "a line that only partly fits on the disk is taken back" {
+    provide { std.sys.MemFs, std.sys.Fs.AlmostFull, std.sys.Stdio.Capture } {
+        fill(3)?
+        let l = Log.start(HOME, ["trash"])
+        put(mut l, "/a")
+        assert !l.complete() && std.sys.Fs.read_text(file(HOME))? == "xxx"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("No space left on device")
+    }
+}

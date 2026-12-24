@@ -1,0 +1,111 @@
+/// Records what each forced cleanup did, one JSON object per line. Nothing here deletes: a full file
+/// is renamed over the older one.
+namespace mdoctor.cleanup_log
+
+@derive(std.Json, Eq)
+pub struct Entry {
+    pub timestamp: str
+    pub module: str
+    pub path: str
+    pub outcome: str
+    /// Why the path was not deleted.
+    pub reason: str
+}
+
+@derive(Copy, Eq)
+pub enum Outcome {
+    Deleted
+    Failed
+    Skipped
+}
+
+pub fn Outcome.name(o: Outcome) -> str {
+    match o {
+        .Deleted => "deleted",
+        .Failed => "failed",
+        .Skipped => "skipped",
+    }
+}
+
+/// What happened to the paths of one module.
+pub struct Count {
+    pub module: str
+    pub deleted: u64
+    pub failed: u64
+    pub skipped: u64
+}
+
+/// The most bytes in one file: 1 MiB. With the older file, the log takes up to twice that.
+pub const LIMIT: u64 = 1_048_576
+
+pub fn file(home: str) -> str { "$home/.mdoctor-blood/cleanup.jsonl" }
+
+pub fn older_file(home: str) -> str { "${file(home)}.1" }
+
+/// The record of one forced run: its counts, and the log for as long as it can be written.
+pub struct Log {
+    pub counts: Vec<Count>
+    pub file: str
+    priv older: str
+    priv broken: bool
+}
+
+/// Starts the record of a run over `modules`.
+pub fn Log.start(home: str, modules: Vec<str>) -> Log needs { std.sys.Fs, std.sys.Stdio } {
+    let l = Log {
+        counts: [Count { module: m.clone(), deleted: 0, failed: 0, skipped: 0 } for m in modules]
+        file: file(home)
+        older: older_file(home)
+        broken: false
+    }
+    try { std.sys.Fs.make_dir_all("$home/.mdoctor-blood")? } catch { std.sys.IoError { kind, .. } => l.give_up(kind) }
+    l
+}
+
+/// Counts and logs what happened to `path`. An error never reaches the caller, so that it can't
+/// change what the cleanup deletes: the user is told once, and the run goes on without the log.
+pub fn Log.add(mut l: Log, timestamp: str, module: str, path: str, outcome: Outcome, reason: str) needs { std.sys.Fs, std.sys.Stdio } {
+    for i in 0..l.counts.len() {
+        if l.counts[i].module != module { continue }
+        match outcome {
+            .Deleted => l.counts[i].deleted += 1,
+            .Failed => l.counts[i].failed += 1,
+            .Skipped => l.counts[i].skipped += 1,
+        }
+    }
+    if l.broken { return }
+    let e = Entry { timestamp: timestamp.clone(), module: module.clone(), path: path.clone(), outcome: outcome.name(), reason: reason.clone() }
+    let line = "${std.json.encode(e)}\n"
+    try {
+        while !append(l.file, line)? { std.sys.Fs.rename(l.file, l.older)? }
+    } catch { std.sys.IoError { kind, .. } => l.give_up(kind) }
+}
+
+/// Whether every outcome so far is in the log.
+pub fn Log.complete(l: Log) -> bool { !l.broken }
+
+priv fn Log.give_up(mut l: Log, kind: std.sys.IoKind) needs { std.sys.Stdio } {
+    l.broken = true
+    std.sys.Stdio.eprintln("mdoctor: could not write the cleanup log ${mdoctor.view.plain(l.file)}: ${kind.message()}. The cleanup goes on without it.")
+}
+
+/// Adds `line` to `file`, or returns false when it would make the file larger than `LIMIT`. An empty
+/// file takes any line. The paths in it are private, so only the user may read a new file (0600),
+/// and a link in its place is an error, not a way to write elsewhere.
+priv fn append(file: str, line: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .ReadWriteCreateNoFollow, 384)?
+    defer std.sys.Fs.close(move fd)?
+    // Two runs at once must not write at the same place. Where a file can't be locked, that is
+    // unlikely enough to go on.
+    std.sys.Fs.lock(fd, .Exclusive) ?? ()
+    let end = std.sys.Fs.size(fd)?
+    if end > 0 && end + line.len() > LIMIT { return false }
+    try { let _ = std.sys.Fs.write_at(fd, end, line)? } catch {
+        e => {
+            // A full disk can take a part of the line. Without it the next record stays readable.
+            std.sys.Fs.truncate(fd, end) ?? ()
+            fail e
+        },
+    }
+    true
+}

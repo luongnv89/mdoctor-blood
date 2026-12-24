@@ -59,7 +59,7 @@ The new program is downloaded with `curl` into a private folder beside the insta
 curl -fsSL https://raw.githubusercontent.com/luongnv89/mdoctor-blood/main/uninstall.sh | sh
 ```
 
-Add the same `--name` and `--dir` if you chose them. This removes the program and nothing else. Your scores in `~/.mdoctor-blood` and your whitelist in `~/.config/mdoctor`, which the original also uses, are kept.
+Add the same `--name` and `--dir` if you chose them. This removes the program and nothing else. Your scores and the cleanup log in `~/.mdoctor-blood` and your whitelist in `~/.config/mdoctor`, which the original also uses, are kept.
 
 ### Build from source
 
@@ -84,7 +84,7 @@ If you also use the original, give this one another name with `-o`.
 | `mdoctor check -m disk` | Runs one check. |
 | `mdoctor check --json` | Writes JSON with the same fields as the original. |
 | `mdoctor clean` | Lists what a cleanup would delete. Deletes nothing. |
-| `mdoctor clean --force` | Deletes those items, after asking. `--yes` skips the question. |
+| `mdoctor clean --force` | Deletes those items, after asking. `--yes` skips the question. Ends with the counts for each module and writes a [log](#cleanup-log). |
 | `mdoctor clean --interactive` | Shows a numbered list of the cleanup modules first and covers only those you choose, such as `1,3` or `all`. An empty answer cancels. With `--force` it still asks before deleting. |
 | `mdoctor fix dns` | Prints the commands that fix a problem. Never runs them. |
 | `mdoctor fix all` | Prints the commands of every target except `timemachine`. |
@@ -125,11 +125,27 @@ After you confirm, mdoctor plans again and deletes only what is in both plans. A
 
 To protect a path, add it to `~/.config/mdoctor/cleanup_whitelist`, one per line. This is the same file the original uses. If a line can't be understood, mdoctor refuses to clean anything.
 
+If something can't be deleted, mdoctor shows the reason and what to look at next, and goes on with the rest. A folder that could not be deleted may still have lost part of its contents.
+
 Deleted items don't go to the Trash and can't be restored. Caches are rebuilt when needed, but these are not, so look for them in the preview:
 
 - iOS device backups older than 90 days
 - Xcode archives older than 30 days
 - old logs and crash reports, and whatever is in the Trash
+
+### Cleanup log
+
+A forced run adds one JSON object per line to `~/.mdoctor-blood/cleanup.jsonl`, right after each deletion:
+
+```json
+{"timestamp":"2026-01-02T03:04:05Z","module":"trash","path":"/home/ada/.local/share/Trash/files/old","outcome":"deleted","reason":""}
+```
+
+`outcome` is `deleted`, `failed` or `skipped`. For the last two, `reason` says why. Skipped is what mdoctor left alone, such as the cache of a running app, and what changed after the preview.
+
+- A file holds at most 1 MiB. Then it becomes `cleanup.jsonl.1`, which replaces the one before, so there are never more than two.
+- The paths are private, so only you can read the files.
+- If the log can't be written, mdoctor says so once and goes on without it. It deletes the same items either way, and the exit status doesn't change.
 
 ## Compared with the original
 

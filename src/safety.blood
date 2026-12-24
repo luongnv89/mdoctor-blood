@@ -82,15 +82,71 @@ pub fn Refusal.why(r: Refusal) -> str {
     }
 }
 
+/// What the user can look at after a refusal.
+pub fn Refusal.next_step(r: Refusal) -> str {
+    match r {
+        .NoHome | .NotAbsolute | .Traversal => "Check that HOME is the full path of your home folder.",
+        .ControlCharacters => "Look at it in a file manager and give it a plain name there.",
+        .Protected | .OutsideRoots => "Look where the folders above it lead: a link there can point out of the cache folders.",
+        .SymbolicLink => "Look where the link leads. mdoctor leaves links alone.",
+        .Whitelisted => "Keep it, or look at your whitelist file if it should no longer be protected.",
+        .BadWhitelist => "Check your whitelist file, then run the preview again.",
+    }
+}
+
+/// Why a deletion failed. In a text it reads as the reason.
+@derive(Copy, Eq)
+pub enum Failure {
+    /// The system stopped it. A folder may have lost part of its contents by then, and the system
+    /// doesn't say at which entry it stopped.
+    Io(std.sys.IoKind)
+    /// Something else stands where `Scratch` made its folder.
+    Replaced
+}
+
+impl std.Show for Failure {
+    fn show(x: Failure, mut s: str) {
+        s.push(match x {
+            .Io(kind) => kind.message(),
+            .Replaced => "another file or folder took its place",
+        })
+    }
+}
+
+/// What the user can look at after a failure. It never says that a folder is untouched.
+pub fn Failure.next_step(f: Failure) -> str {
+    match f {
+        .Io(kind) => "${look_at(kind)} If it is a folder, part of it may already be gone.",
+        .Replaced => "Look at what is there now.",
+    }
+}
+
+priv fn look_at(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Denied => "Look at the owner and the permissions of it, of what is in it and of the folder that holds it.",
+        .NotEmpty | .Exists => "A program may still be writing there. Close it, then run the preview again.",
+        .NotFound | .NotDir | .IsDir => "It changed during the cleanup. Look at what is there now, then run the preview again.",
+        .TimedOut | .WouldBlock => "The disk did not answer in time. Check that it is still connected, then run the preview again.",
+        .Invalid | .BrokenPipe | .UnexpectedEof => UNKNOWN.clone(),
+        .Other { code } => if code == std.os.EROFS {
+            "The file system is read-only. Find out why first: a disk with errors can become read-only by itself."
+        } else if code == std.os.EBUSY {
+            "It is in use. Find the program that uses it, or the disk that is mounted there, then run the preview again."
+        } else { UNKNOWN.clone() },
+    }
+}
+
+priv const UNKNOWN: str = "Look at it in its folder, and check the disk for errors."
+
 /// What happened to one path.
-@derive(Eq)
+@derive(Copy, Eq)
 pub enum Outcome {
     Removed
     WouldRemove
     /// Nothing is there any more.
     Gone
     Refused(Refusal)
-    Failed(str)
+    Failed(Failure)
 }
 
 /// The home directory and the whitelist every deletion is checked against.
@@ -226,7 +282,7 @@ priv fn judge(g: Guard, path: str) -> Result<str, Outcome> needs { std.sys.Fs } 
         .Ok(real)
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => .Err(.Gone),
-        std.sys.IoError { kind, .. } => .Err(.Failed(kind.message())),
+        std.sys.IoError { kind, .. } => .Err(.Failed(.Io(kind))),
         std.NotFound => .Err(.Refused(.Protected)),
     }
 }
@@ -235,14 +291,14 @@ priv fn judge(g: Guard, path: str) -> Result<str, Outcome> needs { std.sys.Fs } 
 /// `Fs.remove_tree` in the program.
 pub fn Guard.remove(g: Guard, path: str, mode: Mode) -> Outcome needs { std.sys.Fs } {
     match judge(g, path) {
-        .Err(o) => o.clone(),
+        .Err(o) => o,
         .Ok(real) => match mode {
             .DryRun => .WouldRemove,
             .Force => try {
                 std.sys.Fs.remove_tree(real)?
                 .Removed
             } catch {
-                std.sys.IoError { kind, .. } => .Failed(kind.message()),
+                std.sys.IoError { kind, .. } => .Failed(.Io(kind)),
             },
         },
     }
@@ -335,7 +391,7 @@ pub fn Scratch.remove(s: Scratch) -> Outcome needs { std.sys.Fs } { remove_made(
 priv fn remove_made(s: Scratch, files: Vec<ScratchFile>, folder: bool) -> Outcome needs { std.sys.Fs } {
     try {
         let now = std.sys.Fs.lstat(s.dir)?
-        if !(now.kind is .Dir) || now.file_id() != s.made.file_id() { return .Failed("another file or folder took its place") }
+        if !(now.kind is .Dir) || now.file_id() != s.made.file_id() { return .Failed(.Replaced) }
         for file in files {
             let path = s.path(file)
             if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
@@ -344,7 +400,7 @@ priv fn remove_made(s: Scratch, files: Vec<ScratchFile>, folder: bool) -> Outcom
         .Removed
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => .Gone,
-        std.sys.IoError { kind, .. } => .Failed(kind.message()),
+        std.sys.IoError { kind, .. } => .Failed(.Io(kind)),
     }
 }
 
