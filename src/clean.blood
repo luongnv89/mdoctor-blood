@@ -7,6 +7,13 @@ pub struct Target {
     pub path: str
 }
 
+/// A path that is left alone, and why.
+pub struct Skipped {
+    pub module: str
+    pub path: str
+    pub why: str
+}
+
 /// A file that is only shown to the reader. It is never a target, so nothing can delete it.
 pub struct Note {
     pub heading: str
@@ -15,13 +22,15 @@ pub struct Note {
 
 pub struct Plan {
     pub targets: Vec<Target>
-    /// What was left alone, and why.
-    pub skipped: Vec<(str, str)>
+    pub skipped: Vec<Skipped>
     /// The files that are only listed. Those with the same heading follow each other.
     pub notes: Vec<Note>
 }
 
 pub fn Plan.new() -> Plan { Plan { targets: [], skipped: [], notes: [] } }
+
+/// Leaves `path` alone. `plan` fills in the module.
+priv fn Plan.leave(mut p: Plan, path: str, why: str) { p.skipped.push(Skipped { module: "", path: path.clone(), why: why.clone() }) }
 
 /// What planning needs to know about the machine right now.
 pub struct Context {
@@ -104,7 +113,7 @@ priv fn entries(dir: str, mut p: Plan) -> Vec<std.sys.DirEntry> needs { std.sys.
     try { std.sys.Fs.list(dir)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => [],
         std.sys.IoError { kind, .. } => {
-            p.skipped.push((dir.clone(), "can't be read (${kind.message()})"))
+            p.leave(dir, "can't be read (${kind.message()})")
             []
         },
     }
@@ -152,6 +161,7 @@ pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
     let home = c.host.home.clone()
     if home.is_empty() { return }
     let mac = c.host.mac()
+    let before = p.skipped.len()
     match module {
         "trash" => if mac { children(module, "$home/.Trash", mut p) } else {
             children(module, "$home/.local/share/Trash/files", mut p)
@@ -169,7 +179,7 @@ pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
         "ios_backups" => old_dirs(module, "$home/Library/Application Support/MobileSync/Backup", c.days ?? 90, c, mut p),
         "browser" => for b in browsers(c.host) {
             if in_use(c, b) is .Some(name) {
-                if std.sys.Fs.exists(b.dir) ?? false { p.skipped.push((b.dir.clone(), name)) }
+                if std.sys.Fs.exists(b.dir) ?? false { p.leave(b.dir, name) }
             } else { children(module, b.dir, mut p) }
         },
         "xcode" => {
@@ -180,6 +190,7 @@ pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
         "dev_caches" => for d in dev_dirs(c.host) { children(module, "$home/$d", mut p) },
         _ => (),
     }
+    for i in before..p.skipped.len() { p.skipped[i].module = module.clone() }
 }
 
 /// Why a browser's cache must be left alone right now.
@@ -195,17 +206,17 @@ priv fn caches(c: Context, mut p: Plan) needs { std.sys.Fs } {
     let home = c.host.home.clone()
     let dir = if c.host.mac() { "$home/Library/Caches" } else { "$home/.cache" }
     if c.running is .None {
-        p.skipped.push((dir, "can't tell which apps are running"))
+        p.leave(dir, "can't tell which apps are running")
         return
     }
     for e in entries(dir, mut p) {
         let path = "$dir/${e.name}"
         if e.name == "Homebrew" && c.has_brew {
-            p.skipped.push((path, "left to 'brew cleanup'"))
+            p.leave(path, "left to 'brew cleanup'")
             continue
         }
         if cache_owner(c, e.name, path) is .Some(app) {
-            p.skipped.push((path, "$app is running"))
+            p.leave(path, "$app is running")
             continue
         }
         p.targets.push(Target { module: "caches", path })
@@ -264,7 +275,7 @@ priv fn old_crash(c: Context, path: str, mut p: Plan) -> Option<u64> needs { std
         if changed_before(c, st, c.days ?? 30) { .Some(st.len) } else { .None }
     } catch {
         std.sys.IoError { kind, .. } => {
-            p.skipped.push((path.clone(), "can't be read (${kind.message()})"))
+            p.leave(path, "can't be read (${kind.message()})")
             .None
         },
     }
@@ -317,6 +328,25 @@ pub fn in_both(a: Vec<Target>, b: Vec<Target>) -> Vec<Target> {
     let later = Set.new()
     for t in b { let _ = later.insert(t.path.clone()) }
     [t.clone() for t in a if later.contains(t.path)]
+}
+
+/// The targets of `a` that `in_both` drops because the later plan `b` doesn't hold them. The reason
+/// is the one `b` gives for the path or for a folder above it, if it gives one.
+pub fn dropped(a: Vec<Target>, b: Plan) -> Vec<Skipped> {
+    let later = Set.new()
+    for t in b.targets { let _ = later.insert(t.path.clone()) }
+    let reasons: Map<str, str> = Map.new()
+    for s in b.skipped { reasons.insert("${s.module}:${s.path}", s.why.clone()) }
+    [Skipped { module: t.module.clone(), path: t.path.clone(), why: reason(reasons, t) } for t in a if !later.contains(t.path)]
+}
+
+priv fn reason(reasons: Map<str, str>, t: Target) -> str {
+    let end = t.path.len()
+    while end > 0 {
+        if reasons.lookup("${t.module}:${t.path[0..end]}") is .Some(why) { return why.clone() }
+        end = std.text.rfind(t.path[0..end], "/") ?? 0
+    }
+    "changed since the preview"
 }
 
 /// Commands that measure `targets`, 100 paths at a time.

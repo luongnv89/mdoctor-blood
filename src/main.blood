@@ -192,7 +192,7 @@ priv fn check(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>,
         if mdoctor.checks.report(n, h, answers) is .Some(s) { sections.push(s.clone()) }
     }
     let score = mdoctor.report.score(sections)
-    let now = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns / 1_000_000_000 * 1_000_000_000 })
+    let now = timestamp()
     if a.json {
         say(mdoctor.view.json(sections, mods, score, now, (std.sys.Env.hostname() ?? "unknown")))?
     } else {
@@ -206,6 +206,9 @@ priv fn check(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>,
     }
     0
 }
+
+/// The time now in whole seconds, such as `2026-01-02T03:04:05Z`.
+priv fn timestamp() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns / 1_000_000_000 * 1_000_000_000 }) }
 
 /// Reads the processor times, waits a moment and reads them again. Empty where there is no `/proc/stat`.
 priv fn processor_times() -> (str, str) needs { std.sys.Fs, std.sys.Clock } {
@@ -374,8 +377,8 @@ priv fn clean(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>,
     for t in plan.targets {
         match guard.remove(t.path, .DryRun) {
             .WouldRemove => targets.push(t.clone()),
-            .Refused(r) => plan.skipped.push((t.path.clone(), r.why())),
-            .Failed(why) => plan.skipped.push((t.path.clone(), "$why")),
+            .Refused(r) => plan.skipped.push(mdoctor.clean.Skipped { module: t.module.clone(), path: t.path.clone(), why: r.why() }),
+            .Failed(why) => plan.skipped.push(mdoctor.clean.Skipped { module: t.module.clone(), path: t.path.clone(), why: "$why" }),
             .Gone | .Removed => (),
         }
     }
@@ -392,19 +395,25 @@ priv fn clean(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>,
         say("  ${mdoctor.view.plain(n.text)}\n")?
     }
     if !plan.skipped.is_empty() { say("\n${p.bold("Left alone")}\n")? }
-    for s in plan.skipped { say("  ${mdoctor.view.plain(mdoctor.text.tilde(s.0, h.home))} — ${s.1}\n")? }
+    for s in plan.skipped { say("  ${mdoctor.view.plain(mdoctor.text.tilde(s.path, h.home))} — ${s.why}\n")? }
     let total: u64 = 0
     for t in targets { total += sizes.lookup(t.path) ?? 0 }
     say("\nTotal: ${targets.len()} item(s), about ${mdoctor.text.size(total)}.\n")?
-    if targets.is_empty() { return 0 }
+    if targets.is_empty() && (!a.force || plan.skipped.is_empty()) { return 0 }
     if !a.force {
         say("Nothing was deleted. Run again with --force to delete these items.\n")?
         return 0
     }
-    if !a.yes && !confirm(targets.len())? { return 1 }
-    // The user may have taken a while to answer: look again, and delete only what is in both plans.
-    let again = plan_now(chosen, a, h)?
-    delete(guard, mdoctor.clean.in_both(targets, again.targets), sizes, h)?
+    if !targets.is_empty() {
+        if !a.yes && !confirm(targets.len())? { return 1 }
+        // The user may have taken a while to answer: look again, and delete only what is in both plans.
+        let again = plan_now(chosen, a, h)?
+        for s in mdoctor.clean.dropped(targets, again) { plan.skipped.push(s.clone()) }
+        targets = mdoctor.clean.in_both(targets, again.targets)
+    }
+    let log = mdoctor.cleanup_log.Log.start(h.home, [m.name.clone() for m in chosen])
+    for s in plan.skipped { log.add(timestamp(), s.module, s.path, .Skipped, s.why) }
+    delete(guard, targets, sizes, h, p, mut log)?
 }
 
 /// One line of standard input, or what there is before its end. It reads byte by byte, so that the
@@ -432,25 +441,29 @@ priv fn confirm(n: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError 
     false
 }
 
-/// Deletes `targets` one by one and reports each that could not be deleted.
-priv fn delete(guard: mdoctor.safety.Guard, targets: Vec<mdoctor.clean.Target>, sizes: Map<str, u64>, h: mdoctor.host.Host) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let removed: u64 = 0
+/// Deletes `targets` one by one, records each in `log`, reports each that could not be deleted and
+/// ends with the counts. The exit status depends only on the deletions, not on the log.
+priv fn delete(guard: mdoctor.safety.Guard, targets: Vec<mdoctor.clean.Target>, sizes: Map<str, u64>, h: mdoctor.host.Host, p: mdoctor.view.Paint, mut log: mdoctor.cleanup_log.Log) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let kb: u64 = 0
-    let failed: u64 = 0
     for t in targets {
-        let (why, step): (str, str) = match guard.remove(t.path, .Force) {
-            .Removed => {
-                removed += 1
-                kb += sizes.lookup(t.path) ?? 0
-                continue
-            },
-            .Gone | .WouldRemove => continue,
-            .Refused(r) => (r.why(), r.next_step()),
-            .Failed(e) => ("$e", e.next_step()),
+        let (outcome, why, step): (mdoctor.cleanup_log.Outcome, str, str) = match guard.remove(t.path, .Force) {
+            .Removed => (.Deleted, "", ""),
+            .Gone | .WouldRemove => (.Skipped, "already gone", ""),
+            .Refused(r) => (.Failed, r.why(), r.next_step()),
+            .Failed(e) => (.Failed, "$e", e.next_step()),
         }
-        failed += 1
-        say("  not deleted: ${mdoctor.view.plain(mdoctor.text.tilde(t.path, h.home))} — $why\n    Next step: $step\n")?
+        log.add(timestamp(), t.module, t.path, outcome, why)
+        if outcome == .Deleted { kb += sizes.lookup(t.path) ?? 0 }
+        if outcome == .Failed { say("  not deleted: ${mdoctor.view.plain(mdoctor.text.tilde(t.path, h.home))} — $why\n    Next step: $step\n")? }
     }
-    say("\nDeleted $removed item(s), about ${mdoctor.text.size(kb)}.\n")?
+    let deleted: u64 = 0
+    let failed: u64 = 0
+    for c in log.counts {
+        deleted += c.deleted
+        failed += c.failed
+    }
+    say(mdoctor.view.results(p, log.counts))?
+    say("\nDeleted $deleted item(s), about ${mdoctor.text.size(kb)}.\n")?
+    if log.complete() { say("Log: ${mdoctor.view.plain(mdoctor.text.tilde(log.file, h.home))}\n")? }
     if failed == 0 { 0 } else { 1 }
 }

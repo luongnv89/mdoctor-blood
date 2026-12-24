@@ -206,6 +206,18 @@ pub fn targets(p: Paint, name: str, list: Vec<mdoctor.clean.Target>, sizes: Map<
     out
 }
 
+/// What a forced run did in each module that had anything to do.
+pub fn results(p: Paint, counts: Vec<mdoctor.cleanup_log.Count>) -> str {
+    let out = "\n${p.bold("== Result ==")}\n"
+    for c in counts {
+        if c.deleted + c.failed + c.skipped == 0 { continue }
+        out.push("  ")
+        std.text.push_pad_end(mut out, c.module, 15, std.text.Char(' '))
+        out.push("${c.deleted} deleted, ${c.failed} failed, ${c.skipped} skipped\n")
+    }
+    out
+}
+
 pub fn help(mods: Vec<mdoctor.registry.Module>) -> str {
     let checks = mdoctor.registry.names(mdoctor.registry.of_kind(mods, .Check))
     let cleans = mdoctor.registry.names(mdoctor.registry.of_kind(mods, .Clean))
@@ -249,6 +261,7 @@ pub fn help(mods: Vec<mdoctor.registry.Module>) -> str {
     Fixes:    $fixes
 
     Paths in ~/.config/mdoctor/cleanup_whitelist are never deleted.
+    What 'clean --force' did is recorded in ~/.mdoctor-blood/cleanup.jsonl.
 
     """
 }

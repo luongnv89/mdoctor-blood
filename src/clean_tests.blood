@@ -139,10 +139,10 @@ test "a crash folder or file that can't be read is reported" {
         let p = Plan.new()
         plan("crash_reports", ctx(.Debian, []), mut p)
         assert p.targets.is_empty() && p.notes.len() == 1
-        let left = [s.0.clone() for s in p.skipped]
+        let left = [s.path.clone() for s in p.skipped]
         left.sort()
         assert left == ["/Users/ada/.local/share/apport/locked.crash", "/var/crash", "/var/lib/systemd/coredump/core.locked"]
-        for s in p.skipped { assert s.1.starts_with("can't be read (") }
+        for s in p.skipped { assert s.why.starts_with("can't be read (") }
     }
 }
 
