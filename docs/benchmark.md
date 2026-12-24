@@ -165,7 +165,7 @@ flowchart LR
 | check shell | blood also checks the syntax of `.profile`; bash only reports that it exists. The two detect missing sourced files with different rules. |
 | check apps | Same crash and app totals. Bash lists top crashing apps per folder, blood merges the folders. |
 | check containers | Same findings. Blood also reports the build cache. |
-| check disk | bash also prints the `df` table. |
+| check disk | bash also prints the `df` table. Blood didn't at the commit measured here; it shows the row of the root file system now. |
 | clean crash_reports | Nothing to remove in either. Bash also names the system-wide report folder and says it is out of scope. |
 | clean browser | Same 3 items and same size. |
 | clean trash, logs, downloads, ios_backups | Nothing to remove in either, so these times mostly show fixed overhead, not cleaning speed. |

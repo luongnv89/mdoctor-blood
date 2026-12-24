@@ -126,7 +126,29 @@ test "updates on every system" {
     c.say("apt-get -s upgrade", "Inst vim [1] (2 Debian-Security:13/stable-security [amd64])\n")
     let s = updates(debian(), c)
     assert s.has(.Warn, "1 package update(s)") && s.has(.Warn, "1 security")
-    assert updates(arch(), mdoctor.probe.Answers.new()).has(.Ok, "up to date")
+    assert updates(arch(), mdoctor.probe.Answers.new()).has(.Info, "Package update status: could not determine")
+}
+
+test "a package list that can't be read is not up to date" {
+    for c in [(debian(), "apt list --upgradable"), (arch(), "pacman -Qu")] {
+        let a = mdoctor.probe.Answers.new()
+        a.say(c.1, "")
+        assert updates(c.0, a).has(.Ok, "up to date")
+        let failed = mdoctor.probe.Reply { started: true, code: 1, out: "foo/stable 2 amd64 [upgradable from: 1]\n", err: "error: could not read the database\n" }
+        for reply in [mdoctor.probe.Reply {}, failed] {
+            a.put(c.1, reply.clone())
+            let s = updates(c.0, a)
+            assert s.has(.Info, "Package update status: could not determine")
+            assert s.count(.Ok) == 0 && s.count(.Warn) == 0
+            assert s.actions.is_empty() && s.outputs.is_empty()
+        }
+    }
+    // Without updates, pacman ends with 1 and writes nothing. For apt, that is a failure.
+    let none = mdoctor.probe.Answers.new()
+    none.say_code("pacman -Qu", 1, "")
+    none.say_code("apt list --upgradable", 1, "")
+    assert updates(arch(), none).has(.Ok, "up to date")
+    assert updates(debian(), none).has(.Info, "Package update status: could not determine")
 }
 
 test "security on a Mac" {
@@ -905,4 +927,148 @@ test "package managers" {
     b.say("pacman -Qtdq", "b\n")
     let t = pacman(b)
     assert t.has(.Info, "Installed packages: 2") && t.has(.Info, "Orphan packages: 1")
+}
+
+test "an unreadable list of installed packages is not zero packages" {
+    let a = mdoctor.probe.Answers.new()
+    a.say("dpkg -l", "ii  a 1\n")
+    a.say("pacman -Q", "a 1\n")
+    for s in [apt(a), pacman(a)] { assert s.has(.Info, "Installed packages: 1") }
+    a.say_code("dpkg -l", 2, "ii  a 1\n")
+    a.say_code("pacman -Q", 1, "a 1\n")
+    for b in [a.clone(), mdoctor.probe.Answers.new()] {
+        for s in [apt(b), pacman(b)] { assert s.has(.Info, "Installed packages: could not determine") }
+    }
+    a.say_timeout("dpkg -l")
+    a.say_timeout("pacman -Q")
+    assert apt(a).has(.Info, "dpkg -l timed out") && !apt(a).has(.Info, "Installed packages")
+    assert pacman(a).has(.Info, "pacman -Q timed out") && !pacman(a).has(.Info, "Installed packages")
+}
+
+/// Stages one file for each CPU: the threads that share its core.
+priv fn stage_siblings(cpus: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for c in cpus {
+        std.sys.Fs.make_dir_all("$CPUS/${c.0}/topology")?
+        std.sys.write_text("$CPUS/${c.0}/topology/thread_siblings_list", "${c.1}\n")?
+    }
+}
+
+test "physical cores on Linux: two sockets with two cores of two threads" {
+    provide { std.sys.MemFs } {
+        stage_siblings([("cpu0", "0,4"), ("cpu1", "1,5"), ("cpu2", "2,6"), ("cpu3", "3,7"), ("cpu4", "0,4"), ("cpu5", "1,5"), ("cpu6", "2,6"), ("cpu7", "3,7")])?
+        // Not a CPU, and a CPU that is switched off.
+        std.sys.Fs.make_dir_all("$CPUS/cpufreq")?
+        std.sys.Fs.make_dir_all("$CPUS/cpu8")?
+        let a = mdoctor.probe.Answers.new()
+        a.say("nproc", "8\n")
+        assert hardware(debian(), a).has(.Info, "Cores: 4 physical, 8 logical")
+    }
+}
+
+test "physical cores that can't be read are unknown, not the logical count" {
+    provide { std.sys.MemFs } {
+        let a = mdoctor.probe.Answers.new()
+        a.say("nproc", "8\n")
+        assert hardware(debian(), a).has(.Info, "Cores: unknown physical, 8 logical")
+    }
+}
+
+test "the base frequency of a Mac's CPU" {
+    provide { std.sys.MemFs } {
+        for c in [("Intel(R) Core(TM) i7-0000", "2600000000\n", "CPU base frequency: 2.60 GHz"), ("Intel(R) Core(TM) i7-0000", "", "CPU base frequency: unknown"), ("Intel(R) Core(TM) i7-0000", "0\n", "CPU base frequency: unknown")] {
+            let a = mdoctor.probe.Answers.new()
+            a.say("sysctl -n machdep.cpu.brand_string", c.0)
+            a.say(CPU_FREQUENCY, c.1)
+            assert hardware(mac(), a).has(.Info, c.2)
+        }
+        let apple = mdoctor.probe.Answers.new()
+        apple.say("sysctl -n machdep.cpu.brand_string", "Apple M9")
+        apple.say_code(CPU_FREQUENCY, 1, "")
+        assert !hardware(mac(), apple).has(.Info, "frequency")
+    }
+}
+
+test "the maker and model of a Linux battery" {
+    provide { std.sys.MemFs } {
+        for f in [("BAT0/type", "Battery"), ("BAT0/manufacturer", "Zellé"), ("BAT0/model_name", "XY-01"), ("BAT1/type", "Battery"), ("BAT1/model_name", "XY-02"), ("BAT2/type", "Battery"), ("BAT2/capacity", "50"), ("BAT2/status", "Full")] {
+            std.sys.Fs.make_dir_all("$POWER_SUPPLY/${f.0[0..4]}")?
+            std.sys.write_text("$POWER_SUPPLY/${f.0}", "${f.1}\n")?
+        }
+        let s = battery(debian(), mdoctor.probe.Answers.new())
+        let about = [f.text.clone() for f in s.findings]
+        assert about.contains("Battery BAT0: Zellé XY-01") && about.contains("Battery BAT1: XY-02")
+        // Nothing is known about the maker of BAT2.
+        assert [t.clone() for t in about if t.starts_with("Battery BAT2:")] == ["Battery BAT2: 50% (Full)"]
+    }
+}
+
+test "USB ports with more than 500 mA" {
+    let a = mdoctor.probe.Answers.new()
+    a.say(SP_USB, "USB:\n\n    USB 3.1 Bus:\n\n        USB Hub:\n          Current Available (mA): 900\n        Camera:\n          Current Available (mA): 501\n        Keyboard:\n          Current Available (mA): 500\n        Lamp:\n          Current Available (mA): ?\n")
+    assert usb(a).has(.Info, "High-power USB ports (more than 500 mA): 2")
+    a.say(SP_USB, "USB:\n\n        Keyboard:\n          Current Available (mA): 500\n")
+    assert !usb(a).has(.Info, "High-power")
+}
+
+test "the df line of the root file system" {
+    let a = mdoctor.probe.Answers.new()
+    a.say("df -Pk /", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 4194304 2097152 1048576 67% /\n")
+    assert disk(debian(), a).has(.Info, "df: /dev/sda1, size 4.00 GB, used 2.00 GB, available 1.00 GB, 67%, mounted on /")
+    a.say("df -Pk /", "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 4194304 - 1048576 67% /\n")
+    assert disk(debian(), a).has(.Info, "used unknown, available 1.00 GB")
+    a.say(df_command(mac()), "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk9s9 4194304 2097152 1048576 67% /System/Volumes/My Data\n")
+    assert disk(mac(), a).has(.Info, "mounted on /System/Volumes/My Data")
+}
+
+test "installed packages on Debian in the apps check" {
+    let a = mdoctor.probe.Answers.new()
+    a.say("dpkg -l", "||/ Name Version\nii  a 1\nii  b 1\nrc  c 1\n")
+    assert apps(debian(), a).has(.Info, "Installed packages (dpkg): 2")
+    a.say_code("dpkg -l", 2, "ii  a 1\n")
+    assert apps(debian(), a).has(.Info, "Installed packages (dpkg): could not determine")
+    a.say_timeout("dpkg -l")
+    let slow = apps(debian(), a)
+    assert slow.has(.Info, "dpkg -l timed out") && !slow.has(.Info, "Installed packages")
+    assert !apps(arch(), a).has(.Info, "dpkg")
+}
+
+test "Docker that can't be reached is a warning with a next step" {
+    for c in [(mac(), "open -a Docker"), (debian(), "sudo systemctl start docker")] {
+        let a = mdoctor.probe.Answers.new()
+        a.say("git --version", "git version 2")
+        a.say("cc --version", "cc 1")
+        a.say("xcode-select -p", "/Library/Developer/CommandLineTools")
+        a.say_code("docker info", 1, "Client:\n")
+        let s = devtools(c.0, a)
+        assert s.has(.Warn, "Docker is installed but not reachable") && s.count(.Warn) == 1
+        assert s.actions.len() == 1 && s.actions[0].contains(c.1)
+        a.say("docker info", "Server:\n")
+        assert devtools(c.0, a).has(.Ok, "reachable") && devtools(c.0, a).count(.Warn) == 0
+        a.say_timeout("docker info")
+        assert devtools(c.0, a).has(.Info, "docker info timed out") && devtools(c.0, a).count(.Warn) == 0
+    }
+}
+
+test "left-over package configuration has a next step from six packages on" {
+    for c in [(5u64, false), (6u64, true)] {
+        let a = mdoctor.probe.Answers.new()
+        a.say("dpkg -l", std.text.join(["rc  p$i 1\n" for i in 0..c.0], ""))
+        let s = apt(a)
+        assert s.has(.Info, "residual configs: ${c.0}") == c.1
+        assert s.actions.len() == (if c.1 { 1 } else { 0 })
+        if c.1 { assert s.actions[0].contains("sudo apt purge '~c'") }
+    }
+}
+
+test "the number of package updates on Arch" {
+    let a = mdoctor.probe.Answers.new()
+    a.say("pacman -Qu", "foo 1 -> 2\nbar 1 -> 2\n")
+    assert pacman(a).has(.Info, "Available package updates: 2 (as of the last database sync)")
+    assert pacman(a).count(.Warn) == 0
+    a.say_code("pacman -Qu", 1, "")
+    assert pacman(a).has(.Info, "Available package updates: 0 ")
+    a.put("pacman -Qu", mdoctor.probe.Reply { started: true, code: 1, err: "warning: database file for 'core' does not exist\n" })
+    assert pacman(a).has(.Info, "Available package updates: could not determine")
+    a.say_timeout("pacman -Qu")
+    assert pacman(a).has(.Info, "pacman -Qu timed out") && !pacman(a).has(.Info, "Available package updates")
 }

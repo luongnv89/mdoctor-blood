@@ -155,6 +155,11 @@ priv fn install_git(h: mdoctor.host.Host) -> str {
     }
 }
 
+/// How to start Docker, as a sentence without a full stop.
+priv fn start_docker(h: mdoctor.host.Host) -> str {
+    if h.mac() { "Start Docker Desktop: open -a Docker" } else { "Start the Docker daemon: sudo systemctl start docker" }
+}
+
 pub fn devtools(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section {
     let s = mdoctor.report.Section.new("devtools", "Developer Tools, Git & Docker")
     if h.mac() {
@@ -176,7 +181,10 @@ pub fn devtools(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.repor
     }
     let d = a.get("docker info")
     if !d.started { s.info("Docker not installed (skipping).") } else if !late(mut s, d, "docker info") {
-        if d.ok() { s.ok("Docker is installed and the daemon is reachable.") } else { s.info("Docker CLI found; see the containers check.") }
+        if d.ok() { s.ok("Docker is installed and the daemon is reachable.") } else {
+            s.warn("Docker is installed but not reachable.")
+            s.advise("Run 'docker info' to see why Docker can't be reached. ${start_docker(h)}")
+        }
     }
     s
 }
@@ -249,7 +257,7 @@ pub fn containers(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.rep
     if late(mut s, up, "docker info") { return s }
     if !up.ok() {
         s.warn("Docker is installed but the daemon is not running.")
-        s.advise(if h.mac() { "Start Docker Desktop: open -a Docker" } else { "Start the Docker daemon: sudo systemctl start docker" })
+        s.advise(start_docker(h))
         return s
     }
     s.ok("Docker daemon is running.")
@@ -290,10 +298,15 @@ priv fn package_cache(mut s: mdoctor.report.Section, r: mdoctor.probe.Reply, com
     s.advise("Clean the package cache: $command")
 }
 
+/// Reports the `n` packages that `command` listed in `r`.
+priv fn installed(mut s: mdoctor.report.Section, r: mdoctor.probe.Reply, command: str, n: u64) {
+    if !late(mut s, r, command) { s.info("Installed packages: ${if r.ok() { "$n" } else { "could not determine" }}") }
+}
+
 pub fn apt(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
     let s = mdoctor.report.Section.new("apt", "APT Package Manager")
     let list = a.text("dpkg -l")
-    s.info("Installed packages: ${mdoctor.text.count_prefix(list, "ii")}")
+    installed(mut s, a.get("dpkg -l"), "dpkg -l", mdoctor.text.count_prefix(list, "ii"))
     let held = mdoctor.text.count_lines(a.text("apt-mark showhold"))
     if held > 0 { s.info("Held-back packages: $held") }
     let audit = a.get("dpkg --audit")
@@ -305,7 +318,10 @@ pub fn apt(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
         }
     }
     let residual = mdoctor.text.count_prefix(list, "rc")
-    if residual > 5 { s.info("Packages with residual configs: $residual") }
+    if residual > 5 {
+        s.info("Packages with residual configs: $residual")
+        s.advise("Look at the configuration that removed packages left behind: dpkg -l | grep ^rc. To delete all of it for good: sudo apt purge '~c'")
+    }
     package_cache(mut s, a.get("du -sk /var/cache/apt/archives"), "sudo apt clean")
     let unused = mdoctor.text.count_prefix(a.text("apt-get -s autoremove"), "Remv")
     if unused > 0 {
@@ -319,12 +335,24 @@ pub fn apt(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
 priv const PACNEW: str = "find /etc ( -name *.pacnew -o -name *.pacsave )"
 
 pub fn pacman_probes() -> Vec<mdoctor.probe.Probe> {
-    [mdoctor.probe.cmd("pacman -Q", 60), mdoctor.probe.cmd("pacman -Qtdq", 10), mdoctor.probe.cmd("du -sk /var/cache/pacman/pkg", 30), mdoctor.probe.cmd(PACNEW, 10)]
+    [mdoctor.probe.cmd("pacman -Q", 60), mdoctor.probe.cmd("pacman -Qu", 60), mdoctor.probe.cmd("pacman -Qtdq", 10), mdoctor.probe.cmd("du -sk /var/cache/pacman/pkg", 30), mdoctor.probe.cmd(PACNEW, 10)]
+}
+
+/// How many updates `pacman -Qu` listed, or None when it failed.
+priv fn pacman_updates(r: mdoctor.probe.Reply) -> Option<u64> {
+    // Without updates, pacman ends with 1 and writes nothing.
+    let none = r.code == 1 && r.out.trim().is_empty() && r.err.trim().is_empty()
+    if r.ok() || none { .Some(mdoctor.text.count_lines(r.out)) } else { .None }
 }
 
 pub fn pacman(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
     let s = mdoctor.report.Section.new("pacman", "Pacman Package Manager")
-    s.info("Installed packages: ${mdoctor.text.count_lines(a.text("pacman -Q"))}")
+    let all = a.get("pacman -Q")
+    installed(mut s, all, "pacman -Q", mdoctor.text.count_lines(all.out))
+    let updates = a.get("pacman -Qu")
+    if !late(mut s, updates, "pacman -Qu") {
+        if pacman_updates(updates) is .Some(n) { s.info("Available package updates: $n (as of the last database sync)") } else { s.info("Available package updates: could not determine") }
+    }
     let orphans = mdoctor.text.count_lines(a.text("pacman -Qtdq"))
     if orphans > 0 {
         s.info("Orphan packages: $orphans")

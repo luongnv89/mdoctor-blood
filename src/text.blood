@@ -103,7 +103,8 @@ pub fn size(kb: u64) -> str {
     "$kb KB"
 }
 
-priv fn fixed2(n: u64, unit: u64) -> str {
+/// `n / unit` with two decimals, cut and not rounded.
+pub fn fixed2(n: u64, unit: u64) -> str {
     let whole = n / unit
     let part = (n % unit) * 100 / unit
     let pad = if part < 10 { "0" } else { "" }
