@@ -154,6 +154,20 @@ pub fn modules(mods: Vec<mdoctor.registry.Module>) -> str {
     out
 }
 
+/// The numbered cleanup modules of `clean --interactive`, and the question which of them to run.
+pub fn menu(p: Paint, mods: Vec<mdoctor.registry.Module>, force: bool) -> str {
+    let out = "${p.bold("== Choose what to clean ==")}\n"
+    out.push(if force { "Forced run: files will be deleted.\n\n" } else { "Preview: nothing will be deleted.\n\n" })
+    for i in 0..mods.len() {
+        std.text.push_pad_start(mut out, "${i + 1}", 4, std.text.Char(' '))
+        out.push("  ")
+        std.text.push_pad_end(mut out, mods[i].name, 15, std.text.Char(' '))
+        out.push("${mods[i].about}\n")
+    }
+    out.push("\nNumbers separated by commas, or all (empty cancels): ")
+    out
+}
+
 /// One module's part of a cleanup plan: the largest targets first.
 pub fn targets(p: Paint, name: str, list: Vec<mdoctor.clean.Target>, sizes: Map<str, u64>, home: str, all: bool) -> str {
     let rows: Vec<(u64, str)> = []
@@ -194,6 +208,7 @@ pub fn help(mods: Vec<mdoctor.registry.Module>) -> str {
         --json            Write JSON
       clean             Show what a cleanup would delete (deletes nothing)
         -m, --module M    Plan one module
+        -i, --interactive Choose the modules from a numbered list
         --days N          Age limit for logs, crash reports, archives and backups
         --verbose         List every item
         --force           Delete, after asking

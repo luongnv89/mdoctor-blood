@@ -14,14 +14,16 @@ pub struct Args {
     pub verbose: bool
     pub no_color: bool
     pub check: bool
+    pub interactive: bool
     pub days: Option<u64>
 }
 
 /// Reads the command line. `.Err` is a message for the user.
 pub fn parse(argv: Vec<str>) -> Result<Args, str> {
-    let a = Args { command: "", operand: "", module: "", json: false, force: false, yes: false, verbose: false, no_color: false, check: false, days: .None }
+    let a = Args { command: "", operand: "", module: "", json: false, force: false, yes: false, verbose: false, no_color: false, check: false, interactive: false, days: .None }
     let i: u64 = 0
     let dry = false
+    let asked = false
     while i < argv.len() {
         let w = argv[i].clone()
         i += 1
@@ -33,8 +35,15 @@ pub fn parse(argv: Vec<str>) -> Result<Args, str> {
             "--verbose" => a.verbose = true,
             "--no-color" => a.no_color = true,
             "--check" => a.check = true,
-            "--help" | "-h" => a.command = "help",
-            "--version" | "-v" => a.command = "version",
+            "--interactive" | "-i" => a.interactive = true,
+            "--help" | "-h" => {
+                a.command = "help"
+                asked = true
+            },
+            "--version" | "-v" => {
+                a.command = "version"
+                asked = true
+            },
             "-m" | "--module" | "--days" => {
                 if i == argv.len() { return .Err("$w needs a value") }
                 let v = argv[i].clone()
@@ -53,9 +62,12 @@ pub fn parse(argv: Vec<str>) -> Result<Args, str> {
             },
         }
     }
+    // --help and --version replace the command, so the other options have none to belong to.
+    if asked { return .Ok(a) }
     if dry && a.force { return .Err("use either --dry-run or --force, not both") }
     if a.command.is_empty() { a.command = "help" }
-    if a.command != "clean" && (a.force || a.yes || a.days is .Some(_)) { return .Err("--force, --yes and --days belong to 'mdoctor clean'") }
+    if a.command != "clean" && (a.force || a.yes || a.interactive || a.days is .Some(_)) { return .Err("--force, --yes, --days and --interactive belong to 'mdoctor clean'") }
+    if a.interactive && !a.module.is_empty() { return .Err("use either --interactive or --module, not both") }
     if a.command == "update" && dry { return .Err("'mdoctor update' has no --dry-run. Use --check to see whether there is a newer release") }
     if a.command != "update" && a.check { return .Err("--check belongs to 'mdoctor update'") }
     if a.command != "check" && a.json { return .Err("--json belongs to 'mdoctor check'") }
@@ -67,6 +79,25 @@ pub fn parse(argv: Vec<str>) -> Result<Args, str> {
 /// The modules of `kind` to run: all of them, or the one called `only`. Empty when it's unknown.
 pub fn select(mods: Vec<mdoctor.registry.Module>, kind: mdoctor.registry.Kind, only: str) -> Vec<mdoctor.registry.Module> {
     [m.clone() for m in mdoctor.registry.of_kind(mods, kind) if only.is_empty() || m.name == only]
+}
+
+/// The modules that `answer` picks from the numbered menu of `mods`, in the menu's order. An empty
+/// answer picks none. `.Err` is a message for the user: one wrong number refuses the whole answer.
+pub fn pick(answer: str, mods: Vec<mdoctor.registry.Module>) -> Result<Vec<mdoctor.registry.Module>, str> {
+    let text = answer.trim()
+    if text.is_empty() { return .Ok([]) }
+    if std.text.eq_ignore_ascii_case(text, "all") { return .Ok([m.clone() for m in mods]) }
+    let wanted: Vec<u64> = []
+    for part in text.split(",") {
+        let item = part.trim()
+        if item.is_empty() { continue }
+        // `uint` reads "+1" as 1.
+        if !item.starts_with("+") && mdoctor.text.uint(item) is .Some(n) && n > 0 && n <= mods.len() { wanted.push(n) } else {
+            return .Err("'${mdoctor.view.plain(item)}' is not a number from 1 to ${mods.len()}")
+        }
+    }
+    if wanted.is_empty() { return .Err("'${mdoctor.view.plain(text)}' has no number in it") }
+    .Ok([mods[i].clone() for i in 0..mods.len() if wanted.contains(i + 1)])
 }
 
 priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { let _ = std.sys.Stdio.write_out_or_broken_pipe(s)? }
@@ -318,6 +349,22 @@ priv fn clean(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>,
         std.sys.Stdio.eprintln("mdoctor: $why. Nothing can be cleaned until this is fixed.")
         return 1
     }
+    if a.interactive {
+        say(mdoctor.view.menu(p, chosen, a.force))?
+        match pick(read_line()?, chosen) {
+            .Err(why) => {
+                std.sys.Stdio.eprintln("mdoctor: $why. Nothing was deleted. Answer with numbers from the list, such as 1,3, or with all.")
+                return 2
+            },
+            .Ok(picked) => {
+                if picked.is_empty() {
+                    say("Cancelled: nothing was deleted.\n")?
+                    return 0
+                }
+                chosen = picked
+            },
+        }
+    }
     say("${p.bold(if a.force { "== Cleanup ==" } else { "== Cleanup preview: nothing will be deleted ==" })}\nWhitelist: ${mdoctor.text.tilde(guard.file, h.home)} (${guard.entries} ${if guard.entries == 1 { "entry" } else { "entries" }})\n")?
     progress("Looking for files to clean and measuring them…")
     let plan = plan_now(chosen, a, h)?
@@ -350,6 +397,16 @@ priv fn clean(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>,
     // The user may have taken a while to answer: look again, and delete only what is in both plans.
     let again = plan_now(chosen, a, h)?
     delete(guard, mdoctor.clean.in_both(targets, again.targets), sizes, h)?
+}
+
+/// One line of standard input, or what there is before its end. It reads byte by byte, so that the
+/// line is never cut short and what follows it is left for the next question.
+priv fn read_line() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in_max(mut line, 1)? > 0 {
+        if line.byte(line.len() - 1) == '\n' { break }
+    }
+    std.text.from_utf8_lossy(line)
 }
 
 /// Asks before deleting. Without a terminal there is nobody to ask, so the answer is no.
