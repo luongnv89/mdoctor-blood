@@ -198,6 +198,7 @@ test "options and notes are in all help and on the page of their command" {
     let notes = [
         ("check", "--json"), ("clean", "--interactive"), ("clean", "--days N"), ("update", "--check"), ("version", "--no-color"), ("version", "--debug"), ("list", "FORCE_COLOR=1"),
         ("clean", "DAYS_OLD_OVERRIDE"), ("clean", "MDOCTOR_ASSUME_YES"), ("clean", "MDOCTOR_CLEANUP_WHITELIST_FILE"),
+        ("clean", "\nCleanup settings (environment variables):\n  DAYS_OLD_OVERRIDE           A number: the same as --days\n  MDOCTOR_ASSUME_YES          true: the same as --yes\n  MDOCTOR_DOCKER_SAFE_PRUNE   false: leave all data of Docker alone\n  MDOCTOR_ALLOW_DOCKER_PRUNE  true: also delete the Docker volumes that no container uses (dev_caches)\n\n"),
         ("clean", "~/.config/mdoctor/cleanup_whitelist"), ("clean", "~/.mdoctor-blood/cleanup.jsonl"), ("check", "~/.mdoctor-blood/report.md"), ("check", "~/.mdoctor-blood/report.1.md"),
         ("benchmark", "MDOCTOR_BENCH_HOST"), ("benchmark", "(default example.com)"), ("benchmark", "MDOCTOR_BENCH_DIR"), ("benchmark", "256 MB"),
     ]
@@ -1292,7 +1293,7 @@ test "all images stay while a container mounts one by its name, and the rest goe
 }
 
 test "all images stay while a container has the image mount of another one, which can be gone" {
-    let why = "container web has an image mount of another container, and Docker doesn't say which image that is"
+    let why = "container web has an image mount of another container, and mdoctor can't tell which image that is"
     for (tags, giver) in [("data:1", ""), ("", ""), ("data:1,data:2", ""), ("data:1", "${box("d")}|exited|0B|giver|${img("1")}|${img("7")}\n"), ("", "${box("d")}|running|0B|giver|${img("1")}|${img("7")}\n")] {
         for line in ["clean", "clean --force --yes", "clean --force --yes -m reclaim", "clean --force --yes -m dev_caches"] {
             provide { Machine, Recorder(.Cleans), Answering, Engine(""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
@@ -1321,7 +1322,7 @@ test "an image stays when a container mounts it or another one is built on it du
             (CONTAINERS, web.clone(), "${box("d")}|running|0B|new|${img("1")}|${box("7")}\n$web", "a container uses it now"),
             (CONTAINERS, web.clone(), "${box("d")}|exited|0B|new|${img("1")}|${img("7")}\n$web", "a container uses it now"),
             (IMAGES, "${img("1")}|", "${img("8")}|1GB|new:1|${img("7")}\n${img("1")}|", "another image is built on it"),
-            (CONTAINERS, web.clone(), "${box("d")}|running|0B|new|${img("1")}||${img("7")}\n$web", "container new has an image mount of another container, and Docker doesn't say which image that is"),
+            (CONTAINERS, web.clone(), "${box("d")}|running|0B|new|${img("1")}||${img("7")}\n$web", "container new has an image mount of another container, and mdoctor can't tell which image that is"),
             (CONTAINERS, web.clone(), "${box("d")}|running|0B|new|${img("9")}\n$web", "container new uses the image 999999999999, which is not in Docker's list"),
             (CONTAINERS, web.clone(), "${box("d")}|running|0B|new|${img("1")}|web:1\n$web", "container new mounts an image as 'web:1', and Docker doesn't say which image that is"),
         ] {
@@ -2011,6 +2012,22 @@ test "names from the machine are never changed to ASCII, only mdoctor's own word
         for name in ["~/é — x", "~/é — y", "~/é — z"] { assert shown.contains(name) }
         assert only_ascii(shown.replace("~/é — ", ""))
     }
+}
+
+test "what isn't a folder is no path in the boxes, and breaks between words" {
+    let left = [("Docker images", "no answer"), ("/h/a very/long folder/name", "a link"), ("Docker container web (0123456789ab)", "in use"), ("/srv/a very long/folder name", "a link")]
+    let list = [mdoctor.clean.Skipped { module: "m", path: l.0.clone(), why: l.1.clone() } for l in left]
+    // Paths break at any character.
+    assert mdoctor.view.skipped(drawn(36), list, "/h") == "╭─ Left alone ─────────────────────╮\n│ Reason     What                  │\n│ no answer  Docker images         │\n│ a link     ~/a very/long folder/ │\n│            name                  │\n│ in use     Docker container web  │\n│            (0123456789ab)        │\n│ a link     /srv/a very long/fold │\n│            er name               │\n╰──────────────────────────────────╯\n"
+    assert mdoctor.view.skipped(mdoctor.view.Paint { on: false, width: 36 }, list, "/h").contains("\n  Docker images — no answer\n  ~/a very/long folder/name — a link\n")
+    let folder = mdoctor.tools.Command { module: "m", argv: ["uv"], what: "", folders: [], filled: [] }
+    let label = "Docker container web (0123456789ab)"
+    let item = mdoctor.tools.Command { item: .Some(mdoctor.tools.Item { kind: .Container, id: "", label: label.clone() }), ..folder.clone() }
+    let own = mdoctor.view.command_failure(drawn(40), item, label, "no", "look")
+    assert own.contains("│ Item       Docker container web      │\n│            (0123456789ab)            │\n│ Command ") && !own.contains("Path")
+    let other = mdoctor.view.command_failure(drawn(40), folder, "~/a folder with a long name", "no", "look")
+    assert other.contains("│ Path       ~/a folder with a long na │\n│            me                        │\n│ Command ") && !other.contains("Item")
+    assert mdoctor.view.command_failure(mdoctor.view.Paint { on: false, width: 36 }, item, label, "no", "look").starts_with("  not cleaned: $label — no\n    Command: ")
 }
 
 /// The views that show a level, a severity or a risk.

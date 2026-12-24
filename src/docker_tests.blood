@@ -39,8 +39,8 @@ priv struct Docker {
     parents: Vec<(str, str)> = []
     /// A container and what it was told to mount as an image.
     mounts: Vec<(str, str)> = []
-    /// A container for each image mount that it got from another one with `--volumes-from`. Docker doesn't
-    /// say which image that is.
+    /// A container for each image mount that it got from another one with `--volumes-from`. Docker gives at
+    /// most the name that was written for that one.
     inherited: Vec<str> = []
 }
 
@@ -272,8 +272,8 @@ test "one odd row makes the whole answer useless" {
         (Q_IMAGES.clone(), image("4"), "444444444444"), (Q_UNTAGGED.clone(), "sha256:", ""), (Q_IMAGES.clone(), "|2MB", ""),
         (about.clone(), "${image("4")}||old:1,|,\n", ""), (about.clone(), "old:1", "--force"), (about.clone(), "old:1", "old :1"), (about.clone(), "old:1", "old"), (about.clone(), "app@sha256:", "app:sha256:"),
         (Q_COUNT.clone(), "4", "many"), (Q_COUNT.clone(), "4", "-4"), (Q_COUNT.clone(), "4", "4\n4"),
-        // The parent of an image must be among them.
-        (about.clone(), "${image("4")}||", "${image("4")}|${image("8")}|"), (about.clone(), "${image("4")}||", "${image("4")}|base:1|"), (Q_EVERY.clone(), image("5"), "555555555555"),
+        // The parent of an image must be an ID.
+        (about.clone(), "${image("4")}||", "${image("4")}|base:1|"), (Q_EVERY.clone(), image("5"), "555555555555"),
         (users.clone(), "|${image("3")},", "|${image("3")}"), (users.clone(), "|${image("3")},", "|a|b,"),
         // The marks must fit what the container was told to mount.
         (users.clone(), ",|+", ",|-"), (users.clone(), ",|+", ",|"), (users.clone(), ",|+", ","),
@@ -357,6 +357,31 @@ test "an image goes by its ID, or by its names when Docker would want --force fo
     for (tags, digests, name) in [("a:1,b:2,c:3", "", "a:1 and 2 more tag(s)"), ("", "app@$digest", "app without a tag"), ("", "", "without a name")] { assert remover(nine(tags, digests)).place() == "Docker image $name (999999999999)" }
 }
 
+test "a name with a digest that Docker also gives as a tag counts as a digest" {
+    // The containerd image store does that. `tags` and `digests` are Docker's lists, word for word.
+    let digest = "sha256:${box("e")}"
+    for (tags, digests, want, name) in [
+        ("app@$digest", "app@$digest", image("9"), "app without a tag"),
+        ("app:1,app@$digest", "app@$digest", image("9"), "app:1"), ("app@$digest,app:1", "app@$digest", image("9"), "app:1"),
+        ("app:1,app:2,app@$digest", "app@$digest", "app:1 app:2", "app:1 and 1 more tag(s)"),
+        ("app:1,other@$digest", "app@$digest,other@$digest", "app:1 other@$digest", "app:1"),
+    ] {
+        let d = docker()
+        d.images.push(("9", "1MB", tags.clone(), digests.clone()))
+        let a = answers(d)
+        assert a.get("$Q_ABOUT${image("1")} ${image("2")} ${image("3")} ${image("4")} ${image("9")} ${image("5")}").out.contains("${image("9")}||$tags,|$digests,\n")
+        let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a.clone()) } { looked(ALL, HOME)?.0 }
+        let mine = [x.0.clone() for x in f.commands("reclaim", true) if x.0.item is .Some(item) && item.id == image("9")]
+        assert f.gaps.is_empty() && mine.len() == 1
+        assert std.text.join(mine[0].argv, " ") == "$PREFIX image rm --no-prune $want" && mine[0].place() == "Docker image $name (999999999999)"
+        assert provide { std.sys.MemFs, Canned(a.clone()) } { why_kept(mine[0]) } is .None
+    }
+    // One that is only among the tags is odd.
+    let d = docker()
+    d.images.push(("9", "1MB", "app@$digest", ""))
+    assert reasons(provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(d)) } { looked(ALL, HOME)?.0 }) == ["1 Docker's answer about its images can't be understood"]
+}
+
 /// Why `c` may not run right now, and what Docker was asked.
 priv fn kept(c: mdoctor.tools.Command) -> (Option<str>, str) needs { std.sys.Fs, mdoctor.probe.Batch } { (why_kept(c), std.sys.Fs.read_text("/asked") ?? "") }
 
@@ -424,7 +449,7 @@ test "no image is offered while a container mounts one by anything but its ID" {
 }
 
 test "no image is offered while a container has an image mount of another one" {
-    let why = "has an image mount of another container, and Docker doesn't say which image that is"
+    let why = "has an image mount of another container, and mdoctor can't tell which image that is"
     for (who, name) in [("a", "web"), ("b", "db"), ("c", "job"), ("d", "slow")] {
         // On its own, with a second one, and beside one of its own, which can be told.
         for (more, own) in [(false, false), (true, false), (false, true)] {
@@ -495,6 +520,20 @@ test "an image waits for the containers that use it or an image that has it as a
         for i in f.images { assert i.shared == (i.id == image("7") || i.id == image("8")) && (!i.shared || i.kb is .None) }
         // `dev_caches` has only those that no container uses in any way.
         assert (shown(f, "dev_caches", false).filter { l => l.contains(" image rm ") }).len() == (want.split(", ").filter { i => i.len() == 1 }).len()
+    }
+}
+
+test "a parent that is not there any more counts as none" {
+    // Docker can remove a parent without a name although an image still names it. Image 8 is in no list.
+    for (child, want) in [("4", "2 b c, 4, 5"), ("5", "2 b c, 4, 5"), ("2", "2 b c, 4, 5"), ("1", "2 b c, 4, 5")] {
+        let d = Docker { parents: [(child.clone(), "8")], ..docker() }
+        let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(d)) } { looked(ALL, HOME)?.0 }
+        assert f.gaps.is_empty() && std.text.join(offered(f), ", ") == want
+    }
+    // Right before the run it doesn't matter either, for the child and for any other image.
+    for child in ["9", "4"] {
+        let d = Docker { parents: [(child.clone(), "8")], ..with_nine("app:9") }
+        assert provide { std.sys.MemFs, Canned(answers(d)) } { kept(remover(nine("app:9", ""))) }.0 is .None
     }
 }
 
