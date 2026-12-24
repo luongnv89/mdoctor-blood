@@ -21,9 +21,8 @@
 /// - The command names the Docker that it talks to and the one thing that it removes (rule 1). Only the
 ///   build cache goes as a whole. No command makes its own choice, as most kinds of `docker prune` do.
 /// - There is no path for the guard or the whitelist (rule 3). In their place stand `Guard.allows_item`,
-///   the plan, which has only what is not in use, and Docker, which refuses what is in use again. Of an
-///   image with several names it refuses only the last one, so mdoctor looks itself right before that
-///   command whether a container uses the image.
+///   the plan, which has only what is not in use, and Docker, which refuses a container or volume that is in use
+///   again. It doesn't refuse every image that is, so mdoctor looks itself right before that command.
 /// - `docker builder prune` needs `--force` to skip its question (rule 4). No other command may have it.
 namespace mdoctor.tools
 

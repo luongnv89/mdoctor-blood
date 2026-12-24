@@ -933,7 +933,8 @@ test "a narrow terminal still shows the whole command" {
 }
 
 /// Where the fake Docker keeps what it holds, one thing per line. A container is "ID|state|size|name|image
-/// ID", an image "ID|size|tags", a volume "name|driver|size", and the build cache only its size.
+/// ID|images that it mounts", an image "ID|size|tags|the image it is built on", a volume
+/// "name|driver|size", and the build cache only its size. The last field of the first two can be missing.
 priv const CONTAINERS: str = "/docker/containers"
 priv const IMAGES: str = "/docker/images"
 priv const VOLUMES: str = "/docker/volumes"
@@ -961,25 +962,49 @@ priv fn docker() needs { std.sys.Fs } fails { std.sys.IoError } {
 /// The fields of each line in the file `path` of the fake Docker.
 priv fn held(path: str) -> Vec<Vec<str>> needs { std.sys.Fs } { [l.split("|") for l in (std.sys.Fs.read_text(path) ?? "").lines()] }
 
+/// Field `n` of a line, if it has that many.
+priv fn field(l: Vec<str>, n: u64) -> str { if l.len() > n { l[n].clone() } else { "" } }
+
+/// The ID of the image that `name` stands for: an ID, the start of one, or a tag.
+priv fn named(name: str) -> Option<str> needs { std.sys.Fs } {
+    let i = held(IMAGES).find { i => i[0] == name || i[0].starts_with("sha256:$name") || i[2].split(",").contains(name) }
+    if i is .Some(found) { .Some(found[0].clone()) } else { .None }
+}
+
+/// Whether another image is built on the image `id`.
+priv fn has_child(id: str) -> bool needs { std.sys.Fs } { held(IMAGES).any { i => field(i, 3) == id } }
+
+priv fn ok(lines: Vec<str>) -> mdoctor.probe.Reply { mdoctor.probe.Reply { started: true, code: 0, out: std.text.join(["$l\n" for l in lines], "") } }
+
 /// What the fake Docker answers to `p`, in the form of the real one.
-priv fn told(p: mdoctor.probe.Probe) -> str needs { std.sys.Fs } {
+priv fn told(p: mdoctor.probe.Probe) -> mdoctor.probe.Reply needs { std.sys.Fs } {
     let q = p.key()
     let out: Vec<str> = []
-    if q.starts_with("docker context inspect ") { return "unix:///run/docker.sock\n" }
-    if q.contains(" version ") { return "29.2.1\n" }
-    if q.ends_with(" container ls --all --no-trunc --format {{.ID}}") { for c in held(CONTAINERS) { out.push(c[0].clone()) } } else if q.contains(" container ls ") { for c in held(CONTAINERS) { out.push("${c[0]}|${c[1]}|${c[2]} (virtual 9GB)|${c[3]}") } }
-    if q.contains(" container inspect ") { for c in held(CONTAINERS) { out.push("${c[0]}|${c[4]}") } }
-    for i in held(IMAGES) {
-        if q.contains(" image ls ") && q.contains("dangling=true") == i[2].is_empty() { out.push("${i[0]}|${i[1]}") }
-        if q.contains(" image inspect --format {{.Id}}|") { out.push("${i[0]}|${i[2]}|") }
-        // One line for each name that was asked for.
-        if q.contains(" image inspect --format {{.Id}} ") { for t in i[2].split(",") { if p.argv.contains(t) { out.push(i[0].clone()) } } }
+    if q.starts_with("docker context inspect ") { return ok(["unix:///run/docker.sock"]) }
+    if q.contains(" version ") { return ok(["29.2.1"]) }
+    if q.ends_with(" container ls --all --no-trunc --format {{.ID}}") { return ok([c[0].clone() for c in held(CONTAINERS)]) }
+    if q.contains(" container ls ") { return ok(["${c[0]}|${c[1]}|${c[2]} (virtual 9GB)|${c[3]}" for c in held(CONTAINERS)]) }
+    if q.contains(" container inspect ") { return ok(["${c[0]}|${c[4]}|${if field(c, 5).is_empty() { "" } else { "${field(c, 5)}," }}" for c in held(CONTAINERS)]) }
+    if q.contains(" image ls --all ") { return ok([i[0].clone() for i in held(IMAGES)]) }
+    if q.contains(" image ls ") {
+        for i in held(IMAGES) {
+            // One that others are only built on is in neither list.
+            if if q.contains("dangling=true") { i[2].is_empty() && !has_child(i[0]) } else { !i[2].is_empty() } { out.push("${i[0]}|${i[1]}") }
+        }
+        return ok(out)
     }
-    if q.contains(" system df --verbose ") { for v in held(VOLUMES) { out.push("${v[0]}|${v[2]}") } } else if q.contains(" system df ") {
-        out.push("Images|6GB|1GB (16%)\nBuild Cache|3GB|${std.sys.Fs.read_text(CACHE) ?? ""}")
+    if q.contains(" image inspect ") {
+        for name in p.argv.slice(7, p.argv.len()) {
+            let .Some(id) = named(name) else { return denied("No such image: $name") }
+            for i in held(IMAGES) {
+                if i[0] == id { out.push(if p.argv[6] == "{{.Id}}" { id.clone() } else { "$id|${field(i, 3)}|${i[2]},|" }) }
+            }
+        }
+        return ok(out)
     }
-    if q.contains(" volume ls ") { for v in held(VOLUMES) { out.push("${v[0]}|${v[1]}") } }
-    std.text.join(["$l\n" for l in out], "")
+    if q.contains(" system df --verbose ") { return ok(["${v[0]}|${v[2]}" for v in held(VOLUMES)]) }
+    if q.contains(" system df ") { return ok(["Images|6GB|1GB (16%)", "Build Cache|3GB|${std.sys.Fs.read_text(CACHE) ?? ""}"]) }
+    ok(["${v[0]}|${v[1]}" for v in held(VOLUMES)])
 }
 
 /// Answers for Docker and starts nothing.
@@ -988,7 +1013,7 @@ priv layer Answering: mdoctor.probe.Batch needs { mdoctor.probe.Batch, std.sys.F
         for p in probes {
             std.sys.write_text(ASKED, "${asked()}${p.key()}\n") ?? ()
             let down = std.sys.Fs.read_text(DOWN) ?? ""
-            into.put(p.key(), if down.is_empty() || p.argv[1] == "context" { mdoctor.probe.Reply { started: true, code: 0, out: told(p) } } else { mdoctor.probe.Reply { started: true, code: 1, err: down } })
+            into.put(p.key(), if down.is_empty() || p.argv[1] == "context" { told(p) } else { mdoctor.probe.Reply { started: true, code: 1, err: down } })
         }
     }
 }
@@ -1000,50 +1025,51 @@ priv fn denied(why: str) -> mdoctor.probe.Reply { mdoctor.probe.Reply { started:
 /// Puts the lines of `path` back that `keep` holds.
 priv fn hold(path: str, lines: Vec<Vec<str>>) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, std.text.join(["${std.text.join(l, "|")}\n" for l in lines], ""))? }
 
+/// Removes the image `id`, and those without a name that only it was built on.
+priv fn drop_image(id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.text.join([field(i, 3) for i in held(IMAGES) if i[0] == id], "")
+    hold(IMAGES, [i.clone() for i in held(IMAGES) if i[0] != id])?
+    if (held(IMAGES).any { i => i[0] == parent && i[2].is_empty() }) && !has_child(parent) { drop_image(parent)? }
+}
+
+/// Removes the image `name` as the real Docker does. It refuses less than one would think: with an ID it
+/// doesn't look at mounts, and names go one by one until the last.
+priv fn image_gone(name: str) -> mdoctor.probe.Reply needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(id) = named(name) else { return denied("No such image: $name") }
+    let tags: Vec<str> = []
+    for i in held(IMAGES) { if i[0] == id { tags = [t.clone() for t in i[2].split(",") if !t.is_empty()] } }
+    let made = held(CONTAINERS).any { c => c[4] == id }
+    if name == id {
+        if tags.len() > 1 { return denied("conflict: image is referenced in multiple repositories") }
+        if made { return denied("conflict: image is being used") }
+        if has_child(id) { return denied("conflict: image has dependent child images") }
+        drop_image(id)?
+        return ok([])
+    }
+    let mounted = held(CONTAINERS).any { c => field(c, 5).split(",").any { m => named(m) == .Some(id.clone()) && !m.is_empty() } }
+    if tags.len() == 1 && (made || mounted) { return denied("conflict: a container is using its referenced image") }
+    tags.retain { t => t != name }
+    // It loses the last name too, and stays, when another one is built on it.
+    if !tags.is_empty() || has_child(id) { hold(IMAGES, [if i[0] == id { [id.clone(), i[1].clone(), std.text.join(tags, ","), field(i, 3)] } else { i.clone() } for i in held(IMAGES)])? } else { drop_image(id)? }
+    ok([])
+}
+
 /// Removes what the command `p` names from the fake Docker, or refuses what the real one does.
 priv fn obeyed(p: mdoctor.probe.Probe) -> mdoctor.probe.Reply needs { std.sys.Fs } fails { std.sys.IoError } {
-    let refused: Option<mdoctor.probe.Reply> = .None
-    if p.argv[0] == "env" { std.sys.write_text(CACHE, "0B")? } else {
-        for name in p.argv.slice(5, p.argv.len()) {
-            let containers = held(CONTAINERS)
-            let missing = match p.argv[3] {
-                "container" => if !(containers.any { c => c[0] == name }) { "No such container: $name" } else { "" },
-                "image" => if !(held(IMAGES).any { i => i[0] == name || i[2].split(",").contains(name) }) { "No such image: $name" } else { "" },
-                _ => if !(held(VOLUMES).any { v => v[0] == name }) { "get $name: no such volume" } else { "" },
-            }
-            if !missing.is_empty() {
-                refused = .Some(denied(missing))
-                continue
-            }
-            match p.argv[3] {
-                "container" => {
-                    if (containers.any { c => c[0] == name && c[1] == "running" }) { return denied("container is running") }
-                    hold(CONTAINERS, [c.clone() for c in containers if c[0] != name])?
-                },
-                "image" => {
-                    let kept: Vec<Vec<str>> = []
-                    for i in held(IMAGES) {
-                        let tags = i[2].split(",")
-                        if i[0] != name && !tags.contains(name) {
-                            kept.push(i.clone())
-                            continue
-                        }
-                        // Only the last name, or the ID, is refused when a container uses the image.
-                        if (tags.len() == 1 || i[0] == name) && (containers.any { c => c[4] == i[0] }) {
-                            refused = .Some(denied("image is in use"))
-                            kept.push(i.clone())
-                            continue
-                        }
-                        tags.retain { t => t != name }
-                        if i[0] != name && !tags.is_empty() { kept.push([i[0].clone(), i[1].clone(), std.text.join(tags, ",")]) }
-                    }
-                    hold(IMAGES, kept)?
-                },
-                _ => hold(VOLUMES, [v.clone() for v in held(VOLUMES) if v[0] != name])?,
-            }
-        }
+    if p.argv[0] == "env" {
+        std.sys.write_text(CACHE, "0B")?
+        return ok([])
     }
-    refused ?? mdoctor.probe.Reply { started: true, code: 0 }
+    let refused: Option<mdoctor.probe.Reply> = .None
+    for name in p.argv.slice(5, p.argv.len()) {
+        let file = if p.argv[3] == "container" { CONTAINERS } else { VOLUMES }
+        let r = if p.argv[3] == "image" { image_gone(name)? } else if !(held(file).any { l => l[0] == name }) { denied(if p.argv[3] == "container" { "No such container: $name" } else { "get $name: no such volume" }) } else if (held(file).any { l => l[0] == name && l[1] == "running" }) { denied("container is running") } else {
+            hold(file, [l.clone() for l in held(file) if l[0] != name])?
+            ok([])
+        }
+        if !r.ok() { refused = .Some(r) }
+    }
+    refused ?? ok([])
 }
 
 /// Runs the commands of Docker on the fake one. Those that contain `stuck` fail, if that isn't empty.
@@ -1080,6 +1106,14 @@ priv layer Afterwards(file: str, from: str, to: str): mdoctor.probe.Solo needs {
     }
 }
 
+/// Something changes right before the first command that has `words` in it.
+priv layer Before(words: str, file: str, from: str, to: str): mdoctor.probe.Solo needs { mdoctor.probe.Solo, std.sys.Fs } {
+    fn run(p: mdoctor.probe.Probe, signals: std.sys.SignalWatcher) -> mdoctor.probe.Reply fails { std.sys.IoError, mdoctor.probe.Interrupted } {
+        if p.key().contains(words) && !started().contains(words) { change(file, from, to)? }
+        mdoctor.probe.Solo.run(p, signals)?
+    }
+}
+
 priv const PRUNE: str = "env BUILDX_BUILDER=default docker --host unix:///run/docker.sock builder prune --all --force"
 
 /// The commands that a list of a cleanup shows, one per line as in `started`.
@@ -1107,7 +1141,7 @@ test "a forced run starts exactly the commands it showed, containers before thei
         docker()?
         let r = cleaned("clean --force", "y\n", true)?
         assert r.status == 0 && !r.npm && !r.trash
-        assert started() == "/ $UV\n/ $PRUNE\n/ $AT container rm ${box("b")}\n/ $AT container rm ${box("c")}\n/ $AT image rm sha256:${box("5")}\n/ $AT image rm sha256:${box("2")}\n/ $AT image rm old:1 old:2\n"
+        assert started() == "/ $UV\n/ $PRUNE\n/ $AT container rm ${box("b")}\n/ $AT container rm ${box("c")}\n/ $AT image rm sha256:${box("2")}\n/ $AT image rm old:1 old:2\n/ $AT image rm sha256:${box("5")}\n"
         let shown = listed(r.out).lines()
         let ran = started().lines()
         shown.sort()
@@ -1203,6 +1237,106 @@ test "an image with several names keeps them all when a container starts from it
             assert held(IMAGES).any { i => i[2] == "old:1,old:2" }
             assert r.status == 0 && !started().contains("old:") && r.out.contains("  reclaim        4 deleted, 0 failed, 1 skipped\n")
             assert logged(r)?.contains("1970-01-01T00:00:00Z reclaim Docker image old:1 and 1 more tag(s) (444444444444) skipped: a container uses it now")
+        }
+    }
+}
+
+/// The ID of the image with this digit.
+priv fn img(digit: str) -> str { "sha256:${box(digit)}" }
+
+test "an image that a container mounts is left alone, or waits for that container" {
+    // By a name, an ID and the start of one. By its ID, the fake Docker would remove it.
+    for (source, tags) in [("data:1", "data:1"), ("data:2", "data:1,data:2"), (img("7"), ""), ("777777777777", "data:1")] {
+        for line in ["clean --force --yes", "clean --force --yes -m reclaim", "clean --force --yes -m dev_caches"] {
+            provide { Machine, Recorder(.Cleans), Answering, Engine(""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+                docker()?
+                std.sys.write_text(IMAGES, "${std.sys.Fs.read_text(IMAGES)?}${img("7")}|1GB|$tags\n")?
+                change(CONTAINERS, "|web|${img("1")}", "|web|${img("1")}|$source")?
+                let r = cleaned(line, "", false)?
+                assert r.status == 0 && !r.out.contains("777777777777") && !started().contains("data:") && !started().contains(img("7"))
+                assert held(IMAGES).any { i => i[0] == img("7") && i[2] == tags }
+            }
+        }
+        // A stopped one goes first. If it stays, so does the image, and `dev_caches` leaves both alone.
+        for (stuck, line, left) in [("", "clean --force --yes -m reclaim", false), ("container rm ${box("b")}", "clean --force --yes -m reclaim", true), ("", "clean --force --yes -m dev_caches", true)] {
+            provide { Machine, Recorder(.Cleans), Answering, Engine(stuck), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+                docker()?
+                std.sys.write_text(IMAGES, "${std.sys.Fs.read_text(IMAGES)?}${img("7")}|1GB|$tags\n")?
+                change(CONTAINERS, "|db|${img("2")}", "|db|${img("2")}|$source")?
+                let r = cleaned(line, "", false)?
+                assert r.status == (if stuck.is_empty() { 0 } else { 1 }) && (held(IMAGES).any { i => i[0] == img("7") && i[2] == tags }) == left
+                assert logged(r)?.any { l => l.contains("(777777777777) skipped: a container that uses it was not removed") } == !stuck.is_empty()
+            }
+        }
+    }
+}
+
+test "an image stays when a container mounts it or another one is built on it during the run" {
+    let web = "${box("a")}|running"
+    for (tags, name) in [("", "without a name"), ("data:1", "data:1"), ("data:1,data:2", "data:1 and 1 more tag(s)")] {
+        for (file, from, to, why) in [
+            (CONTAINERS, web.clone(), "${box("d")}|running|0B|new|${img("1")}|777777777777\n$web", "a container uses it now"),
+            (CONTAINERS, web.clone(), "${box("d")}|exited|0B|new|${img("1")}|${img("7")}\n$web", "a container uses it now"),
+            (IMAGES, "${img("1")}|", "${img("8")}|1GB|new:1|${img("7")}\n${img("1")}|", "another image is built on it"),
+            (CONTAINERS, web.clone(), "${box("d")}|running|0B|new|${img("1")}|gone:1\n$web", "Docker gave an error about the images that its containers mount: Error response from daemon: No such image: gone:1"),
+        ] {
+            provide { Machine, Recorder(.Cleans), Answering, Engine(""), Afterwards(file, from, to), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+                docker()?
+                std.sys.write_text(IMAGES, "${std.sys.Fs.read_text(IMAGES)?}${img("7")}|1GB|$tags\n")?
+                let r = cleaned("clean --force --yes -m reclaim", "", false)?
+                assert r.status == 0 && !started().contains("data:") && !started().contains(img("7")) && held(IMAGES).any { i => i[0] == img("7") && i[2] == tags }
+                assert logged(r)?.contains("1970-01-01T00:00:00Z reclaim Docker image $name (777777777777) skipped: $why")
+            }
+        }
+    }
+}
+
+test "an image that others are built on goes after them, or stays with them" {
+    for tags in ["base:1", "base:1,base:2"] {
+        let base = "${img("6")}|1GB|$tags"
+        let rm = "/ $AT image rm ${if tags == "base:1" { img("6") } else { "base:1 base:2" }}\n"
+        // The image that is built on it, also with one without a name between them.
+        for between in ["", "${img("8")}|1GB||${img("6")}\n"] {
+            let on = if between.is_empty() { img("6") } else { img("8") }
+            for (child, stuck, line, goes) in [
+                // Used by the container that runs, by none, and by stopped ones.
+                ("${img("1")}|5GB|web:1", "", "clean --force --yes", false), ("${img("4")}|512MB|old:1,old:2", "", "clean --force --yes", true),
+                ("${img("5")}|N/A|", "", "clean --force --yes -m dev_caches", true), ("${img("2")}|256MB|db:1", "", "clean --force --yes", true),
+                ("${img("2")}|256MB|db:1", "container rm", "clean --force --yes", false), ("${img("2")}|256MB|db:1", "", "clean --force --yes -m dev_caches", false),
+                // The child itself could not be removed.
+                ("${img("5")}|N/A|", "image rm ${img("5")}", "clean --force --yes", false),
+            ] {
+                provide { Machine, Recorder(.Cleans), Answering, Engine(stuck), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+                    docker()?
+                    let text = std.sys.Fs.read_text(IMAGES)?
+                    assert text.contains("$child\n")
+                    std.sys.write_text(IMAGES, "$base\n$between${text.replace("$child\n", "$child|$on\n")}")?
+                    let r = cleaned(line, "", false)?
+                    assert r.status == (if stuck.is_empty() { 0 } else { 1 }) && started().contains(rm) == goes
+                    assert held(IMAGES).any { i => i[0] == img("6") && i[2] == tags } == !goes
+                    // First what is built on it.
+                    let first = if child.contains("old:1") { "image rm old:1" } else { "image rm ${child[0..71]}" }
+                    if goes { assert !(held(IMAGES).any { i => i[0] == img("8") }) && (started().find(first) ?? 9999) < (started().find(rm) ?? 0) }
+                    assert !r.out.contains("888888888888")
+                }
+            }
+        }
+    }
+}
+
+test "an image that is still there after its names went is a failure, and one that can't be looked up is not" {
+    let only = "${img("4")}|512MB|old:1,old:2\n"
+    for (file, to, status, says) in [
+        (IMAGES, "$only${img("8")}|1GB|new:1|${img("4")}\n", 1u8, "  not cleaned: Docker image old:1 and 1 more tag(s) (444444444444) — the command ended without an error, but removed nothing\n"),
+        (DOWN, "no daemon\n", 0, "\nDeleted 1 item(s), about 0 KB.\n"), (CACHE, "0B", 0, "\nDeleted 1 item(s), about 488.28 MB.\n"),
+    ] {
+        provide { Machine, Recorder(.Cleans), Answering, Engine(""), Before(" image rm ", file, only, to), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            docker()?
+            std.sys.write_text(CONTAINERS, "")?
+            std.sys.write_text(IMAGES, only)?
+            let r = cleaned("clean --force --yes -m reclaim", "", false)?
+            assert r.status == status && started() == "/ $AT image rm old:1 old:2\n" && r.out.contains(says)
+            if status == 1 { assert r.out.contains("0 deleted, 1 failed, 0 skipped") && held(IMAGES).any { i => i[0] == img("4") && i[2].is_empty() } }
         }
     }
 }

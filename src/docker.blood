@@ -31,11 +31,14 @@ pub struct Container {
 /// An image that no running container uses.
 pub struct Image {
     pub id: str
+    /// The ID of the image that it is built on. Empty when there is none, or Docker doesn't keep it.
+    pub parent: str = ""
     pub tags: Vec<str>
     pub digests: Vec<str>
-    pub kb: Option<u64>
-    /// The stopped containers that use it, by ID.
-    pub users: Vec<str>
+    pub kb: Option<u64> = .None
+    /// The containers that use it, by ID: they were made from it, mount it, or do so with an image that
+    /// is built on it.
+    pub users: Vec<str> = []
 }
 
 /// A volume that no container uses, also no stopped one.
@@ -91,7 +94,6 @@ pub fn look(w: Wanted, g: mdoctor.safety.Guard) -> Found needs { std.sys.Env, st
     mdoctor.probe.Batch.ask([version_probe(e)], mut a)
     if unreachable(e, a) is .Some(why) { return nothing(why) }
     mdoctor.probe.Batch.ask(lists(e, w), mut a)
-    mdoctor.probe.Batch.ask(details(e, a), mut a)
     found(e, w, a)
 }
 
@@ -134,10 +136,18 @@ priv fn volumes_probe(e: str) -> mdoctor.probe.Probe { query(e, ["volume", "ls",
 
 priv fn volume_sizes_probe(e: str) -> mdoctor.probe.Probe { query(e, ["system", "df", "--verbose"], "{{range .Volumes}}{{.Name}}|{{.Size}}{{println}}{{end}}", LIST_SECS) }
 
-/// What each container was made from.
-priv fn users_probe(e: str, containers: Vec<str>) -> mdoctor.probe.Probe { inspect(e, "container", "{{.Id}}|{{.Image}}", containers) }
+/// What each container was made from, and the images that it mounts. `index` also works when a
+/// container has no mounts.
+priv fn users_probe(e: str, containers: Vec<str>) -> mdoctor.probe.Probe { inspect(e, "container", "{{.Id}}|{{.Image}}|{{with index .HostConfig \"Mounts\"}}{{range .}}{{if eq (index . \"Type\") \"image\"}}{{index . \"Source\"}},{{end}}{{end}}{{end}}", containers) }
 
-priv fn names_probe(e: str, images: Vec<str>) -> mdoctor.probe.Probe { inspect(e, "image", "{{.Id}}|{{join .RepoTags \",\"}}|{{join .RepoDigests \",\"}}", images) }
+/// The ID of every image, also of those that others are only built on.
+priv fn every_image_probe(e: str) -> mdoctor.probe.Probe { query(e, ["image", "ls", "--all", "--no-trunc"], "{{.ID}}", LIST_SECS) }
+
+/// What each image is built on, and its names. Newer versions of Docker leave out what is empty, which
+/// only `index` allows. Older ones can't use `join` together with it.
+priv fn about_probe(e: str, images: Vec<str>) -> mdoctor.probe.Probe { inspect(e, "image", "{{.Id}}|{{with index . \"Parent\"}}{{.}}{{end}}|{{range index . \"RepoTags\"}}{{.}},{{end}}|{{range index . \"RepoDigests\"}}{{.}},{{end}}", images) }
+
+priv fn image_ids_probe(e: str, names: Vec<str>) -> mdoctor.probe.Probe { inspect(e, "image", "{{.Id}}", names) }
 
 priv fn inspect(e: str, what: str, format: str, ids: Vec<str>) -> mdoctor.probe.Probe {
     let p = query(e, [what.clone(), "inspect"], format, LIST_SECS)
@@ -152,15 +162,6 @@ priv fn lists(e: str, w: Wanted) -> Vec<mdoctor.probe.Probe> {
         v.push(cache_probe(e))
         if w.volumes { v.push(volumes_probe(e)) }
     }
-    v
-}
-
-/// The questions about what is in the lists. To measure the volumes takes seconds too.
-priv fn details(e: str, a: mdoctor.probe.Answers) -> Vec<mdoctor.probe.Probe> {
-    let v: Vec<mdoctor.probe.Probe> = []
-    if container_rows(e, a) is .Ok(rows) && !rows.is_empty() { v.push(users_probe(e, [r.id.clone() for r in rows])) }
-    if volume_rows(e, a) is .Ok(rows) && !rows.is_empty() { v.push(volume_sizes_probe(e)) }
-    if image_sizes(e, a) is .Ok(sizes) && sizes.len() > 0 { v.push(names_probe(e, sizes.keys())) }
     v
 }
 
@@ -180,6 +181,13 @@ priv fn rows(p: mdoctor.probe.Probe, a: mdoctor.probe.Answers, n: u64, what: str
     let v = [l.split("|") for l in a.get(p.key()).out.lines() if !l.trim().is_empty()]
     if (v.any { f => f.len() != n }) { return .Err(odd(what)) }
     .Ok(v)
+}
+
+/// Asks `p` right now. The rest is as in `rows`.
+priv fn answer(p: mdoctor.probe.Probe, n: u64, what: str) -> Result<Vec<Vec<str>>, str> needs { mdoctor.probe.Batch } {
+    let a = mdoctor.probe.Answers.new()
+    mdoctor.probe.Batch.ask([p.clone()], mut a)
+    rows(p, a, n, what)
 }
 
 /// Where Docker listens, if that is on this machine.
@@ -236,6 +244,7 @@ priv fn Row.stopped(r: Row) -> bool { r.state == "exited" || r.state == "created
 priv const ADDRESS: str = "the address it uses"
 priv const CONTAINERS: str = "its containers"
 priv const USERS: str = "the images that its containers use"
+priv const MOUNTS: str = "the images that its containers mount"
 priv const IMAGES: str = "its images"
 priv const CACHE: str = "its build cache"
 priv const VOLUMES: str = "its volumes"
@@ -255,12 +264,11 @@ priv fn container_rows(e: str, a: mdoctor.probe.Answers) -> Result<Vec<Row>, str
     .Ok(v)
 }
 
-/// The size of each image in both lists, by ID. An image has a row for each tag. The untagged ones come
-/// first, and the images are removed in this order: a tagged image can be the parent of an untagged
-/// one, and Docker refuses to remove a parent before its child.
+/// The size of each image in both lists, by ID. An image has a row for each tag. Only these images may
+/// be offered.
 priv fn image_sizes(e: str, a: mdoctor.probe.Answers) -> Result<Map<str, Option<u64>>, str> {
     let m: Map<str, Option<u64>> = Map.new()
-    for p in [untagged_probe(e), images_probe(e)] {
+    for p in [images_probe(e), untagged_probe(e)] {
         match rows(p, a, 2, IMAGES) {
             .Err(why) => return .Err(why.clone()),
             .Ok(all) => for f in all {
@@ -272,52 +280,106 @@ priv fn image_sizes(e: str, a: mdoctor.probe.Answers) -> Result<Map<str, Option<
     .Ok(m)
 }
 
-/// The image of each container in `list`, which holds IDs.
-priv fn used_images(e: str, a: mdoctor.probe.Answers, list: Vec<str>) -> Result<Map<str, str>, str> {
-    let m: Map<str, str> = Map.new()
-    if list.is_empty() { return .Ok(m) }
-    match rows(users_probe(e, list), a, 2, USERS) {
-        .Err(why) => return .Err(why.clone()),
-        .Ok(all) => for f in all {
-            if !hex_id(f[0]) || !image_id(f[1]) { return .Err(odd(USERS)) }
-            m.insert(f[0].clone(), f[1].clone())
-        },
+/// A container and the images it uses.
+priv struct User {
+    id: str
+    /// The ID of the one it was made from.
+    image: str
+    /// Those that it mounts, as the user named them: a name, an ID or the start of one.
+    mounts: Vec<str>
+}
+
+/// The images that each container in `list` uses. The list holds IDs.
+priv fn image_users(e: str, list: Vec<str>) -> Result<Vec<User>, str> needs { mdoctor.probe.Batch } {
+    if list.is_empty() { return .Ok([]) }
+    let v: Vec<User> = []
+    for f in answer(users_probe(e, list), 3, USERS)? {
+        if !hex_id(f[0]) || !image_id(f[1]) { return .Err(odd(USERS)) }
+        v.push(User { id: f[0].clone(), image: f[1].clone(), mounts: [m.clone() for m in f[2].split(",") if !m.is_empty()] })
     }
-    if (list.any { id => !m.contains(id) }) { return .Err(odd(USERS)) }
+    if (list.any { id => !(v.any { u => u.id == id }) }) { return .Err(odd(USERS)) }
+    .Ok(v)
+}
+
+/// Every image by its ID, also those that others are only built on, without size and users.
+priv fn every_image(e: str) -> Result<Map<str, Image>, str> needs { mdoctor.probe.Batch } {
+    let m: Map<str, Image> = Map.new()
+    let ids: Vec<str> = []
+    for f in answer(every_image_probe(e), 1, IMAGES)? {
+        if !image_id(f[0]) { return .Err(odd(IMAGES)) }
+        if !ids.contains(f[0]) { ids.push(f[0].clone()) }
+    }
+    if ids.is_empty() { return .Ok(m) }
+    let parents: Vec<str> = []
+    for f in answer(about_probe(e, ids), 4, IMAGES)? {
+        let i = Image { id: f[0].clone(), parent: f[1].clone(), tags: references(f[2]), digests: references(f[3]) }
+        if (i.tags.any { t => !usable(t) || tag_repository(t) == t }) || (i.digests.any { d => !usable(d) || digest_repository(d) == d }) { return .Err(odd(IMAGES)) }
+        if !i.parent.is_empty() { parents.push(i.parent.clone()) }
+        m.insert(f[0].clone(), i)
+    }
+    if (ids.any { id => !m.contains(id) }) || (parents.any { id => !m.contains(id) }) { return .Err(odd(IMAGES)) }
     .Ok(m)
 }
 
-/// The images that only the stopped containers in `list` use, or none.
-priv fn unused_images(e: str, a: mdoctor.probe.Answers, list: Vec<Row>, used: Map<str, str>) -> Result<Vec<Image>, str> {
-    let sizes: Map<str, Option<u64>> = match image_sizes(e, a) {
-        .Err(why) => return .Err(why.clone()),
-        .Ok(m) => m.clone(),
+/// The image `id` and those that it is built on, the nearest first.
+priv fn lineage(m: Map<str, Image>, id: str) -> Vec<str> {
+    let v: Vec<str> = []
+    let at = id.clone()
+    // Odd data can go round in a circle.
+    while !v.contains(at) {
+        let .Some(i) = m.lookup(at) else { break }
+        v.push(at)
+        at = i.parent.clone()
     }
+    v
+}
+
+/// Adds `users` to the images in `m` that they use, and to those that these are built on.
+priv fn add_users(e: str, users: Vec<User>, mut m: Map<str, Image>) -> Result<(), str> needs { mdoctor.probe.Batch } {
+    let names: Vec<str> = []
+    for u in users {
+        for n in u.mounts {
+            if !names.contains(n) { names.push(n.clone()) }
+        }
+    }
+    if (names.any { n => !usable(n) }) { return .Err(odd(MOUNTS)) }
+    let mounted: Map<str, str> = Map.new()
+    if !names.is_empty() {
+        let ids = answer(image_ids_probe(e, names), 1, MOUNTS)?
+        if ids.len() != names.len() || (ids.any { f => !m.contains(f[0]) }) { return .Err(odd(MOUNTS)) }
+        for i in 0..names.len() { mounted.insert(names[i].clone(), ids[i][0].clone()) }
+    }
+    for u in users {
+        let used: Vec<str> = [u.image.clone()]
+        for n in u.mounts { used.push(mounted.lookup(n) ?? "") }
+        for id in used {
+            for up in lineage(m, id) {
+                let .Some(i) = m.lookup(up) else { continue }
+                if i.users.contains(u.id) { continue }
+                i.users.push(u.id.clone())
+                m.insert(up.clone(), i)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// The images that only the stopped containers in `list` use, or none. One comes after all that are
+/// built on it, because Docker refuses to remove it before them.
+priv fn unused_images(e: str, a: mdoctor.probe.Answers, list: Vec<Row>, users: Vec<User>) -> Result<Vec<Image>, str> needs { mdoctor.probe.Batch } {
+    let sizes = image_sizes(e, a)?
     if sizes.len() == 0 { return .Ok([]) }
-    let names: Map<str, Vec<str>> = Map.new()
-    match rows(names_probe(e, sizes.keys()), a, 3, IMAGES) {
-        .Err(why) => return .Err(why.clone()),
-        .Ok(all) => for f in all { names.insert(f[0].clone(), [f[1].clone(), f[2].clone()]) },
-    }
-    let busy = Set.new()
-    let users: Map<str, Vec<str>> = Map.new()
-    for r in list {
-        let image = used.lookup(r.id) ?? ""
-        if r.stopped() {
-            let ids = users.lookup(image) ?? []
-            ids.push(r.id.clone())
-            users.insert(image, ids)
-        } else { let _ = busy.insert(image) }
-    }
+    let m = every_image(e)?
+    add_users(e, users, mut m)?
+    let busy = [r.id.clone() for r in list if !r.stopped()]
     let v: Vec<Image> = []
     for id in sizes.keys() {
-        let .Some(both) = names.lookup(id) else { return .Err(odd(IMAGES)) }
-        let tags = references(both[0])
-        let digests = references(both[1])
-        if (tags.any { t => !usable(t) || tag_repository(t) == t }) || (digests.any { d => !usable(d) || digest_repository(d) == d }) { return .Err(odd(IMAGES)) }
-        if busy.contains(id) { continue }
-        v.push(Image { id: id.clone(), tags, digests, kb: sizes.lookup(id) ?? .None, users: users.lookup(id) ?? [] })
+        let .Some(i) = m.lookup(id) else { return .Err(odd(IMAGES)) }
+        if (i.users.any { u => busy.contains(u) }) { continue }
+        i.kb = sizes.lookup(id) ?? .None
+        v.push(i)
     }
+    v.sort_by { x, y => lineage(m, y.id).len().cmp(lineage(m, x.id).len()) }
     .Ok(v)
 }
 
@@ -351,16 +413,16 @@ priv fn Image.references(i: Image) -> Vec<str> {
     v
 }
 
-/// What the lists and details in `a` say.
-priv fn found(e: str, w: Wanted, a: mdoctor.probe.Answers) -> Found {
+/// What the lists in `a` say, and the answers to the questions about what is in them.
+priv fn found(e: str, w: Wanted, a: mdoctor.probe.Answers) -> Found needs { mdoctor.probe.Batch } {
     let f = Found { endpoint: e.clone() }
     match container_rows(e, a) {
         .Err(why) => f.gap([.Container, .Image], why),
-        .Ok(list) => match used_images(e, a, [r.id.clone() for r in list]) {
+        .Ok(list) => match image_users(e, [r.id.clone() for r in list]) {
             .Err(why) => f.gap([.Container, .Image], why),
-            .Ok(used) => {
+            .Ok(users) => {
                 f.containers = [Container { id: r.id.clone(), name: r.name.clone(), kb: r.kb } for r in list if r.stopped()]
-                match unused_images(e, a, list, used) {
+                match unused_images(e, a, list, users) {
                     .Err(why) => f.gap([.Image], why),
                     .Ok(images) => f.images = images.clone(),
                 }
@@ -403,14 +465,14 @@ priv fn volume_rows(e: str, a: mdoctor.probe.Answers) -> Result<Vec<Vec<str>>, s
     all
 }
 
-priv fn unused_volumes(e: str, a: mdoctor.probe.Answers) -> Result<Vec<Volume>, str> {
+priv fn unused_volumes(e: str, a: mdoctor.probe.Answers) -> Result<Vec<Volume>, str> needs { mdoctor.probe.Batch } {
     let list: Vec<Vec<str>> = match volume_rows(e, a) {
         .Err(why) => return .Err(why.clone()),
         .Ok(all) => all.clone(),
     }
     if list.is_empty() { return .Ok([]) }
     let sizes: Map<str, u64> = Map.new()
-    match rows(volume_sizes_probe(e), a, 2, VOLUMES) {
+    match answer(volume_sizes_probe(e), 2, VOLUMES) {
         .Err(why) => return .Err(why.clone()),
         .Ok(all) => for f in all {
             if mdoctor.checks.docker_kb(f[1]) is .Some(kb) { sizes.insert(f[0].clone(), kb) }
@@ -420,8 +482,8 @@ priv fn unused_volumes(e: str, a: mdoctor.probe.Answers) -> Result<Vec<Volume>, 
 }
 
 /// The first words of the command that removes a thing of this kind from the Docker at `e`. None has
-/// an option such as `--force` or `--volumes`, so Docker itself refuses what is in use again. The
-/// exception is an image with several names, see `why_kept`.
+/// an option such as `--force` or `--volumes`, so Docker itself refuses a container or a volume that
+/// is in use again. For an image that is not enough, see `why_kept`.
 priv fn remove(e: str, what: str) -> Vec<str> { ["docker", "--host", e.clone(), what.clone(), "rm"] }
 
 /// The words that empty the build cache of the Docker at `e`. `--force` only skips the question here.
@@ -480,51 +542,65 @@ pub fn Found.commands(f: Found, module: str, reclaim: bool) -> Vec<(mdoctor.tool
     v
 }
 
-/// Why the image that the command `x` removes by its names must stay, asked right before it runs. A
-/// build can give a name to a new image at any time. A container can start from the image too, and
-/// Docker refuses only the last name of an image in use: it just takes the others away. An ID always
-/// means the same, and Docker refuses it while the image is in use.
+/// Why the image that the command `x` removes must stay, asked right before it runs. Docker itself
+/// doesn't refuse enough: by its ID it also removes an image that a container mounts, and of one with
+/// several names it takes away all but the last, or even all, although the image is in use.
 pub fn why_kept(x: mdoctor.tools.Command) -> Option<str> needs { mdoctor.probe.Batch } {
     let .Some(item) = x.item else { return .None }
-    if item.kind != .Image || x.argv.contains(item.id) { return .None }
-    let e = x.argv[2].clone()
-    let names = x.argv.slice(5, x.argv.len())
-    let named = inspect(e, "image", "{{.Id}}", names)
-    let a = mdoctor.probe.Answers.new()
-    mdoctor.probe.Batch.ask([named.clone(), container_ids_probe(e)], mut a)
-    match rows(named, a, 1, IMAGES) {
-        .Err(why) => return .Some(why.clone()),
-        .Ok(ids) => if ids.len() != names.len() || (ids.any { f => f[0] != item.id }) { return .Some(mdoctor.clean.CHANGED.clone()) },
-    }
-    // Every container counts, also one that doesn't run. The filter `ancestor` of Docker would not do:
-    // it also finds those of images that are built on this one.
-    let list: Vec<str> = match rows(container_ids_probe(e), a, 1, CONTAINERS) {
-        .Err(why) => return .Some(why.clone()),
-        .Ok(all) => [f[0].clone() for f in all],
-    }
-    if (list.any { id => !hex_id(id) }) { return .Some(odd(CONTAINERS)) }
-    if list.is_empty() { return .None }
-    mdoctor.probe.Batch.ask([users_probe(e, list)], mut a)
-    match used_images(e, a, list) {
+    if item.kind != .Image { return .None }
+    match still_free(x, item.id) {
         .Err(why) => .Some(why.clone()),
-        .Ok(used) => if (list.any { id => used.lookup(id) == .Some(item.id.clone()) }) { .Some("a container uses it now") } else { .None },
+        .Ok(_) => .None,
     }
 }
 
-/// Whether Docker says in `r` that the one thing that `x` names was not there any more. Only its own
-/// line about that very thing counts, in the words of new and old versions: a missing host or socket
-/// has similar ones.
-pub fn already_gone(x: mdoctor.tools.Command, r: mdoctor.probe.Reply) -> bool {
-    let .Some(item) = x.item else { return false }
-    if !r.started || r.timed_out || r.code != 1 || x.argv.len() != 6 { return false }
-    let name = x.argv[5].clone()
-    let (new, old) = match item.kind {
+/// `.Err` is the reason why the image `id` can't be removed with `x` any more.
+priv fn still_free(x: mdoctor.tools.Command, id: str) -> Result<(), str> needs { mdoctor.probe.Batch } {
+    let e = x.argv[2].clone()
+    let m = every_image(e)?
+    let .Some(i) = m.lookup(id) else { return .Err("already gone") }
+    // A build can give a name to a new image at any time.
+    let again = i.command(x.module, e)
+    if again.argv != x.argv || again.place() != x.place() { return .Err(mdoctor.clean.CHANGED.clone()) }
+    if (m.keys().any { k => m.lookup(k) is .Some(other) && other.parent == id }) { return .Err("another image is built on it") }
+    // Every container counts, also one that doesn't run. The filter `ancestor` of Docker would not do:
+    // it looks only at what a container was made from.
+    let list = [f[0].clone() for f in answer(container_ids_probe(e), 1, CONTAINERS)?]
+    if (list.any { c => !hex_id(c) }) { return .Err(odd(CONTAINERS)) }
+    add_users(e, image_users(e, list)?, mut m)?
+    if m.lookup(id) is .Some(now) && !now.users.is_empty() { .Err("a container uses it now") } else { .Ok(()) }
+}
+
+/// Whether Docker says in `r` that there is no `name` of this kind. Only its own line about that very
+/// thing counts, in the words of new and old versions: a missing host or socket has similar ones.
+priv fn missing(kind: Kind, name: str, r: mdoctor.probe.Reply) -> bool {
+    if !r.started || r.timed_out || r.code != 1 { return false }
+    let (new, old) = match kind {
         .Container => ("No such container: $name", "No such container: $name"),
         .Image => ("No such image: $name", "No such image: $name"),
         .Volume => ("get $name: no such volume", "No such volume: $name"),
         .BuildCache => return false,
     }
     r.err.lines().any { l => l.trim() == "Error response from daemon: $new" || l.trim() == "Error: $old" }
+}
+
+/// Whether the one thing that `x` names was not there any more when it ran, with the answer `r`.
+pub fn already_gone(x: mdoctor.tools.Command, r: mdoctor.probe.Reply) -> bool {
+    let .Some(item) = x.item else { return false }
+    x.argv.len() == 6 && missing(item.kind, x.argv[5], r)
+}
+
+/// Whether the image `id` is still there after `x`, which ended well. Docker can take all its names
+/// away and keep it without an error. `.None` when Docker doesn't say.
+pub fn image_left(x: mdoctor.tools.Command, id: str) -> Option<bool> needs { mdoctor.probe.Batch } {
+    // By its ID, it is removed or there is an error.
+    if x.argv.contains(id) { return .Some(false) }
+    let p = image_ids_probe(x.argv[2], [id.clone()])
+    let a = mdoctor.probe.Answers.new()
+    mdoctor.probe.Batch.ask([p.clone()], mut a)
+    let r = a.get(p.key())
+    if r.ok() && r.out.trim() == id { return .Some(true) }
+    if missing(.Image, id, r) { .Some(false) } else { .None }
 }
 
 /// What is left to free in the build cache at `e`. `.None` when Docker doesn't say.

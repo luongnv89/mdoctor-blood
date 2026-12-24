@@ -625,6 +625,13 @@ priv struct Ended {
 /// What a command that ended well freed of its item, in kibibytes. `.None` when it removed nothing.
 priv fn freed_item(x: mdoctor.tools.Command, kind: mdoctor.docker.Kind, sizes: Map<str, u64>) -> Option<u64> needs { mdoctor.probe.Batch } {
     let had = mdoctor.clean.command_size(x, sizes)
+    if kind == .Image && x.item is .Some(item) {
+        return match mdoctor.docker.image_left(x, item.id) {
+            .Some(true) => .None,
+            .Some(false) => .Some(had),
+            .None => .Some(0),
+        }
+    }
     if kind != .BuildCache { return .Some(had) }
     // Docker may not say what is left. Then its exit status counts, and nothing is said to be freed.
     let .Some(left) = mdoctor.docker.cache_left(x) else { return .Some(0) }
