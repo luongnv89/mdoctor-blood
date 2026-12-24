@@ -1,0 +1,203 @@
+namespace mdoctor.fix
+
+priv fn on(os: mdoctor.host.Os, id: str) -> mdoctor.host.Host { mdoctor.host.Host { os, name: "", id: id.clone(), home: "/home/ada" } }
+
+priv fn mac() -> mdoctor.host.Host { on(.MacOs, "") }
+
+/// The commands for `target` on a machine that has `programs` and the Wi-Fi interface `wifi`, one
+/// on each line, or why there are none.
+priv fn printed(target: str, h: mdoctor.host.Host, programs: Vec<str>, wifi: str) -> str {
+    match commands(target, h, Facts { programs: programs.clone(), wifi: wifi.clone() }) {
+        .Ok(list) => std.text.join(list, "\n"),
+        .Err(why) => "none: $why",
+    }
+}
+
+test "fix disk cleans with mdoctor, then purges" {
+    assert printed("disk", mac(), [], "") == """
+    mdoctor clean --force -m trash
+    mdoctor clean --force -m caches
+    mdoctor clean --force -m logs
+    sudo purge
+    """
+}
+
+test "fix permissions needs Homebrew" {
+    assert printed("permissions", mac(), ["brew"], "") == r#"sudo chown -R "$(whoami)" "$(brew --prefix)/share" "$(brew --prefix)/lib" "$(brew --prefix)/Cellar"
+sudo chown -R "$(whoami)" /usr/local"#
+    for target in ["permissions", "homebrew"] { assert printed(target, mac(), [], "") == "none: Homebrew is not installed." }
+}
+
+test "fix wifi names the interface it was given, or none" {
+    for wifi in ["en0", "en7"] {
+        assert printed("wifi", mac(), [], wifi) == """
+        sudo ipconfig set $wifi DHCP
+        sudo dscacheutil -flushcache
+        sudo killall -HUP mDNSResponder
+        networksetup -setairportpower $wifi off
+        sleep 2
+        networksetup -setairportpower $wifi on
+        """
+    }
+    assert printed("wifi", mac(), [], "") == "none: No Wi-Fi interface was found."
+}
+
+test "the Wi-Fi interface is the device of the Wi-Fi port" {
+    let ethernet = "Hardware Port: Ethernet\nDevice: en0\nEthernet Address: 00:00:5e:00:53:01\n"
+    let bridge = "Hardware Port: Thunderbolt Bridge\nDevice: bridge0\nEthernet Address: 00:00:5e:00:53:02\n"
+    let wifi = "Hardware Port: Wi-Fi\nDevice: en1\nEthernet Address: 00:00:5e:00:53:03\n"
+    assert wifi_interface("\n$ethernet\n$wifi\n$bridge\nVLAN Configurations\n===================\n") == "en1"
+    assert wifi_interface("$ethernet\n$bridge") == ""
+    assert wifi_interface("") == ""
+    // Another port's device must not be taken for the one that is missing.
+    assert wifi_interface("Hardware Port: Wi-Fi\n\n$ethernet") == ""
+    assert wifi_interface("Hardware Port: Wi-Fi Adapter\nDevice: en5\n") == ""
+}
+
+test "an interface name that a shell would read as more than a name is refused" {
+    for name in ["en0; reboot", "$$(reboot)", "en0`x`", "-en0", "en 0", "én0", ""] { assert wifi_interface("Hardware Port: Wi-Fi\nDevice: $name\n") == "" }
+}
+
+test "fix dns uses the program this machine has, or says there is none" {
+    assert printed("dns", mac(), [], "") == "sudo dscacheutil -flushcache\nsudo killall -HUP mDNSResponder"
+    for os in [mdoctor.host.Os.Debian, mdoctor.host.Os.Arch, mdoctor.host.Os.OtherLinux] {
+        let h = on(os, "")
+        assert printed("dns", h, ["resolvectl", "systemd-resolve", "systemctl"], "") == "sudo resolvectl flush-caches"
+        assert printed("dns", h, ["systemd-resolve", "systemctl"], "") == "sudo systemd-resolve --flush-caches"
+        assert printed("dns", h, ["systemctl"], "") == "none: No command that flushes the DNS cache was found. If you use nscd: sudo systemctl restart nscd"
+        assert printed("dns", h, [], "") == "none: No command that flushes the DNS cache was found."
+    }
+}
+
+test "fix pacman names the keyrings of the distribution" {
+    for (id, keys) in [
+        ("arch", "archlinux-keyring"),
+        ("omarchy", "archlinux-keyring"),
+        ("endeavouros", "endeavouros-keyring"),
+        ("manjaro", "manjaro-keyring"),
+        ("cachyos", "cachyos-keyring"),
+        ("garuda", "archlinux-keyring chaotic-keyring"),
+        ("artix", "artix-keyring archlinux-keyring"),
+        ("arcolinux", "arcolinux-keyring archlinux-keyring"),
+    ] {
+        let want = ""
+        for k in keys.split(" ") { want.push("sudo pacman -Sy --needed $k\n") }
+        assert printed("pacman", on(.Arch, id), [], "") == "${want}sudo pacman -Syu"
+    }
+}
+
+test "the keyrings follow the ID in /etc/os-release" {
+    let h = mdoctor.host.linux("NAME=\"Artix Linux\"\nPRETTY_NAME=\"Artix Linux\"\nID=\"artix\"\n", "/home/ada", 7)
+    assert h.os == .Arch && h.name == "Artix Linux" && h.home == "/home/ada" && h.pid == 7
+    assert printed("pacman", h, [], "") == "sudo pacman -Sy --needed artix-keyring\nsudo pacman -Sy --needed archlinux-keyring\nsudo pacman -Syu"
+}
+
+test "fix apt ends with cleaning the package cache" {
+    assert printed("apt", on(.Debian, "debian"), [], "") == """
+    sudo apt-get update
+    sudo dpkg --configure -a
+    sudo apt-get --fix-broken install
+    sudo apt-get upgrade
+    sudo apt-get autoremove
+    sudo apt-get clean
+    """
+}
+
+test "every fix has commands, and all covers each but Time Machine" {
+    let f = Facts { programs: ["brew", "resolvectl"], wifi: "en0" }
+    for (os, all) in [
+        (mdoctor.host.Os.MacOs, "dns, disk, homebrew, permissions, spotlight, bluetooth, audio, wifi"),
+        (mdoctor.host.Os.Debian, "dns, apt"),
+        (mdoctor.host.Os.Arch, "dns, pacman"),
+        (mdoctor.host.Os.OtherLinux, "dns"),
+    ] {
+        let mods = mdoctor.registry.modules(os)
+        assert mdoctor.registry.names(for_all(mods)) == all
+        let every = mdoctor.registry.names(mdoctor.registry.of_kind(mods, .Fix))
+        assert every == if os == .MacOs { "$all, timemachine" } else { all }
+        for name in every.split(", ") { assert commands(name, on(os, ""), f) is .Ok(list) && !list.is_empty() }
+    }
+}
+
+test "the only command run for a fix lists the network ports of a Mac" {
+    for os in [mdoctor.host.Os.MacOs, mdoctor.host.Os.Debian, mdoctor.host.Os.Arch, mdoctor.host.Os.OtherLinux] {
+        for m in mdoctor.registry.of_kind(mdoctor.registry.modules(os), .Fix) {
+            let keys = [p.key() for p in probes([m.name.clone()], on(os, ""))]
+            assert std.text.join(keys, "; ") == if m.name == "wifi" { "networksetup -listallhardwareports" } else { "" }
+        }
+    }
+}
+
+namespace mdoctor
+
+/// What `mdoctor fix TARGET` wrote.
+priv struct Printed {
+    status: u8
+    out: str
+    err: str
+}
+
+/// Runs `mdoctor fix target` on a machine in memory that has only `programs`. Starting a process
+/// there fails with `.Denied`.
+priv fn fixed(target: str, os: mdoctor.host.Os, programs: Vec<str>) -> Printed needs { std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/bin")])?), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/bin")?
+        for name in programs { std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/bin/$name"), .Truncate, 0o755)?)? }
+        let .Ok(a) = parse(["fix", target.clone()]) else {
+            assert false
+            return Printed { status: 255, out: "", err: "" }
+        }
+        let h = mdoctor.host.Host { os, name: "", home: "/home/ada" }
+        let status = fix(a, h, mdoctor.registry.modules(os), mdoctor.view.Paint { on: false })?
+        Printed { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+priv const HEAD: str = "mdoctor does not run these commands; copy the ones you want:\n"
+
+test "fix prints one target" {
+    let r = fixed("dns", .Debian, ["systemd-resolve"])?
+    assert r.status == 0 && r.err == ""
+    assert r.out == "$HEAD\ndns — Flush DNS cache\n  sudo systemd-resolve --flush-caches\n"
+    let disk = fixed("disk", .MacOs, [])?
+    assert disk.out == "$HEAD\ndisk — Empty the Trash, clean caches and old logs\n  mdoctor clean --force -m trash\n  mdoctor clean --force -m caches\n  mdoctor clean --force -m logs\n  sudo purge\n"
+    let none = fixed("dns", .Arch, [])?
+    assert none.status == 0 && none.out == "$HEAD\ndns — Flush DNS cache\n  No command that flushes the DNS cache was found.\n"
+}
+
+test "fix all prints every target under its name" {
+    let arch = fixed("all", .Arch, ["resolvectl"])?
+    assert arch.status == 0 && arch.err == ""
+    assert arch.out == "$HEAD\ndns — Flush DNS cache\n  sudo resolvectl flush-caches\n\npacman — Refresh the keyring, upgrade packages\n  sudo pacman -Sy --needed archlinux-keyring\n  sudo pacman -Syu\n"
+    let mods = mdoctor.fix.for_all(mdoctor.registry.modules(.MacOs))
+    let text = mdoctor.view.fixes(mdoctor.view.Paint { on: false }, mods, mdoctor.host.Host { os: .MacOs, name: "", home: "/h" }, mdoctor.fix.Facts { programs: [], wifi: "en1" })
+    let heads = [l.clone() for l in text.lines() if l.contains(" — ")]
+    assert std.text.join(heads, "\n") == std.text.join(["${m.name} — ${m.about}" for m in mods], "\n")
+    assert text.contains("\n  networksetup -setairportpower en1 off\n") && text.contains("\n  Homebrew is not installed.\n") && !text.contains("tmutil")
+    assert mdoctor.view.help(mdoctor.registry.modules(.MacOs)).contains("Print them for ${mdoctor.registry.names(mods)}\n")
+}
+
+test "fix starts no process, except to find the Wi-Fi interface of a Mac" {
+    for os in [mdoctor.host.Os.MacOs, mdoctor.host.Os.Debian, mdoctor.host.Os.Arch, mdoctor.host.Os.OtherLinux] {
+        for name in mdoctor.registry.names(mdoctor.registry.of_kind(mdoctor.registry.modules(os), .Fix)).split(", ") {
+            let r = try { fixed(name, os, ["brew", "resolvectl"])?.status } catch {
+                std.sys.IoError { kind: .Denied, .. } => 99,
+                _ => ?,
+            }
+            assert r == if name == "wifi" { 99 } else { 0 }
+        }
+    }
+}
+
+test "an unknown target is refused and only fix offers all" {
+    for target in ["wifi", "al", "ALL"] {
+        let r = fixed(target, .Debian, [])?
+        assert r.status == 2 && r.out == ""
+        assert r.err == "mdoctor: unknown module '$target'. Choose from: dns, apt, all\n"
+    }
+    let other = provide { std.sys.Stdio.Capture } {
+        assert unknown_module("all", mdoctor.registry.modules(.Debian), .Clean) == 2
+        std.sys.Stdio.Capture.stderr_text()?
+    }
+    assert other.ends_with(", dev_caches\n")
+}

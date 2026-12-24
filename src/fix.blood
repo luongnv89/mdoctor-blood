@@ -1,17 +1,112 @@
 /// The commands that fix common problems. They are printed, never run.
 namespace mdoctor.fix
 
-/// The commands for `target`, in order. Empty when there are none.
-pub fn commands(target: str, h: mdoctor.host.Host) -> Vec<str> {
+/// The word that asks for every target at once.
+pub const ALL: str = "all"
+
+/// Lists the network interfaces of a Mac. The only command mdoctor runs for a fix; it only reads.
+priv const PORTS: str = "networksetup -listallhardwareports"
+
+/// The programs that decide which commands are printed.
+priv const PROGRAMS: [str; 4] = ["brew", "resolvectl", "systemd-resolve", "systemctl"]
+
+/// What the commands depend on, besides the system itself.
+pub struct Facts {
+    /// Those of `PROGRAMS` that this machine has.
+    pub programs: Vec<str>
+    /// The Wi-Fi interface of a Mac: `en0`. Empty when there is none.
+    pub wifi: str
+}
+
+priv fn Facts.has(f: Facts, program: str) -> bool { f.programs.contains(program) }
+
+/// The targets of `mdoctor fix all`: every one but Time Machine, as in the original.
+pub fn for_all(mods: Vec<mdoctor.registry.Module>) -> Vec<mdoctor.registry.Module> {
+    [m.clone() for m in mdoctor.registry.of_kind(mods, .Fix) if m.name != "timemachine"]
+}
+
+/// What must be asked before the commands for `targets` can be printed.
+pub fn probes(targets: Vec<str>, h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
+    if h.mac() && targets.contains("wifi") { [mdoctor.probe.cmd(PORTS, 10)] } else { [] }
+}
+
+/// Looks up what the commands for `targets` depend on. Changes nothing.
+pub fn look(targets: Vec<str>, h: mdoctor.host.Host) -> Facts needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let answers = mdoctor.probe.Answers.new()
+    mdoctor.probe.run(probes(targets, h), mut answers)?
+    let programs = [p.clone() for p in PROGRAMS if std.sys.which(p, .BinaryOnly) is .Some(_)]
+    Facts { programs, wifi: wifi_interface(answers.text(PORTS)) }
+}
+
+/// The interface of the Wi-Fi port in the output of `networksetup -listallhardwareports`, or `""`.
+/// It ends up in commands that people paste into a shell, so it may hold only letters and digits.
+pub fn wifi_interface(ports: str) -> str {
+    let wifi = false
+    for l in ports.lines() {
+        let line = l.trim()
+        if line.starts_with("Hardware Port:") { wifi = line == "Hardware Port: Wi-Fi" }
+        if wifi && line.starts_with("Device:") {
+            let name = line["Device:".len()..].trim()
+            for c in name.chars() {
+                if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') { return "" }
+            }
+            return name.clone()
+        }
+    }
+    ""
+}
+
+/// The packages that hold the signing keys of the distribution called `id` in `/etc/os-release`.
+priv fn keyrings(id: str) -> Vec<str> {
+    match id {
+        "endeavouros" => ["endeavouros-keyring"],
+        "manjaro" => ["manjaro-keyring"],
+        "cachyos" => ["cachyos-keyring"],
+        "garuda" => ["archlinux-keyring", "chaotic-keyring"],
+        "artix" => ["artix-keyring", "archlinux-keyring"],
+        "arcolinux" => ["arcolinux-keyring", "archlinux-keyring"],
+        _ => ["archlinux-keyring"],
+    }
+}
+
+/// The commands for `target`, in order. `.Err` says why there are none.
+pub fn commands(target: str, h: mdoctor.host.Host, f: Facts) -> Result<Vec<str>, str> {
+    let flush_mac: Vec<str> = ["sudo dscacheutil -flushcache", "sudo killall -HUP mDNSResponder"]
     match target {
-        "dns" => if h.mac() { ["sudo dscacheutil -flushcache", "sudo killall -HUP mDNSResponder"] } else { ["sudo resolvectl flush-caches"] },
-        "homebrew" => ["brew update", "brew upgrade", "brew cleanup -s", "brew autoremove", "brew doctor"],
-        "spotlight" => ["sudo mdutil -a -i off", "sudo mdutil -E /", "sudo mdutil -a -i on"],
-        "bluetooth" => ["sudo pkill -HUP bluetoothd"],
-        "audio" => ["sudo killall coreaudiod"],
-        "timemachine" => ["tmutil destinationinfo", "sudo tmutil verifychecksums /"],
-        "apt" => ["sudo apt-get update", "sudo dpkg --configure -a", "sudo apt-get --fix-broken install", "sudo apt-get upgrade", "sudo apt-get autoremove"],
-        "pacman" => ["sudo pacman -Sy --needed archlinux-keyring", "sudo pacman -Syu"],
-        _ => [],
+        "dns" => {
+            if h.mac() { return .Ok(flush_mac) }
+            if f.has("resolvectl") { return .Ok(["sudo resolvectl flush-caches"]) }
+            if f.has("systemd-resolve") { return .Ok(["sudo systemd-resolve --flush-caches"]) }
+            let hint = if f.has("systemctl") { " If you use nscd: sudo systemctl restart nscd" } else { "" }
+            .Err("No command that flushes the DNS cache was found.$hint")
+        },
+        "disk" => .Ok(["mdoctor clean --force -m trash", "mdoctor clean --force -m caches", "mdoctor clean --force -m logs", "sudo purge"]),
+        "homebrew" | "permissions" => {
+            if !f.has("brew") { return .Err("Homebrew is not installed.") }
+            if target == "homebrew" { return .Ok(["brew update", "brew upgrade", "brew cleanup -s", "brew autoremove", "brew doctor"]) }
+            .Ok([
+                r#"sudo chown -R "$(whoami)" "$(brew --prefix)/share" "$(brew --prefix)/lib" "$(brew --prefix)/Cellar""#,
+                r#"sudo chown -R "$(whoami)" /usr/local"#,
+            ])
+        },
+        "spotlight" => .Ok(["sudo mdutil -a -i off", "sudo mdutil -E /", "sudo mdutil -a -i on"]),
+        "bluetooth" => .Ok(["sudo pkill -HUP bluetoothd"]),
+        "audio" => .Ok(["sudo killall coreaudiod"]),
+        "wifi" => {
+            if f.wifi.is_empty() { return .Err("No Wi-Fi interface was found.") }
+            let v: Vec<str> = ["sudo ipconfig set ${f.wifi} DHCP"]
+            v.append_move(flush_mac)
+            v.append_move(["networksetup -setairportpower ${f.wifi} off", "sleep 2", "networksetup -setairportpower ${f.wifi} on"])
+            .Ok(v)
+        },
+        "timemachine" => .Ok(["tmutil destinationinfo", "sudo tmutil verifychecksums /"]),
+        "apt" => .Ok(["sudo apt-get update", "sudo dpkg --configure -a", "sudo apt-get --fix-broken install", "sudo apt-get upgrade", "sudo apt-get autoremove", "sudo apt-get clean"]),
+        "pacman" => {
+            // One package for each command, so that a missing one doesn't stop the others.
+            let v = ["sudo pacman -Sy --needed $k" for k in keyrings(h.id)]
+            v.push("sudo pacman -Syu")
+            .Ok(v)
+        },
+        _ => .Err("There are no commands for '$target'."),
     }
 }

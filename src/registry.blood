@@ -89,10 +89,13 @@ pub fn modules(os: mdoctor.host.Os) -> Vec<Module> {
 
     add(mut m, .Fix, "dns", "System", .Low, "Flush DNS cache")
     if mac {
+        add(mut m, .Fix, "disk", "System", .Med, "Empty the Trash, clean caches and old logs")
         add(mut m, .Fix, "homebrew", "Software", .Low, "Update, upgrade, clean up Homebrew")
+        add(mut m, .Fix, "permissions", "System", .Med, "Make you the owner of Homebrew's folders and /usr/local")
         add(mut m, .Fix, "spotlight", "System", .Med, "Rebuild the Spotlight index")
         add(mut m, .Fix, "bluetooth", "Hardware", .Low, "Reset the Bluetooth daemon")
         add(mut m, .Fix, "audio", "System", .Low, "Restart the Core Audio daemon")
+        add(mut m, .Fix, "wifi", "System", .Low, "Renew the address, flush DNS, turn Wi-Fi off and on")
         add(mut m, .Fix, "timemachine", "System", .Med, "Verify Time Machine backups")
     }
     if os == mdoctor.host.Os.Debian { add(mut m, .Fix, "apt", "System", .Low, "Update, repair, upgrade packages") }

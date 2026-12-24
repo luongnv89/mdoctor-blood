@@ -232,6 +232,15 @@ test "JSON has the original's fields and survives odd text" {
     assert first.field("message")?.as_str()? == "quote \" slash \\ tab \t é"
 }
 
+test "JSON gives a check its own category, not that of a fix with the same name" {
+    for (os, name) in [(mdoctor.host.Os.Debian, "apt"), (mdoctor.host.Os.Arch, "pacman")] {
+        let s = mdoctor.report.Section.new(name, "Packages")
+        s.ok("fine")
+        let text = mdoctor.view.json([s.clone()], mdoctor.registry.modules(os), mdoctor.report.score([s.clone()]), "2026-01-02T03:04:05Z", "host")
+        assert std.json.Cursor.new(text).field("checks")?.index(0)?.field("category")?.as_str()? == "Software"
+    }
+}
+
 test "text from other programs can't control the terminal" {
     assert mdoctor.view.plain("a\x1b[31mb\nc é") == "a?[31mb?c é"
 }
@@ -257,13 +266,9 @@ test "Linux families" {
     assert mdoctor.host.linux_family("ID=debian\n") == mdoctor.host.Os.Debian
     assert mdoctor.host.linux_family("ID=manjaro\nID_LIKE=arch\n") == mdoctor.host.Os.Arch
     assert mdoctor.host.linux_family("ID=fedora\n") == mdoctor.host.Os.OtherLinux
-}
-
-test "every fix has commands" {
-    for os in [mdoctor.host.Os.MacOs, mdoctor.host.Os.Debian, mdoctor.host.Os.Arch] {
-        let h = mdoctor.host.Host { os, name: "", home: "/h" }
-        for m in mdoctor.registry.of_kind(mdoctor.registry.modules(os), .Fix) { assert !mdoctor.fix.commands(m.name, h).is_empty() }
-    }
+    // These may leave out ID_LIKE.
+    for id in ["omarchy", "endeavouros", "manjaro", "cachyos", "garuda", "artix", "arcolinux", "\"artix\""] { assert mdoctor.host.linux_family("ID=$id\n") == mdoctor.host.Os.Arch }
+    for id in ["", "artix2", "arti", "slackware"] { assert mdoctor.host.linux_family("ID=$id\n") == mdoctor.host.Os.OtherLinux }
 }
 
 test "a signal gives the exit status shells use" {

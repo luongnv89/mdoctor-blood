@@ -106,7 +106,8 @@ priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { let _ = 
 priv fn progress(s: str) needs { std.sys.Stdio } { if std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln(s) } }
 
 priv fn unknown_module(name: str, mods: Vec<mdoctor.registry.Module>, kind: mdoctor.registry.Kind) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("mdoctor: unknown module '$name'. Choose from: ${mdoctor.registry.names(mdoctor.registry.of_kind(mods, kind))}")
+    let all = if kind == .Fix { ", ${mdoctor.fix.ALL}" } else { "" }
+    std.sys.Stdio.eprintln("mdoctor: unknown module '$name'. Choose from: ${mdoctor.registry.names(mdoctor.registry.of_kind(mods, kind))}$all")
     2
 }
 
@@ -133,7 +134,7 @@ priv fn run(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std
     match a.command {
         "check" => check(a, h, mods, p)?,
         "clean" => clean(a, h, mods, p)?,
-        "fix" => fix(a, h, mods)?,
+        "fix" => fix(a, h, mods, p)?,
         "diagnose" => diagnose(h, p)?,
         "benchmark" => benchmark(h, p)?,
         "update" => update(a)?,
@@ -315,11 +316,12 @@ priv fn info(h: mdoctor.host.Host, p: mdoctor.view.Paint) -> u8 needs { std.sys.
     0
 }
 
-priv fn fix(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let chosen = select(mods, .Fix, a.operand)
+priv fn fix(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>, p: mdoctor.view.Paint) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let all = a.operand == mdoctor.fix.ALL
+    let chosen = if all { mdoctor.fix.for_all(mods) } else { select(mods, .Fix, a.operand) }
     if a.operand.is_empty() || chosen.is_empty() { return unknown_module(a.operand, mods, .Fix) }
-    say("${chosen[0].about}. mdoctor does not run these commands; copy the ones you want:\n\n")?
-    for c in mdoctor.fix.commands(a.operand, h) { say("  $c\n")? }
+    let facts = mdoctor.fix.look([m.name.clone() for m in chosen], h)?
+    say(mdoctor.view.fixes(p, chosen, h, facts))?
     0
 }
 
