@@ -788,8 +788,9 @@ test "a step names a cleanup module only for what that module cleans" {
         ]
         // On Linux, `caches` cleans ~/.cache but for the folders of tools, and nothing cleans ~/.Trash.
         let b = mdoctor.probe.Answers.new()
-        sized(mut b, [("/home/ada/.cache/uv/x", 0), ("/home/ada/.cache/uv", 2 * GB), ("/home/ada/.cache/huggingface", 2 * GB), ("/home/ada/.Trash/x", 0), ("/home/ada/.Trash", 2 * GB), ("/home/ada/.local/share/steam", GB)])?
+        sized(mut b, [("/home/ada/.cache/uv/x", 0), ("/home/ada/.cache/uv", 2 * GB), ("/home/ada/.cache/huggingface", 2 * GB), ("/home/ada/.Trash/x", 0), ("/home/ada/.Trash", 2 * GB), ("/home/ada/.local/share/steam", GB), ("/home/ada/.local/share/pnpm/store", 0), ("/home/ada/.local/share/pnpm", 3 * GB)])?
         assert storage(debian(), b).actions == [
+            "~/.local/share/pnpm (3.00 GB): run 'pnpm store prune' to delete the packages that no project uses",
             "~/.cache/uv (2.00 GB): preview what can go with 'mdoctor clean -m dev_caches'",
             "The rest of ~/.cache (2.00 GB): preview what can go with 'mdoctor clean -m caches'",
             "~/.Trash (2.00 GB): review it and remove what you no longer need",

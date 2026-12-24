@@ -296,16 +296,30 @@ priv fn tool_caches(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
     }
 }
 
-/// Why `caches` leaves the entry `path` to the tool that owns it. `.None` when no tool does.
-priv fn owned(c: Context, path: str) -> Option<(str, bool)> needs { std.sys.Fs } {
-    let real = std.sys.Fs.resolve(path) ?? path.clone()
+/// A folder that a tool owns.
+priv struct Owned {
+    tool: str
+    dir: str
+    /// The folder with its links resolved.
+    real: str
+}
+
+priv fn owned_folders(c: Context) -> Vec<Owned> needs { std.sys.Fs } {
+    let v: Vec<Owned> = []
     for t in c.tools {
-        for d in t.folders {
-            if d == path { return .Some(("left to 'mdoctor clean -m dev_caches'", true)) }
-            let there = std.sys.Fs.resolve(d) ?? d.clone()
-            for (a, b) in [(d.clone(), path.clone()), (there, real.clone())] {
-                if mdoctor.safety.covers(a, b) || mdoctor.safety.covers(b, a) { return .Some(("only ${t.name} may clean its cache in ${mdoctor.text.tilde(d, c.host.home)}", false)) }
-            }
+        for d in t.folders { v.push(Owned { tool: t.name.clone(), dir: d.clone(), real: std.sys.Fs.resolve(d) ?? d.clone() }) }
+    }
+    v
+}
+
+/// Why `caches` leaves the entry `path` to the tool that owns it, and whether it is the folder itself.
+/// `.None` when no tool in `all` does.
+priv fn owned(c: Context, all: Vec<Owned>, path: str) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? path.clone()
+    for o in all {
+        if o.dir == path { return .Some(("left to 'mdoctor clean -m dev_caches'", true)) }
+        for (a, b) in [(o.dir.clone(), path.clone()), (o.real.clone(), real.clone())] {
+            if mdoctor.safety.covers(a, b) || mdoctor.safety.covers(b, a) { return .Some(("only ${o.tool} may clean its cache in ${mdoctor.text.tilde(o.dir, c.host.home)}", false)) }
         }
     }
     .None
@@ -325,13 +339,14 @@ priv fn caches(dir: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
         p.leave(dir, "can't tell which apps are running")
         return
     }
+    let tools = owned_folders(c)
     for e in entries(dir, mut p) {
         let path = "$dir/${e.name}"
         if e.name == BREW_CACHE && c.has_brew {
             p.leave(path, "left to 'brew cleanup'")
             continue
         }
-        if owned(c, path) is .Some(why) {
+        if owned(c, tools, path) is .Some(why) {
             // In a plan with `dev_caches` the folder itself has its line there.
             if !(why.1 && c.dev_caches) { p.leave(path, why.0) }
             continue
