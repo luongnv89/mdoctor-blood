@@ -471,6 +471,35 @@ test "a tree that is a link is named" {
     }
 }
 
+test "a linked project folder or opened folder is named, unless it is searched under another name" {
+    provide { std.sys.MemFs } {
+        for h in [mac(), debian()] {
+            let home = h.home.clone()
+            for d in ["/data/work", "/data/share", "$home/code/clients", "$home/.local/lib", "$home/Library/Developer"] { std.sys.Fs.make_dir_all(d)? }
+            // The last one leads nowhere.
+            for l in [
+                ("$home/code", "Projects"), ("$home/code/clients", "src"), ("/data/work", "workspace"), ("/data/share", ".local/share"),
+                ("/data/xcode", "Library/Developer/Xcode"), ("/data/gone", "dev"),
+            ] { std.sys.Fs.symlink(l.0, "$home/${l.1}")? }
+            let s = storage(h, mdoctor.probe.Answers.new())
+            let xcode = if h.mac() { ", ~/Library/Developer/Xcode" } else { "" }
+            let named = [f.text.clone() for f in s.findings if f.text.contains("it is a link")]
+            assert named == ["Not measured, because it is a link: ~/.local/share$xcode, ~/workspace, ~/dev"]
+            assert s.count(.Ok) == 0
+        }
+    }
+}
+
+test "a folder in a linked tree is not named beside the tree" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data/local")?
+        std.sys.Fs.make_dir_all("/home/ada")?
+        std.sys.Fs.symlink("/data/share", "/data/local/share")?
+        std.sys.Fs.symlink("/data/local", "/home/ada/.local")?
+        assert linked(debian()) == ["/home/ada/.local"]
+    }
+}
+
 test "one du measures the environments of a conda folder" {
     provide { std.sys.MemFs } {
         let a = mdoctor.probe.Answers.new()

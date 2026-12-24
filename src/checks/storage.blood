@@ -69,10 +69,21 @@ priv fn tree_names(h: mdoctor.host.Host) -> Vec<str> {
 /// The trees that are there.
 priv fn trees(h: mdoctor.host.Host) -> Vec<str> needs { std.sys.Fs } { [t.clone() for t in tree_names(h) if real_folder("${h.home}/$t")] }
 
-/// The trees that are only a link, such as a `~/.cache` moved to a larger disk.
-priv fn linked_trees(h: mdoctor.host.Host) -> Vec<str> needs { std.sys.Fs } {
+/// The trees, the opened folders in them and the project folders that are only a link, such as a
+/// `~/.cache` moved to a larger disk. A link that leads nowhere is one too: its disk can be missing.
+priv fn linked(h: mdoctor.host.Host) -> Vec<str> needs { std.sys.Fs } {
     let v = ["${h.home}/$t" for t in tree_names(h)]
+    let real = trees(h)
+    // What is in a linked tree is not named again, nor is a folder of another system.
+    for o in OPENED {
+        if (real.any { t => o.starts_with("$t/") }) { v.push("${h.home}/$o") }
+    }
     v.retain { d => (try std.sys.Fs.lstat(d)).ok() is .Some(st) && st.kind is .Symlink }
+    let searched = [std.sys.Fs.resolve(d) ?? d.clone() for d in project_dirs(h)]
+    for d in project_entries(h, true) {
+        let to = std.sys.Fs.resolve(d) ?? ""
+        if !(searched.any { s => to == s || to.starts_with("$s/") }) { v.push(d.clone()) }
+    }
     v
 }
 
@@ -112,16 +123,20 @@ priv fn dot_dirs(h: mdoctor.host.Host) -> Vec<str> needs { std.sys.Fs } {
     v
 }
 
-/// The project folders that exist, each once: `Projects` and `projects` can be the same folder. A
-/// link is left out, because `find` doesn't follow it.
-priv fn project_dirs(h: mdoctor.host.Host) -> Vec<str> needs { std.sys.Fs } {
+/// The project folders to search. A link is left out, because `find` doesn't follow it.
+priv fn project_dirs(h: mdoctor.host.Host) -> Vec<str> needs { std.sys.Fs } { project_entries(h, false) }
+
+/// The project folders that are links, or those that are not. Each is there once: `Projects` and
+/// `projects` can be the same one.
+priv fn project_entries(h: mdoctor.host.Host, links: bool) -> Vec<str> needs { std.sys.Fs } {
     let v: Vec<str> = []
     let ids: Vec<str> = []
     for d in PROJECT_DIRS {
         let path = "${h.home}/$d"
         let .Some(st) = (try std.sys.Fs.lstat(path)).ok() else { continue }
         let id = "${st.dev}:${st.inode}"
-        if st.kind is .Dir && (st.inode == 0 || !ids.contains(id)) {
+        let wanted = if links { st.kind is .Symlink } else { st.kind is .Dir }
+        if wanted && (st.inode == 0 || !ids.contains(id)) {
             v.push(path)
             ids.push(id)
         }
@@ -419,7 +434,7 @@ pub fn storage(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report
     let total = exact ?? all.total
     if total > 0 { s.info("Total size scanned: ${mdoctor.text.size(total)}") }
     if exact is .None { s.info("The folders could not all be measured together, so a file that several of them share by a hard link can be in the total more than once.") }
-    let links = linked_trees(h)
+    let links = linked(h)
     unmeasured(mut s, h, "Not measured, because it is a link", links)
     unmeasured(mut s, h, "Not in the total, too large to measure in time", all.late)
     unmeasured(mut s, h, "Not in the total, could not be measured", all.failed)
