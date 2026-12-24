@@ -101,8 +101,8 @@ priv fn padded(c: Cell, cells: u64) -> Cell { Cell { text: "${c.text}${std.text.
 priv fn broken(c: Cell, room: u64) -> Vec<str> { if c.exact { cut(c.text, room) } else { wrap(c.text, room) } }
 
 /// The lines of a table; `head` may be empty. All rows have the same number of cells. Only the last
-/// column wraps. Where there is no room for that, each row becomes a block: its last cell goes
-/// below the others.
+/// column wraps. Where there is no room for that, each row, also `head`, becomes a block: its last
+/// cell goes below the others.
 pub fn table(p: mdoctor.view.Paint, head: Vec<str>, rows: Vec<Vec<Cell>>) -> Vec<Vec<Cell>> {
     let lines: Vec<Vec<Cell>> = []
     if rows.is_empty() { return lines }
@@ -115,7 +115,7 @@ pub fn table(p: mdoctor.view.Paint, head: Vec<str>, rows: Vec<Vec<Cell>>) -> Vec
     }
     let before: u64 = 0
     for i in 0..last { before += widths[i] + GAP }
-    if before + std.num.min(widths[last], LAST_COLUMN) > room(p) { return blocks(p, rows) }
+    if before + std.num.min(widths[last], LAST_COLUMN) > room(p) { return blocks(p, all) }
     for r in all {
         let line: Vec<Cell> = []
         for i in 0..last { line.push(padded(r[i], widths[i] + GAP)) }

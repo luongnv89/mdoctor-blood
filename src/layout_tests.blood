@@ -49,11 +49,15 @@ test "a meter is empty at 0, full at 100 and never longer than that" {
 test "the last column wraps beside the others, or goes below them where there is no room" {
     let rows: Vec<Vec<Cell>> = [[cell(.Plain, "a"), cell(.Plain, "one two three four five six")], [cell(.Plain, "bcd"), cell(.Plain, "")]]
     assert texts(table(on(29, false), ["No.", "Text"], rows)) == ["No.  Text", "a    one two three four five", "     six", "bcd  "]
-    assert texts(table(on(24, false), ["No.", "Text"], rows)) == ["a", "  one two three four", "  five six", "bcd"]
+    assert texts(table(on(24, false), ["No.", "Text"], rows)) == ["No.", "  Text", "a", "  one two three four", "  five six", "bcd"]
     // A short last column needs no more room than it takes.
     assert texts(table(on(20, false), [], [[cell(.Plain, "0123456789abc"), cell(.Plain, "12345")]])) == ["0123456789abc  12345"]
     assert texts(table(on(20, false), [], [[cell(.Plain, "0123456789abcd"), cell(.Plain, "12345")]])) == ["0123456789abcd", "  12345"]
-    assert table(on(80, false), ["No."], []).is_empty()
+    // Headings are stacked like the rows, and one without a text leaves nothing behind.
+    let scores: Vec<Vec<Cell>> = [[cell(.Plain, "2026-01-02"), cell(.Plain, "76"), cell(.Plain, "#####"), cell(.Plain, "1 warn")]]
+    let stacked = table(on(20, false), ["Time", "Score", "", "Findings"], scores)
+    assert texts(stacked) == ["Time  Score", "  Findings", "2026-01-02  76", "#####", "  1 warn"] && stacked[0][0].tone == .Bold
+    assert table(on(80, false), ["No."], []).is_empty() && table(on(20, false), ["No."], []).is_empty()
 }
 
 test "a frame is as wide as the terminal, and a narrow terminal gets none" {
