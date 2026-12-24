@@ -842,6 +842,9 @@ test "history on a terminal shows each change, the ratings and a drop, all on st
         for part in ["│ Time                  Score  Change  Findings        Rating ", "│ 2026-01-02T03:04:05Z  81     up 33   1 warn, 2 fail  Good ", "│ 2026-01-03T03:04:05Z  81     same    2 warn, 2 fail  Good ", "│ 2026-01-04T03:04:05Z  74     down 7  3 warn, 2 fail  Needs attention ", "│ Trend: down 7 ", "│ Score dropped from 81 to 74 (down 7 points) since last run. "] { assert r.out.contains(part) }
         assert after([48], "history", true, 80)?.out.contains("│ 2026-01-01T03:04:05Z  48     -       0 warn, 2 fail  Critical – fix issues ")
         assert !after([81, 81], "history", true, 80)?.out.contains("dropped")
+        // One run has a change but no trend.
+        let one = after([81, 74], "history 1", true, 80)?.out
+        assert one.contains("  down 7  ") && one.contains("│ Score dropped from 81 to 74 ") && !one.contains("Trend")
         let none = after([], "history", true, 80)?
         assert none.out == "No history yet. Run 'mdoctor check' first.\n" && none.err.is_empty()
     }
