@@ -97,9 +97,21 @@ priv layer Unstarted: mdoctor.probe.Solo {
     fn run(p: mdoctor.probe.Probe, signals: std.sys.SignalWatcher) -> mdoctor.probe.Reply fails { std.sys.IoError, mdoctor.probe.Interrupted } { mdoctor.probe.Reply { started: false } }
 }
 
+/// A terminal that says it has `cols` columns, and fails when that is `NO_ANSWER`.
+priv layer Screen(cols: u16): std.sys.Tty {
+    fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        if cols == NO_ANSWER { fail std.sys.io_of(std.os.ENOTTY, "") }
+        std.sys.Winsize { rows: 24, cols, x_pixels: 0, y_pixels: 0 }
+    }
+    fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTTY, "") }
+    fn restore(_fd: std.os.Fd, _mode: std.sys.TtyMode) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTTY, "") }
+}
+
+priv const NO_ANSWER: u16 = 65535
+
 /// Runs `line` on an empty machine in memory. Starting a process there fails, which gives status 1.
 priv fn said(line: str) -> Said needs { std.test.Asserts } fails { std.Malformed } {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Signals.Test, Unstarted, mdoctor.probe.Trace.Off } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Signals.Test, Unstarted, mdoctor.probe.Trace.Off, Screen(80) } {
         let .Ok(a) = parse(mdoctor.text.words(line)) else {
             assert false
             return Said { status: 255, out: "", err: "" }
@@ -278,7 +290,10 @@ priv const LOG: str = "/home/ada/.mdoctor-blood/cleanup.jsonl"
 priv bundle Machine = { std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture, mdoctor.probe.Trace.Off }
 
 /// Runs `line` with `typed` as standard input.
-priv fn cleaned(line: str, typed: str, terminal: bool) -> Ran needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, mdoctor.probe.Trace } fails { std.sys.IoError, std.Malformed } {
+priv fn cleaned(line: str, typed: str, terminal: bool) -> Ran needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, mdoctor.probe.Trace } fails { std.sys.IoError, std.Malformed } { cleaned_as(mdoctor.view.Paint { on: false }, line, typed, terminal)? }
+
+/// Like `cleaned`, with the layout of `p`.
+priv fn cleaned_as(p: mdoctor.view.Paint, line: str, typed: str, terminal: bool) -> Ran needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, mdoctor.probe.Trace } fails { std.sys.IoError, std.Malformed } {
     for f in [TRASHED, CACHED] {
         std.sys.Fs.make_dir_all(std.path.parent(f) ?? "/")?
         std.sys.write_text(f, "x")?
@@ -290,7 +305,7 @@ priv fn cleaned(line: str, typed: str, terminal: bool) -> Ran needs { std.test.A
         return Ran { status: 255, out: "", err: "", trash: false, npm: false, log: "" }
     }
     let h = mdoctor.host.Host { os: .Debian, name: "", home: "/home/ada" }
-    let status = clean(a, h, mdoctor.registry.modules(.Debian), mdoctor.view.Paint { on: false })?
+    let status = clean(a, h, mdoctor.registry.modules(.Debian), p)?
     Ran { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()?, trash: std.sys.Fs.exists(TRASHED)?, npm: std.sys.Fs.exists(CACHED)?, log: std.sys.Fs.read_text(LOG) ?? "" }
 }
 
@@ -441,13 +456,16 @@ test "MDOCTOR_CLEANUP_WHITELIST_FILE names the whitelist, and empty means the us
 priv bundle Whole = { Machine, std.sys.Signals.Test, Unstarted }
 
 /// Runs `line` as `main` does.
-priv fn ran(line: str, terminal: bool) -> Said needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Trace } fails { std.sys.IoError, std.Malformed } {
+priv fn ran(line: str, terminal: bool) -> Said needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Trace } fails { std.sys.IoError, std.Malformed } { ran_on(line, terminal, 80)? }
+
+/// Runs `line` as `main` does, where a terminal has `cols` columns.
+priv fn ran_on(line: str, terminal: bool, cols: u16) -> Said needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Trace } fails { std.sys.IoError, std.Malformed } {
     std.sys.Stdio.Capture.set_tty(terminal)
     let .Ok(a) = parse(mdoctor.text.words(line)) else {
         assert false
         return Said { status: 255, out: "", err: "" }
     }
-    let status = traced(a)?
+    let status = provide { Screen(cols) } { traced(a)? }
     Said { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
 }
 
@@ -777,4 +795,254 @@ test "Linux families" {
 
 test "a signal gives the exit status shells use" {
     assert interrupted(.Hup) == 129 && interrupted(.Int) == 130 && interrupted(.Quit) == 131 && interrupted(.Term) == 143
+}
+
+/// The styled layout for a terminal of `width` columns, without colors.
+priv fn drawn(width: u64) -> mdoctor.view.Paint { mdoctor.view.Paint { on: false, styled: true, width } }
+
+/// What `line` writes on a terminal of `cols` columns, on a machine with some files and scores. There
+/// are no colors and the locale is a UTF-8 one, unless `more` says otherwise.
+priv fn on_screen(line: str, terminal: bool, cols: u16, more: [(str, str)]) -> Said needs { std.test.Asserts, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let env = vars([("HOME", "/home/ada"), ("TERM", "xterm"), ("LANG", "en_US.UTF-8"), ("NO_COLOR", "1")])?
+    for (name, value) in more { env = std.sys.EnvPatch.set(move env, name, value)? }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.apply(std.sys.EnvMap.empty(), env)), std.sys.Clock.Fixed, std.sys.Stdio.Capture, mdoctor.probe.Trace.Off, std.sys.Signals.Test, Unstarted } {
+        for f in [TRASHED, CACHED, "/home/ada/Downloads/new", "/var/crash/a.crash"] {
+            std.sys.Fs.make_dir_all(std.path.parent(f) ?? "/")?
+            std.sys.write_text(f, "x")?
+        }
+        let old = std.sys.FileTime.At(std.time.Timestamp { ns: std.sys.Clock.wall().ns - 40 * 86_400_000_000_000 })
+        std.sys.Fs.set_times("/var/crash/a.crash", old, old)?
+        std.sys.Fs.symlink("/home/ada/Documents", "$TRASH/link")?
+        for score in [48u64, 76, 92] { mdoctor.history.save("/home/ada", mdoctor.history.Entry { timestamp: "2026-01-02T03:04:05Z", score, rating: "", warnings: 1, failures: 2 })? }
+        ran_on(line, terminal, cols)?
+    }
+}
+
+/// One run of each command with a styled layout.
+priv const SCREENS: [str; 6] = ["check -m disk", "clean", "list", "history", "info", "fix dns"]
+
+/// The lines of `out` without the commands of a fix, which are never wrapped.
+priv fn laid_out(out: str) -> Vec<str> { [l.clone() for l in out.lines() if !l.starts_with("  sudo ")] }
+
+test "on a terminal each command draws boxes that are as wide as the terminal" {
+    provide { std.sys.SystemProcess } {
+        let cases: Vec<(u16, [(str, str)], u64)> = [(20, [], 20), (40, [], 40), (80, [], 80), (200, [], 200), (200, [("COLUMNS", "40")], 40), (40, [("COLUMNS", "80")], 80)]
+        for line in SCREENS {
+            for (cols, more, want) in cases {
+                let r = on_screen(line, true, cols, more)?
+                assert r.status == 0 && r.out.contains("╭─ ") == (want >= 30)
+                for text in [r.out.clone(), r.err.clone()] {
+                    for l in laid_out(text) { assert mdoctor.layout.width(l) <= want }
+                }
+                for l in r.out.lines() {
+                    if l.starts_with("╭") || l.starts_with("│") || l.starts_with("╰") { assert mdoctor.layout.width(l) == want }
+                }
+            }
+        }
+    }
+}
+
+test "the width is that of COLUMNS, else of the terminal, else 80, and stays within limits" {
+    let cases: Vec<(str, u16, u64)> = [
+        ("", 57, 57), ("40", 100, 40), ("", 0, 80), ("", NO_ANSWER, 80), ("0", 57, 57), ("x", 57, 57), ("-40", 57, 57), ("+40", 57, 57),
+        (" 40", 57, 57), ("40.5", 57, 57), ("99999999999999999999999", 57, 57), ("x", 0, 80), ("40", NO_ANSWER, 40),
+        ("19", 57, 20), ("20", 57, 20), ("1000", 57, 1000), ("1001", 57, 1000), ("", 5, 20), ("", 2000, 1000),
+    ]
+    let .Ok(a) = parse(["list"]) else {
+        assert false
+        return
+    }
+    for (value, cols, want) in cases {
+        let p = provide { std.sys.Env.Empty, std.sys.Env.Overlay(one("COLUMNS", value)?), std.sys.Stdio.Capture, Screen(cols) } {
+            std.sys.Stdio.Capture.set_tty(true)
+            paint(a)
+        }
+        assert p.styled && p.width == want
+    }
+}
+
+test "boxes need a terminal, and colors are not part of them" {
+    provide { std.sys.SystemProcess } {
+        let cases: Vec<([(str, str)], bool, bool)> = [
+            ([("NO_COLOR", "")], true, true), ([("NO_COLOR", "")], false, false), ([("NO_COLOR", ""), ("FORCE_COLOR", "1")], false, false),
+            ([("NO_COLOR", "1")], true, true), ([("NO_COLOR", ""), ("MDOCTOR_NO_COLOR", "1")], true, true),
+            ([("NO_COLOR", ""), ("TERM", "dumb")], true, false), ([("NO_COLOR", ""), ("TERM", "dumb"), ("FORCE_COLOR", "1")], true, true),
+            ([("NO_COLOR", ""), ("TERM", "dumb"), ("FORCE_COLOR", "0")], true, false), ([("TERM", "dumb"), ("FORCE_COLOR", "1"), ("NO_COLOR", "1")], true, false),
+        ]
+        for (more, terminal, boxes) in cases { assert on_screen("list", terminal, 80, more)?.out.contains("╭─") == boxes }
+        assert on_screen("list --no-color", true, 80, [])?.out.contains("╭─ Checks ─")
+    }
+}
+
+test "without a UTF-8 locale a terminal gets only ASCII" {
+    provide { std.sys.SystemProcess } {
+        let cases: Vec<([(str, str)], bool)> = [
+            ([("LANG", "")], true), ([("LANG", "C")], true), ([("LANG", "en_US.ISO-8859-1")], true), ([("LC_ALL", "C")], true), ([("LC_CTYPE", "POSIX")], true),
+            ([("LC_ALL", "C"), ("LC_CTYPE", "C.UTF-8")], true), ([("LC_ALL", "C.utf8"), ("LC_CTYPE", "C")], false), ([("LC_CTYPE", "C.Utf-8"), ("LANG", "C")], false),
+            ([("LC_ALL", "")], false), ([], false),
+        ]
+        for (more, ascii) in cases { assert on_screen("fix dns", true, 80, more)?.out.contains("+- dns -") == ascii }
+        for line in SCREENS {
+            for text in [on_screen(line, true, 80, [("LC_ALL", "C")])?, on_screen(line, true, 20, [("LC_ALL", "C")])?, on_screen(line, true, 80, [("LC_ALL", "C"), ("TERM", "dumb")])?] {
+                assert !text.out.is_empty() && only_ascii(text.out) && only_ascii(text.err)
+            }
+        }
+        for line in ["", "help", "help check", "help clean", "help fix"] { assert only_ascii(on_screen(line, true, 80, [("LC_ALL", "C")])?.out) }
+        // A pipe gets the same bytes in every locale.
+        for line in ["help", "history", "fix dns", "clean"] {
+            let r = on_screen(line, false, 80, [("LC_ALL", "C")])?
+            assert !only_ascii(r.out) && r.out == on_screen(line, false, 80, [])?.out
+        }
+    }
+}
+
+priv fn only_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) > 127 { return false }
+    }
+    true
+}
+
+test "names from the machine are never changed to ASCII, only mdoctor's own words are" {
+    let s = mdoctor.report.Section.new("m", "M")
+    s.wrote("  └─ ")
+    s.info("  └─ a — b…: 1 KB")
+    s.warn("Label: x — y")
+    s.wrote("Look — ")
+    s.advise("Look — at c → d")
+    for styled in [true, false] {
+        let p = mdoctor.view.Paint { on: false, styled, ascii: true }
+        let text = "${mdoctor.view.section(p, s, 1, 1)}${mdoctor.view.summary(p, [s.clone()], mdoctor.report.score([]))}"
+        assert text.contains("  `- a — b…: 1 KB") && text.contains("Label: x — y") && text.contains("Look - at c → d")
+        let why: Vec<mdoctor.clean.Skipped> = [mdoctor.clean.Skipped { module: "m", path: "/h/é — x", why: "a symbolic link" }]
+        let shown = "${mdoctor.view.skipped(p, why, "/h")}${mdoctor.view.failure(p, "~/é — y", "gone", "look")}${mdoctor.view.notes(p, [mdoctor.clean.Note { heading: "H", size: "1 KB", path: "~/é — z" }])}"
+        for name in ["~/é — x", "~/é — y", "~/é — z"] { assert shown.contains(name) }
+        assert only_ascii(shown.replace("~/é — ", ""))
+    }
+}
+
+/// The views that show a level, a severity or a risk.
+priv fn graded(p: mdoctor.view.Paint) -> str {
+    let s = mdoctor.report.Section.new("m", "M")
+    s.ok("one")
+    s.info("two")
+    s.warn("three")
+    s.fail("four")
+    let d = mdoctor.checks.Diagnosis { sections: [], critical: ["five"], warnings: ["six"], unavailable: ["seven"] }
+    "${mdoctor.view.section(p, s, 1, 1)}${mdoctor.view.diagnosis(p, d)}${mdoctor.view.modules(p, mdoctor.registry.modules(.MacOs))}"
+}
+
+test "every status, risk and severity is a word, also without colors" {
+    let text = graded(drawn(80))
+    for part in ["│ ✓ ok    one ", "│ • info  two ", "│ ! warn  three ", "│ ✗ FAIL  four ", "│ 1.  ✗ critical  five ", "│ 2.  ! warning   six ", "│ Not checked: seven. ", " trash          MED ", " ios_backups    HIGH ", " caches         LOW ", " battery      SAFE "] { assert text.contains(part) }
+    assert !text.contains("\x1b")
+    let p = drawn(80)
+    p.on = true
+    let colored = graded(p)
+    for n in ["31", "32", "33"] { assert colored.contains("\x1b[${n}m") }
+    for n in ["0", "1", "2", "31", "32", "33"] { colored = colored.replace("\x1b[${n}m", "") }
+    assert colored == text
+    p.ascii = true
+    p.on = false
+    for part in ["| + ok    one ", "| - info  two ", "| ! warn  three ", "| x FAIL  four ", "x critical  five "] { assert graded(p).contains(part) }
+}
+
+test "a pipe and JSON get no boxes and don't depend on the width" {
+    provide { std.sys.SystemProcess } {
+        // These say the same each time. The numbers in `info` don't, so it is tested below.
+        for line in ["check -m git_config", "clean", "list", "history", "fix dns", "check -m git_config --json"] {
+            // JSON is the same on a terminal.
+            let outputs: Vec<bool> = if line.ends_with("--json") { [false, true] } else { [false] }
+            for terminal in outputs {
+                let narrow = on_screen(line, terminal, 80, [("COLUMNS", "20"), ("NO_COLOR", "")])?.out
+                assert !narrow.is_empty() && narrow == on_screen(line, terminal, 80, [("COLUMNS", "200"), ("NO_COLOR", "")])?.out
+                for mark in ["\x1b", "╭", "│", "╰", "░", "✓"] { assert !narrow.contains(mark) }
+            }
+        }
+        assert on_screen("list", false, 80, [])?.out.starts_with("check\tbattery\tSAFE\tHardware\tBattery health, cycle count, capacity\n")
+        let s = mdoctor.report.Section.new("disk", "Disk")
+        s.info("Root filesystem usage: 84%")
+        s.meter(.Some(84))
+        let plain = mdoctor.view.Paint { on: false, width: 20 }
+        let wide = mdoctor.view.Paint { on: false, width: 200 }
+        let long = "Nothing was deleted. Run again with --force to delete these items."
+        assert graded(plain) == graded(wide) && mdoctor.view.line(plain, long) == "$long\n" && mdoctor.view.question(plain, long) == "$long "
+        assert mdoctor.view.info(plain, "host", [s.clone()], [("git", "git version 2")]) == "== System information ==\n  Hostname: host\n  Root filesystem usage: 84%\n\n  Tools:\n    git: git version 2\n"
+    }
+}
+
+test "meters show the share in use and the score" {
+    provide { std.sys.SystemProcess } {
+        let s = mdoctor.report.Section.new("disk", "Disk")
+        s.info("Root filesystem usage: 84%")
+        s.meter(.Some(84))
+        let p = drawn(80)
+        assert mdoctor.view.section(p, s, 1, 1).contains("│         ████████████████░░░░ 84% ")
+        assert mdoctor.view.info(p, "host", [s.clone()], []).contains("│ Root filesystem usage  84% ")
+        assert mdoctor.view.info(p, "host", [s.clone()], []).contains("│                        ████████████████░░░░ 84% ")
+        assert mdoctor.view.summary(p, [], mdoctor.report.score([])).contains("│ Score     ████████████████████ 100/100 (Excellent) ")
+        let h = on_screen("history 2", true, 80, [])?.out
+        assert h.contains("╭─ Score history (last 2 of 3) ─") && h.contains(" 76     ███████████████░░░░░  1 warn, 2 fail ") && h.contains("│ Trend: up 16 ") && !h.contains(" 48 ")
+        assert (provide { Whole, std.sys.Env.Overlay(vars([("HOME", "/home/ada")])?) } { ran("history", true)? }).out == "No history yet. Run 'mdoctor check' first.\n"
+    }
+}
+
+/// `s` without spaces, line ends and frames.
+priv fn squeezed(s: str) -> str { s.replace("│", "").replace("\n", "").replace(" ", "") }
+
+test "a path to delete is shown in full, over several lines when it has to be" {
+    // That the spaces are kept too is tested with `cut` in the layout.
+    let name = "/home/ada/.cache/a  long folder/— \"日本語\" and more of it/${std.text.repeat("x", 90)}/ end"
+    for width in [20u64, 30, 40, 80, 200] {
+        for ascii in [false, true] {
+            let p = drawn(width)
+            p.ascii = ascii
+            let out = mdoctor.view.targets(p, "caches", [mdoctor.clean.Target { module: "caches", path: name.clone() }], Map.new(), "/home/ada", false)
+            assert squeezed(out.replace("|", "")).contains(squeezed(mdoctor.text.tilde(name, "/home/ada")))
+        }
+    }
+}
+
+test "a forced cleanup does the same in boxes, and its questions end the line" {
+    for width in [20u64, 40, 80] {
+        for typed in ["1\ny\n", "1,7\nn\n", "\n", "9\n"] {
+            let plain = provide { Machine } { cleaned("clean -i --force", typed, true)? }
+            let r = provide { Machine } { cleaned_as(drawn(width), "clean -i --force", typed, true)? }
+            assert r.status == plain.status && r.trash == plain.trash && r.npm == plain.npm && r.log == plain.log
+            assert r.out.contains("cancels): ") && r.out.contains("Forced")
+            assert r.out.contains("[y/N] ") == plain.out.contains("[y/N] ")
+            for l in r.out.replace("cancels): ", "cancels):\n").replace("[y/N] ", "[y/N]\n").lines() { assert mdoctor.layout.width(l) <= width }
+        }
+    }
+    let r = provide { Machine } { cleaned_as(drawn(80), "clean --force", "", true)? }
+    assert r.status == 1 && r.trash && r.out.ends_with("╯\nDelete these 2 item(s) for good? [y/N] \n")
+}
+
+test "the boxes of a forced run show each failure, the counts and the log" {
+    let r = provide { Machine, std.sys.Fs.Stubborn } {
+        trash(["stuck"])?
+        cleaned_as(drawn(80), "clean --force --yes -m trash", "", false)?
+    }
+    assert r.status == 1
+    for part in ["╭─ ✗ Not deleted ─", "│ Path       ~/.local/share/Trash/files/stuck ", "│ Reason     Permission denied ", "│ Next step  Look at the owner and the permissions", "│ trash  1 deleted  1 failed  0 skipped "] { assert r.out.contains(part) }
+    assert r.out.ends_with("╯\nDeleted 1 item(s), about 0 KB.\nLog: ~/.mdoctor-blood/cleanup.jsonl\n")
+}
+
+test "the commands of a fix are never framed or broken" {
+    let facts = mdoctor.fix.Facts { programs: ["brew"], wifi: "en1" }
+    let h = mdoctor.host.Host { os: .MacOs, name: "", home: "/h" }
+    let mods = select(mdoctor.registry.modules(.MacOs), .Fix, "")
+    for width in [20u64, 80] {
+        let lines = mdoctor.view.fixes(drawn(width), mods, h, facts).lines()
+        for m in mods {
+            let .Ok(commands) = mdoctor.fix.commands(m.name, h, facts) else {
+                assert false
+                return
+            }
+            for c in commands { assert lines.contains("  $c") }
+        }
+        let linux = mdoctor.host.Host { os: .Debian, name: "", home: "/h" }
+        let hint = mdoctor.view.fixes(drawn(width), select(mdoctor.registry.modules(.Debian), .Fix, "dns"), linux, mdoctor.fix.Facts { programs: ["systemctl"], wifi: "" })
+        assert hint.contains(" nscd:\n  sudo systemctl restart nscd\n")
+    }
 }

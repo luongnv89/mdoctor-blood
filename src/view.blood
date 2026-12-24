@@ -85,25 +85,95 @@ priv fn badge(p: Paint, l: mdoctor.report.Level) -> str {
     }
 }
 
+/// A finding or a step of `s`, ready to be written.
+priv fn worded(p: Paint, s: mdoctor.report.Section, text: str) -> str {
+    for start in s.own {
+        if text.starts_with(start) { return plain("${p.own(start)}${text[start.len()..]}") }
+    }
+    plain(text)
+}
+
+/// The level as a symbol and a word, so that it is clear without colors.
+priv fn mark(p: Paint, l: mdoctor.report.Level) -> mdoctor.layout.Cell {
+    match l {
+        .Ok => tinted(.Green, p.own("✓ ok")),
+        .Info => tinted(.Dim, p.own("• info")),
+        .Warn => tinted(.Yellow, "! warn"),
+        .Fail => tinted(.Red, p.own("✗ FAIL")),
+    }
+}
+
+priv fn tinted(t: mdoctor.layout.Tone, s: str) -> mdoctor.layout.Cell { mdoctor.layout.cell(t, s) }
+
+priv fn words(s: str) -> mdoctor.layout.Cell { tinted(.Plain, s) }
+
+priv fn path(s: str) -> mdoctor.layout.Cell { mdoctor.layout.Cell { text: s.clone(), exact: true } }
+
+/// A box with a table and, below it, `notes`.
+priv fn boxed(p: Paint, title: str, head: Vec<str>, rows: Vec<Vec<mdoctor.layout.Cell>>, notes: Vec<mdoctor.layout.Cell>) -> str {
+    let lines = mdoctor.layout.table(p, head, rows)
+    lines.append_move(mdoctor.layout.table(p, [], [[n.clone()] for n in notes]))
+    mdoctor.layout.framed(p, title, lines)
+}
+
+/// The color of a score: a high one is good.
+priv fn grade(score: u64) -> mdoctor.layout.Tone { if score >= 75 { .Green } else if score >= 50 { .Yellow } else { .Red } }
+
+/// The color of a share in use: a high one is bad.
+priv fn load(percent: u64) -> mdoctor.layout.Tone { if percent >= 90 { .Red } else if percent >= 80 { .Yellow } else { .Green } }
+
+/// A meter that is shorter on a narrow terminal.
+priv fn meter(p: Paint, percent: u64) -> str { p.own(mdoctor.layout.meter(percent, if p.width < 60 { 10 } else { 20 })) }
+
+/// A meter with its number, below the text it belongs to.
+priv fn used(p: Paint, percent: u64) -> mdoctor.layout.Cell { tinted(load(percent), "${meter(p, percent)} $percent%") }
+
+/// A sentence outside the boxes.
+pub fn line(p: Paint, s: str) -> str { if p.styled { "${std.text.join(mdoctor.layout.wrap(s, p.width), "\n")}\n" } else { "$s\n" } }
+
+/// A question. The answer is typed right after it.
+pub fn question(p: Paint, s: str) -> str { if p.styled { "${std.text.join(mdoctor.layout.wrap(s, p.width - 1), "\n")} " } else { "$s " } }
+
 /// One check, with its number of `total`.
 pub fn section(p: Paint, s: mdoctor.report.Section, n: u64, total: u64) -> str {
-    let out = "\n${p.bold("➤ [$n/$total] ${s.title}")}\n"
-    for f in s.findings { out.push("  ${badge(p, f.level)} ${plain(f.text)}\n") }
+    if p.styled {
+        let rows: Vec<Vec<mdoctor.layout.Cell>> = []
+        for f in s.findings {
+            rows.push([mark(p, f.level), words(worded(p, s, f.text))])
+            if f.percent is .Some(share) { rows.push([words(""), used(p, share)]) }
+        }
+        return boxed(p, "[$n/$total] ${p.own(s.title)}", [], rows, [])
+    }
+    let out = "\n${p.bold(p.own("➤ [$n/$total] ${s.title}"))}\n"
+    for f in s.findings { out.push("  ${badge(p, f.level)} ${worded(p, s, f.text)}\n") }
     out
 }
 
 /// The score and every suggested step.
 pub fn summary(p: Paint, sections: Vec<mdoctor.report.Section>, x: mdoctor.report.Score) -> str {
+    let score = "${x.score}/100 (${p.own(x.rating)})"
+    if p.styled {
+        let health: Vec<Vec<mdoctor.layout.Cell>> = [
+            [words("Score"), tinted(grade(x.score), "${meter(p, x.score)} $score")],
+            [words("Warnings"), words("${x.warnings}")],
+            [words("Failures"), words("${x.failures}")],
+        ]
+        let steps: Vec<Vec<mdoctor.layout.Cell>> = []
+        for s in sections {
+            for a in s.actions { steps.push([words("${steps.len() + 1}."), words(worded(p, s, a))]) }
+        }
+        if steps.is_empty() { steps.push([mark(p, .Ok), words("No immediate actions. Your system looks healthy.")]) }
+        return "${boxed(p, "Health", [], health, [])}${boxed(p, "Next steps", [], steps, [])}"
+    }
     let out = "\n${p.bold("== Summary ==")}\n"
-    let line = "${x.score}/100 (${x.rating})"
-    let shown = if x.score >= 75 { p.green(line) } else if x.score >= 50 { p.yellow(line) } else { p.red(line) }
+    let shown = p.tone(grade(x.score), score)
     out.push("Health score: $shown\nWarnings: ${x.warnings}, Failures: ${x.failures}\n\n")
     let n: u64 = 0
     for s in sections {
         for a in s.actions {
             if n == 0 { out.push("${p.bold("Next steps:")}\n") }
             n += 1
-            out.push("  $n. ${plain(a)}\n")
+            out.push("  $n. ${worded(p, s, a)}\n")
         }
     }
     if n == 0 { out.push("${p.green("No immediate actions. Your system looks healthy.")}\n") }
@@ -112,9 +182,18 @@ pub fn summary(p: Paint, sections: Vec<mdoctor.report.Section>, x: mdoctor.repor
 
 /// The remedies, critical ones first, and what could not be checked.
 pub fn diagnosis(p: Paint, d: mdoctor.checks.Diagnosis) -> str {
+    let healthy = if d.unavailable.is_empty() { "No bottlenecks detected." } else { "No bottlenecks detected in what could be measured." }
+    let unchecked = "Not checked: ${plain(std.text.join(d.unavailable, ", "))}."
+    if p.styled {
+        let rows: Vec<Vec<mdoctor.layout.Cell>> = []
+        for r in d.critical { rows.push([words("${rows.len() + 1}."), tinted(.Red, p.own("✗ critical")), words(plain(r))]) }
+        for r in d.warnings { rows.push([words("${rows.len() + 1}."), tinted(.Yellow, "! warning"), words(plain(r))]) }
+        if rows.is_empty() { rows.push([mark(p, .Ok), words(healthy)]) }
+        return boxed(p, "Diagnosis", [], rows, if d.unavailable.is_empty() { [] } else { [words(unchecked)] })
+    }
     let out = "\n${p.bold("== Diagnosis ==")}\n"
     if d.critical.is_empty() && d.warnings.is_empty() {
-        out.push("${p.green(if d.unavailable.is_empty() { "No bottlenecks detected." } else { "No bottlenecks detected in what could be measured." })}\n")
+        out.push("${p.green(healthy)}\n")
     } else {
         out.push("${p.bold("Recommendations:")}\n")
     }
@@ -127,12 +206,13 @@ pub fn diagnosis(p: Paint, d: mdoctor.checks.Diagnosis) -> str {
         n += 1
         out.push("  $n. ${p.yellow("[warning]")} ${plain(r)}\n")
     }
-    if !d.unavailable.is_empty() { out.push("Not checked: ${plain(std.text.join(d.unavailable, ", "))}.\n") }
+    if !d.unavailable.is_empty() { out.push("$unchecked\n") }
     out
 }
 
 /// The results of a benchmark, one line for each test.
 pub fn speeds(p: Paint, rows: Vec<mdoctor.benchmark.Row>) -> str {
+    if p.styled { return boxed(p, "Results", ["Test", "Result"], [[words(r.name), words(plain(r.outcome.short()))] for r in rows], []) }
     let out = "\n${p.bold("== Results ==")}\n"
     for r in rows {
         out.push("  ")
@@ -190,18 +270,42 @@ pub fn json(sections: Vec<mdoctor.report.Section>, mods: Vec<mdoctor.registry.Mo
     "${std.json.encode_pretty(r)}\n"
 }
 
-/// The table of `mdoctor list`: tab-separated, so other tools can read it.
-pub fn modules(mods: Vec<mdoctor.registry.Module>) -> str {
+/// The table of `mdoctor list`: tab-separated, so other tools can read it, or a box for each kind.
+pub fn modules(p: Paint, mods: Vec<mdoctor.registry.Module>) -> str {
     let out = ""
-    for m in mods { out.push("${m.kind.name()}\t${m.name}\t${m.risk.name()}\t${m.category}\t${m.about}\n") }
+    if p.styled {
+        for (title, kind) in [("Checks", mdoctor.registry.Kind.Check), ("Cleanup modules", mdoctor.registry.Kind.Clean), ("Fix targets", mdoctor.registry.Kind.Fix)] {
+            let rows: Vec<Vec<mdoctor.layout.Cell>> = [[tinted(.Bold, m.name), tinted(danger(m.risk), m.risk.name()), words(m.category), words(p.own(m.about))] for m in mdoctor.registry.of_kind(mods, kind)]
+            out.push(boxed(p, title, ["Name", "Risk", "Category", "What it does"], rows, []))
+        }
+        return out
+    }
+    for m in mods { out.push("${m.kind.name()}\t${m.name}\t${m.risk.name()}\t${m.category}\t${p.own(m.about)}\n") }
     out
 }
 
-/// The commands of each target, or why it has none.
+/// The commands of each target, or why it has none. A command is never framed or wrapped, so that
+/// it can be copied.
 pub fn fixes(p: Paint, mods: Vec<mdoctor.registry.Module>, h: mdoctor.host.Host, f: mdoctor.fix.Facts) -> str {
+    if p.styled {
+        let out = line(p, "mdoctor does not run these commands; copy the ones you want:")
+        for m in mods {
+            out.push(boxed(p, m.name, [], [[words("Does"), words(p.own(m.about))], [words("Risk"), tinted(danger(m.risk), m.risk.name())]], []))
+            match mdoctor.fix.commands(m.name, h, f) {
+                .Ok(commands) => for c in commands { out.push("  $c\n") },
+                .Err(why) => {
+                    // A reason can end with a command: "If you use nscd: sudo …".
+                    let at = why.find(": ") ?? why.len()
+                    out.push(line(p, "  ${why[..at]}${if at < why.len() { ":" } else { "" }}"))
+                    if at < why.len() { out.push("  ${why[at + 2..]}\n") }
+                },
+            }
+        }
+        return out
+    }
     let out = "mdoctor does not run these commands; copy the ones you want:\n"
     for m in mods {
-        out.push("\n${p.bold(m.name)} — ${m.about}\n")
+        out.push("\n${p.bold(m.name)}${p.own(" — ${m.about}")}\n")
         match mdoctor.fix.commands(m.name, h, f) {
             .Ok(commands) => for c in commands { out.push("  $c\n") },
             .Err(why) => out.push("  $why\n"),
@@ -210,18 +314,33 @@ pub fn fixes(p: Paint, mods: Vec<mdoctor.registry.Module>, h: mdoctor.host.Host,
     out
 }
 
+/// Whether a cleanup deletes.
+priv fn mode(force: bool) -> mdoctor.layout.Cell { if force { tinted(.Yellow, "Forced run: files will be deleted.") } else { tinted(.Green, "Preview: nothing will be deleted.") } }
+
 /// The numbered cleanup modules of `clean --interactive`, and the question which of them to run.
 pub fn menu(p: Paint, mods: Vec<mdoctor.registry.Module>, force: bool) -> str {
-    let out = "${p.bold("== Choose what to clean ==")}\n"
-    out.push(if force { "Forced run: files will be deleted.\n\n" } else { "Preview: nothing will be deleted.\n\n" })
+    let ask = question(p, "Numbers separated by commas, or all (empty cancels):")
+    if p.styled {
+        let lines = mdoctor.layout.table(p, [], [[mode(force)]])
+        lines.append_move(mdoctor.layout.table(p, ["No.", "Name", "What it cleans"], [[words("${i + 1}"), tinted(.Bold, mods[i].name), words(p.own(mods[i].about))] for i in 0..mods.len()]))
+        return "${mdoctor.layout.framed(p, "Choose what to clean", lines)}$ask"
+    }
+    let out = "${p.bold("== Choose what to clean ==")}\n${mode(force).text}\n\n"
     for i in 0..mods.len() {
         std.text.push_pad_start(mut out, "${i + 1}", 4, std.text.Char(' '))
         out.push("  ")
         std.text.push_pad_end(mut out, mods[i].name, 15, std.text.Char(' '))
-        out.push("${mods[i].about}\n")
+        out.push("${p.own(mods[i].about)}\n")
     }
-    out.push("\nNumbers separated by commas, or all (empty cancels): ")
+    out.push("\n$ask")
     out
+}
+
+/// How `clean` begins: whether it deletes, and the whitelist with its number of entries.
+pub fn cleanup(p: Paint, force: bool, whitelist: str, entries: u64) -> str {
+    let count = "$entries ${if entries == 1 { "entry" } else { "entries" }}"
+    if p.styled { return boxed(p, "Cleanup", [], [[words("Mode"), mode(force)], [words("Whitelist"), path(plain(whitelist))], [words(""), words(count)]], []) }
+    "${p.bold(if force { "== Cleanup ==" } else { "== Cleanup preview: nothing will be deleted ==" })}\nWhitelist: $whitelist ($count)\n"
 }
 
 /// One module's part of a cleanup plan: the largest targets first.
@@ -236,21 +355,77 @@ pub fn targets(p: Paint, name: str, list: Vec<mdoctor.clean.Target>, sizes: Map<
     }
     if rows.is_empty() { return "" }
     rows.sort_by { x, y => y.0.cmp(x.0) }
-    let out = "\n${p.bold(name)} — ${rows.len()} item(s), ${mdoctor.text.size(total)}\n"
+    let count = "${rows.len()} item(s), ${mdoctor.text.size(total)}"
+    let more = if all || rows.len() <= 10 { "" } else { p.own("… and ${rows.len() - 10} more (--verbose lists them all)") }
+    if !more.is_empty() { rows.truncate(10) }
+    if p.styled {
+        let table = [sized(mdoctor.text.size(r.0), mdoctor.text.tilde(r.1, home)) for r in rows]
+        return boxed(p, "$name: $count", ["Size", "Path"], table, if more.is_empty() { [] } else { [tinted(.Dim, more)] })
+    }
+    let out = "\n${p.bold(name)}${p.own(" — ")}$count\n"
     for i in 0..rows.len() {
-        if i == 10 && !all {
-            out.push("  ${p.dim("… and ${rows.len() - 10} more (--verbose lists them all)")}\n")
-            break
-        }
         let size = ""
         std.text.push_pad_start(mut size, mdoctor.text.size(rows[i].0), 11, std.text.Char(' '))
         out.push("  $size  ${plain(mdoctor.text.tilde(rows[i].1, home))}\n")
     }
+    if !more.is_empty() { out.push("  ${p.dim(more)}\n") }
     out
+}
+
+/// A row with a size, aligned at its end, and a path.
+priv fn sized(size: str, file: str) -> Vec<mdoctor.layout.Cell> {
+    let cell = ""
+    std.text.push_pad_start(mut cell, size, 10, std.text.Char(' '))
+    [words(cell), path(plain(file))]
+}
+
+/// The files that are only shown, under their headings.
+pub fn notes(p: Paint, list: Vec<mdoctor.clean.Note>) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < list.len() {
+        let heading = list[from].heading.clone()
+        let to = from
+        while to < list.len() && list[to].heading == heading { to += 1 }
+        let remark = p.own(mdoctor.clean.LISTED_ONLY)
+        if p.styled {
+            out.push(boxed(p, heading, ["Size", "Path"], [sized(list[i].size, list[i].path) for i in from..to], [tinted(.Dim, remark)]))
+        } else {
+            out.push("\n${p.bold(heading)}\n")
+            for i in from..to { out.push("  ${plain(list[i].text(remark))}\n") }
+        }
+        from = to
+    }
+    out
+}
+
+/// What the cleanup leaves alone, and why.
+pub fn skipped(p: Paint, list: Vec<mdoctor.clean.Skipped>, home: str) -> str {
+    if list.is_empty() { return "" }
+    if p.styled { return boxed(p, "Left alone", ["Reason", "Path"], [[words(plain(s.why)), path(plain(mdoctor.text.tilde(s.path, home)))] for s in list], []) }
+    let out = "\n${p.bold("Left alone")}\n"
+    for s in list { out.push("  ${plain(mdoctor.text.tilde(s.path, home))}${p.own(" — ")}${s.why}\n") }
+    out
+}
+
+/// How much a cleanup would delete.
+pub fn total(p: Paint, items: u64, kb: u64) -> str {
+    let count = "$items item(s), about ${mdoctor.text.size(kb)}."
+    if p.styled { boxed(p, "Total", [], [], [words(count)]) } else { "\nTotal: $count\n" }
+}
+
+/// A path that could not be deleted, why, and what the user can do.
+pub fn failure(p: Paint, file: str, why: str, step: str) -> str {
+    if p.styled { return boxed(p, p.own("✗ Not deleted"), [], [[words("Path"), path(plain(file))], [words("Reason"), words(why)], [words("Next step"), words(step)]], []) }
+    "  not deleted: ${plain(file)}${p.own(" — ")}$why\n    Next step: $step\n"
 }
 
 /// What a forced run did in each module that had anything to do.
 pub fn results(p: Paint, counts: Vec<mdoctor.cleanup_log.Count>) -> str {
+    if p.styled {
+        let rows: Vec<Vec<mdoctor.layout.Cell>> = [[tinted(.Bold, c.module), words("${c.deleted} deleted"), words("${c.failed} failed"), words("${c.skipped} skipped")] for c in counts if c.deleted + c.failed + c.skipped > 0]
+        return boxed(p, "Result", [], rows, [])
+    }
     let out = "\n${p.bold("== Result ==")}\n"
     for c in counts {
         if c.deleted + c.failed + c.skipped == 0 { continue }
@@ -258,7 +433,51 @@ pub fn results(p: Paint, counts: Vec<mdoctor.cleanup_log.Count>) -> str {
         std.text.push_pad_end(mut out, c.module, 15, std.text.Char(' '))
         out.push("${c.deleted} deleted, ${c.failed} failed, ${c.skipped} skipped\n")
     }
+    out.push("\n")
     out
+}
+
+/// The system, its memory and root disk, and the versions of some tools.
+pub fn info(p: Paint, hostname: str, sections: Vec<mdoctor.report.Section>, tools: Vec<(str, str)>) -> str {
+    if p.styled {
+        let rows: Vec<Vec<mdoctor.layout.Cell>> = [[words("Hostname"), words(plain(hostname))]]
+        for s in sections {
+            for f in s.findings {
+                let text = worded(p, s, f.text)
+                let at = text.find(": ") ?? 0
+                rows.push(if at > 0 { [words(text[..at].clone()), words(text[at + 2..].clone())] } else { [words(""), words(text)] })
+                if f.percent is .Some(share) { rows.push([words(""), used(p, share)]) }
+            }
+        }
+        let versions: Vec<Vec<mdoctor.layout.Cell>> = [[words(t.0), words(plain(t.1))] for t in tools]
+        return "${boxed(p, "System information", [], rows, [])}${boxed(p, "Tools", [], versions, [])}"
+    }
+    let out = "${p.bold("== System information ==")}\n  Hostname: $hostname\n"
+    for s in sections {
+        for f in s.findings { out.push("  ${worded(p, s, f.text)}\n") }
+    }
+    out.push("\n  Tools:\n")
+    for t in tools { out.push("    ${t.0}: ${plain(t.1)}\n") }
+    out
+}
+
+/// The newest `n` scores, oldest first, and how they moved.
+pub fn history(p: Paint, all: Vec<mdoctor.history.Entry>, n: u64) -> str {
+    if !p.styled || all.is_empty() { return line(p, p.own(mdoctor.history.show(all, n).trim_end())) }
+    let shown = all.slice(all.len() - std.num.min(n, all.len()), all.len())
+    let rows: Vec<Vec<mdoctor.layout.Cell>> = [[words(plain(e.timestamp)), tinted(grade(e.score), "${e.score}"), tinted(grade(e.score), meter(p, e.score)), words("${e.warnings} warn, ${e.failures} fail")] for e in shown]
+    let trend = "Trend: ${mdoctor.history.trend(shown[0].score, shown[shown.len() - 1].score)}"
+    boxed(p, "Score history (last ${shown.len()} of ${all.len()})", ["Time", "Score", "", "Findings"], rows, [words(trend)])
+}
+
+/// The color of a risk.
+priv fn danger(r: mdoctor.registry.Risk) -> mdoctor.layout.Tone {
+    match r {
+        .Safe => .Green,
+        .Low => .Dim,
+        .Med => .Yellow,
+        .High => .Red,
+    }
 }
 
 /// The risk in brackets, filled up with spaces to `width`.
@@ -266,12 +485,7 @@ priv fn risk(p: Paint, r: mdoctor.registry.Risk, width: u64) -> str {
     // Padded first: the codes of a color would count as characters.
     let cell = ""
     std.text.push_pad_end(mut cell, "[${r.name()}]", width, std.text.Char(' '))
-    match r {
-        .Safe => p.green(cell),
-        .Low => p.dim(cell),
-        .Med => p.yellow(cell),
-        .High => p.red(cell),
-    }
+    p.tone(danger(r), cell)
 }
 
 /// One line of a list in the help: a command or module with its risk.
@@ -348,7 +562,7 @@ pub fn start(p: Paint) -> str {
     let out = "${title(p)}\n"
     for c in mdoctor.registry.commands() { out.push(rated(p, usage(c), c.risk, c.about)) }
     out.push("\nStart with 'mdoctor check': it only reads.\nFor the options of a command, run 'mdoctor help COMMAND'.\nFor all help, run 'mdoctor help'.\n")
-    out
+    p.own(out)
 }
 
 /// All help: every command with its options, and the risk of what they can do.
@@ -362,7 +576,7 @@ pub fn help(p: Paint, mods: Vec<mdoctor.registry.Module>) -> str {
         more.push(if c.name == "check" { "\n${p.bold("Checks:")} ${mdoctor.registry.names(mdoctor.registry.of_kind(mods, .Check))}\n" } else { details(p, c.name, mods) })
     }
     out.push("\n${p.bold("Options for every command:")}\n${common_options()}$more")
-    out
+    p.own(out)
 }
 
 /// The help for one command.
@@ -370,5 +584,5 @@ pub fn command(p: Paint, c: mdoctor.registry.Command, mods: Vec<mdoctor.registry
     let out = "${p.bold("mdoctor ${c.name}")} — ${c.about}\n\nUsage: mdoctor ${usage(c)} [options]\nRisk:  ${risk(p, c.risk, 0)}\n\n${p.bold("Options:")}\n"
     for o in options(c.name) { out.push(entry(o.0, o.1)) }
     out.push("${common_options()}${details(p, c.name, mods)}")
-    out
+    p.own(out)
 }

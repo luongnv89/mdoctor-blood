@@ -53,9 +53,9 @@ pub fn show(all: Vec<Entry>, n: u64) -> str {
         std.text.push_u64_pad_start(mut score, e.score, 3, std.text.Char(' '))
         out.push("  ${e.timestamp}  $score  $bar${std.text.repeat("·", 20 - e.score / 5)}  ${e.warnings} warn, ${e.failures} fail\n")
     }
-    let first = all[from].score
-    let last = all[all.len() - 1].score
-    let trend = if last > first { "up ${last - first}" } else if last < first { "down ${first - last}" } else { "unchanged" }
-    out.push("\n  Trend: $trend\n")
+    out.push("\n  Trend: ${trend(all[from].score, all[all.len() - 1].score)}\n")
     out
 }
+
+/// How the score moved.
+pub fn trend(first: u64, last: u64) -> str { if last > first { "up ${last - first}" } else if last < first { "down ${first - last}" } else { "unchanged" } }

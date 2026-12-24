@@ -17,8 +17,15 @@ pub struct Skipped {
 /// A file that is only shown to the reader. It is never a target, so nothing can delete it.
 pub struct Note {
     pub heading: str
-    pub text: str
+    pub size: str
+    pub path: str
 }
+
+/// What is said about each note.
+pub const LISTED_ONLY: str = "(listed only — delete it yourself)"
+
+/// One line about the file, which ends with `remark`.
+pub fn Note.text(n: Note, remark: str) -> str { "${n.size}  ${n.path} $remark" }
 
 pub struct Plan {
     pub targets: Vec<Target>
@@ -288,7 +295,7 @@ priv fn list_crash(c: Context, path: str, mut p: Plan) needs { std.sys.Fs } {
 /// Shows a file of `bytes` bytes under `heading`. A small file counts as 1 KB, not as nothing.
 priv fn Plan.list_only(mut p: Plan, heading: str, path: str, bytes: u64, home: str) {
     let kb = bytes / 1024 + (if bytes % 1024 > 0 { 1 } else { 0 })
-    p.notes.push(Note { heading: heading.clone(), text: "${mdoctor.text.size(kb)}  ${mdoctor.text.tilde(path, home)} (listed only — delete it yourself)" })
+    p.notes.push(Note { heading: heading.clone(), size: mdoctor.text.size(kb), path: mdoctor.text.tilde(path, home) })
 }
 
 /// Large old files in Downloads are only listed. mdoctor never deletes there.
