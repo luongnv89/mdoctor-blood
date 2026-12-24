@@ -120,6 +120,24 @@ A full check, also with `--json`, saves a Markdown report as `~/.mdoctor-blood/r
 - Without `--json`, the last line of the output says where the report is.
 - If the report can't be saved, mdoctor says why on stderr. The exit status doesn't change.
 
+### Storage
+
+`mdoctor check -m storage` measures these folders with `du` and names the large ones:
+
+- caches, app data, `~/.local` and the other folders in your home directory whose name starts with a dot, and `~/go`
+- on a Mac also `~/Library/Developer`, `~/Library/CloudStorage` and the applications in `/Applications` and in the folders directly in it
+- the environments of Miniconda and Anaconda
+- `node_modules`, `venv`, `.venv` and build output in `~/Projects`, `~/projects`, `~/code`, `~/workspace`, `~/dev` and `~/src`, up to 6 levels deep. A folder such as `target` or `build` is build output only when the file of its project, such as `Cargo.toml`, is beside it
+- the scratch files of Claude Code in `/tmp`
+
+The total has each of these folders once, also those too small for a line of their own. Links are left out, and so are single files directly in `~/.cache`, `~/.local` and the like.
+
+A file that several folders share by a hard link counts once in the total. For this, one more `du` measures all the folders together. The line of each folder can still include the file, so the lines can add up to more than the total. If that `du` doesn't finish within 2 minutes or misses a folder, the total is the sum of the separate sizes, and the output says that a shared file can be in it more than once.
+
+What Docker uses is shown when Docker is running. It is not in the total, because the same bytes can be in one of the folders.
+
+A folder that can't be measured within 2 minutes is named and is not in the total. A next step names an `mdoctor clean` module only when that module cleans the folder, and says so when it cleans only a part of it.
+
 ### Output on a terminal and in a pipe
 
 On a terminal, `check`, `clean`, `list`, `history`, `info`, `fix`, `diagnose` and `benchmark` draw boxes, tables and meters that fit its width. Below 30 columns there are no frames. The commands that `fix` prints are never framed or wrapped, so you can copy them.
@@ -239,7 +257,7 @@ Other differences:
 - **An unclear `MDOCTOR_ASSUME_YES` stops the run.** The original warns and asks.
 - **`history 2` compares its first line too.** The original writes `-` there, also when there was an earlier run.
 - **`FORCE_COLOR` draws no boxes in a pipe.** The original draws them there too. This version only adds colors to the plain text.
-- **Scores can differ.** The formula is the same, but a large folder counts once instead of once more for each large folder inside it.
+- **Scores can differ.** The formula is the same, but a large folder counts once instead of once more for each large folder inside it, and the applications over 1 GB are one warning that names them all.
 - **Less is collected.** Public IP address and Wi-Fi signal are not looked up, and no `sudo` is used.
 
 ### Speed
