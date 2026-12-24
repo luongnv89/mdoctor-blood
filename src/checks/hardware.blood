@@ -3,7 +3,10 @@ namespace mdoctor.checks
 
 /// Tells the reader that `what` got no answer in time. True when that happened.
 priv fn late(mut s: mdoctor.report.Section, r: mdoctor.probe.Reply, what: str) -> bool {
-    if r.timed_out { s.info("$what timed out — skipped.") }
+    if r.timed_out {
+        s.wrote("$what timed out — ")
+        s.info("$what timed out — skipped.")
+    }
     r.timed_out
 }
 
@@ -61,6 +64,7 @@ pub fn battery(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report
 
 priv fn cycles(mut s: mdoctor.report.Section, n: u64) {
     if n > 1000 {
+        s.wrote("Battery cycle count: $n (high — ")
         s.warn("Battery cycle count: $n (high — above 1000)")
         s.advise("Battery has $n cycles. Performance may degrade. Consider replacement.")
     } else {
