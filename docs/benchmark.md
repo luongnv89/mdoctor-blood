@@ -153,7 +153,7 @@ flowchart LR
 | clean xcode | In every bash run, including the warm-up, `xcrun simctl list devices` hit its 10 s limit twice, which is about 20 of the 20.2 s. Blood never lists simulators. The ratio of 416 measures that timeout, not the speed of the shared work. |
 | clean dev_caches | Equal times, different results. Bash's 30 s limit stopped the size measurement of the uv cache, once in the estimate and again in the preview, which is about 60 of its 65 s. It reports that size as unknown and estimates 555.50 MB in total. Blood measured the whole cache and reports 52.31 GB. Bash also checks Docker, Xcode build data and old `node_modules`. |
 | clean caches | Both list 29 items to remove. Bash's estimate (2.68 GB) includes folders it then skips because their app is running; blood measures only what it would remove (1.13 GB). Bash also runs `pgrep` for each folder, where blood reads the process list once. |
-| check network | bash also looks up the public IP address over HTTPS and reads interface error counters. Blood does neither. |
+| check network | bash also looks up the public IP address over HTTPS and reads interface error counters. Blood did neither at the commit measured here; it reads the counters now, but still not the public IP address. |
 
 ### Small differences
 
