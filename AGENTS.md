@@ -21,6 +21,7 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 | `src/clean.blood` | Plans a cleanup; only reads |
 | `src/cleanup_log.blood` | Records what a forced cleanup did, in a file of limited size |
 | `src/benchmark.blood` | The speed tests |
+| `src/info.blood` | The user, shell, CPU and tool versions in `mdoctor info` |
 | `src/update.blood` | Replaces the program with the latest release |
 | `src/safety.blood` | Decides whether a path may be deleted, and deletes it |
 | `src/view.blood` | Text and JSON output: the plain text for pipes and the styled one for terminals |
