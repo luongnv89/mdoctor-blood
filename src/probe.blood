@@ -11,6 +11,8 @@ pub const WIDTH: u64 = 12
 pub struct Probe {
     pub argv: Vec<str>
     pub secs: u64
+    /// The folder it runs in. Empty: the current one.
+    pub cwd: str = ""
 }
 
 /// `line` split on spaces. Use `Probe { argv: [..], secs }` when an argument holds a space.
@@ -88,6 +90,7 @@ priv fn to_command(p: Probe) -> std.sys.Command {
     let c = std.sys.command(p.argv[0])
     for i in 1..p.argv.len() { c.args.push(p.argv[i].clone()) }
     c.timeout_ns = p.secs * 1_000_000_000
+    c.cwd = p.cwd.clone()
     c
 }
 

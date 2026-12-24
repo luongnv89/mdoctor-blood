@@ -8,13 +8,17 @@ pub struct Entry {
     pub module: str
     pub path: str
     pub outcome: str
-    /// Why the path was not deleted.
+    /// Why the path was not deleted or cleaned.
     pub reason: str
+    /// The command of another tool that did it. Empty when mdoctor deleted the path itself.
+    pub command: str
 }
 
 @derive(Copy, Eq)
 pub enum Outcome {
     Deleted
+    /// Another tool removed what it could in the folder, which can still be there.
+    Cleaned
     Failed
     Skipped
 }
@@ -22,6 +26,7 @@ pub enum Outcome {
 pub fn Outcome.name(o: Outcome) -> str {
     match o {
         .Deleted => "deleted",
+        .Cleaned => "cleaned",
         .Failed => "failed",
         .Skipped => "skipped",
     }
@@ -62,19 +67,33 @@ pub fn Log.start(home: str, modules: Vec<str>) -> Log needs { std.sys.Fs, std.sy
     l
 }
 
-/// Counts and logs what happened to `path`. An error never reaches the caller, so that it can't
-/// change what the cleanup deletes: the user is told once, and the run goes on without the log.
+/// Counts and logs what happened to `path`, which mdoctor deletes itself.
 pub fn Log.add(mut l: Log, timestamp: str, module: str, path: str, outcome: Outcome, reason: str) needs { std.sys.Fs, std.sys.Stdio } {
+    l.count(module, outcome)
+    l.write(Entry { timestamp: timestamp.clone(), module: module.clone(), path: path.clone(), outcome: outcome.name(), reason: reason.clone(), command: "" })
+}
+
+/// Counts a command of another tool as one item, and logs a line for each of the `folders` it cleans.
+pub fn Log.add_command(mut l: Log, timestamp: str, module: str, folders: Vec<str>, command: str, outcome: Outcome, reason: str) needs { std.sys.Fs, std.sys.Stdio } {
+    l.count(module, outcome)
+    for d in folders { l.write(Entry { timestamp: timestamp.clone(), module: module.clone(), path: d.clone(), outcome: outcome.name(), reason: reason.clone(), command: command.clone() }) }
+}
+
+priv fn Log.count(mut l: Log, module: str, outcome: Outcome) {
     for i in 0..l.counts.len() {
         if l.counts[i].module != module { continue }
         match outcome {
-            .Deleted => l.counts[i].deleted += 1,
+            .Deleted | .Cleaned => l.counts[i].deleted += 1,
             .Failed => l.counts[i].failed += 1,
             .Skipped => l.counts[i].skipped += 1,
         }
     }
+}
+
+/// Adds `e` to the file. An error never reaches the caller, so that it can't
+/// change what the cleanup deletes: the user is told once, and the run goes on without the log.
+priv fn Log.write(mut l: Log, e: Entry) needs { std.sys.Fs, std.sys.Stdio } {
     if l.broken { return }
-    let e = Entry { timestamp: timestamp.clone(), module: module.clone(), path: path.clone(), outcome: outcome.name(), reason: reason.clone() }
     let line = "${std.json.encode(e)}\n"
     try {
         while !append(l.file, line)? { std.sys.Fs.rename(l.file, l.older)? }

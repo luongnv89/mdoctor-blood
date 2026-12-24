@@ -4,15 +4,18 @@
 /// through `Guard`: a path is removed when all of these hold, checked again right before the removal:
 ///
 /// 1. It is absolute, with no `..` and no control characters.
-/// 2. With the links in its parent folders resolved, it is strictly beneath one of `ROOTS`.
+/// 2. With the links in its parent folders resolved, it is strictly beneath one of `ROOTS`, and in
+///    none of `TOOL_FOLDERS`.
 /// 3. It is not on the list of protected system and home folders.
 /// 4. It is not a symbolic link.
 /// 5. The user's whitelist covers neither it nor anything inside it.
 /// 6. The run is `Mode.Force`. In `Mode.DryRun` nothing is ever removed.
+///
+/// `Guard.allows` judges the folders that the command of another tool deletes in. It deletes nothing.
 namespace mdoctor.safety
 
 /// Folders under the home directory whose contents may be deleted. The folders themselves never are.
-pub const ROOTS: [str; 20] = [
+pub const ROOTS: [str; 15] = [
     ".Trash",
     ".cache",
     ".npm",
@@ -20,19 +23,32 @@ pub const ROOTS: [str; 20] = [
     ".m2/repository",
     ".gradle/caches",
     ".cargo/registry/cache",
-    "go/pkg/mod/cache",
-    "miniconda3/pkgs",
-    "anaconda3/pkgs",
     ".local/share/Trash",
     ".local/share/apport",
     ".local/share/mdoctor",
-    ".local/share/pnpm/store",
     "Library/Caches",
     "Library/Logs",
-    "Library/pnpm/store",
     "Library/Developer/Xcode",
     "Library/Developer/CoreSimulator/Caches",
     "Library/Application Support/MobileSync/Backup",
+]
+
+/// Caches under the home directory that only the tool that owns them may clean. Nothing in them is
+/// ever removed here, also when that tool is missing or fails.
+pub const TOOL_FOLDERS: [str; 13] = [
+    ".cache/pip",
+    "Library/Caches/pip",
+    ".cache/uv",
+    ".cache/pre-commit",
+    ".pre-commit",
+    "go/pkg/mod",
+    ".cache/yarn",
+    "Library/Caches/Yarn",
+    "Library/Caches/CocoaPods",
+    ".local/share/pnpm/store",
+    "Library/pnpm/store",
+    "miniconda3/pkgs",
+    "anaconda3/pkgs",
 ]
 
 /// System folders that are refused together with everything in them.
@@ -63,6 +79,7 @@ pub enum Refusal {
     ControlCharacters
     Protected
     OutsideRoots
+    ToolOwned
     SymbolicLink
     Whitelisted
     BadWhitelist
@@ -76,6 +93,7 @@ pub fn Refusal.why(r: Refusal) -> str {
         .ControlCharacters => "contains control characters",
         .Protected => "a protected folder",
         .OutsideRoots => "outside the folders mdoctor may clean",
+        .ToolOwned => "only the tool that owns it may clean it",
         .SymbolicLink => "a symbolic link",
         .Whitelisted => "protected by your whitelist",
         .BadWhitelist => "the whitelist could not be read",
@@ -88,6 +106,7 @@ pub fn Refusal.next_step(r: Refusal) -> str {
         .NoHome | .NotAbsolute | .Traversal => "Check that HOME is the full path of your home folder.",
         .ControlCharacters => "Look at it in a file manager and give it a plain name there.",
         .Protected | .OutsideRoots => "Look where the folders above it lead: a link there can point out of the cache folders.",
+        .ToolOwned => "Preview 'mdoctor clean -m dev_caches', which uses the tool's own command.",
         .SymbolicLink => "Look where the link leads. mdoctor leaves links alone.",
         .Whitelisted => "Keep it, or look at your whitelist file if it should no longer be protected.",
         .BadWhitelist => "Check your whitelist file, then run the preview again.",
@@ -162,7 +181,7 @@ pub struct Guard {
 }
 
 /// True when `path` is `dir` or inside it, ignoring ASCII case. For refusing: it may match too much.
-priv fn covers(dir: str, path: str) -> bool {
+pub fn covers(dir: str, path: str) -> bool {
     let d = std.text.ascii_lower_str(dir)
     let p = std.text.ascii_lower_str(path)
     p == d || d == "/" || p.starts_with("$d/")
@@ -182,6 +201,32 @@ pub fn check_text(path: str) -> Option<Refusal> {
 
 /// The checks on a path whose links are already resolved, for the resolved home directory `home`.
 pub fn check_policy(home: str, path: str) -> Option<Refusal> {
+    if protected(home, path) is .Some(r) { return .Some(r) }
+    for dir in TOOL_FOLDERS {
+        if covers("$home/$dir", path) { return .Some(.ToolOwned) }
+    }
+    if in_roots(home, path) { .None } else { .Some(.OutsideRoots) }
+}
+
+/// The checks on a folder that the command of another tool deletes in, for resolved paths. It may be
+/// a tool folder, or one that mdoctor may delete itself.
+pub fn check_tool_policy(home: str, path: str) -> Option<Refusal> {
+    if protected(home, path) is .Some(r) { return .Some(r) }
+    for dir in TOOL_FOLDERS {
+        if path == "$home/$dir" || path.starts_with("$home/$dir/") { return .None }
+    }
+    if in_roots(home, path) { .None } else { .Some(.OutsideRoots) }
+}
+
+priv fn in_roots(home: str, path: str) -> bool {
+    for root in ROOTS {
+        if path.starts_with("$home/$root/") { return true }
+    }
+    false
+}
+
+/// Why nothing may ever delete `path`, whatever `ROOTS` and `TOOL_FOLDERS` say.
+priv fn protected(home: str, path: str) -> Option<Refusal> {
     if check_text(home) is .Some(_) || home == "/" { return .Some(.NoHome) }
     if check_text(path) is .Some(r) { return .Some(r) }
     if path == "/" || covers(path, home) { return .Some(.Protected) }
@@ -191,10 +236,7 @@ pub fn check_policy(home: str, path: str) -> Option<Refusal> {
     for dir in HOME_FOLDERS {
         if std.text.eq_ignore_ascii_case(path, "$home/$dir") { return .Some(.Protected) }
     }
-    for root in ROOTS {
-        if path.starts_with("$home/$root/") { return .None }
-    }
-    .Some(.OutsideRoots)
+    .None
 }
 
 /// One whitelist line as the folder or file it protects, or why it can't be understood. A `*`
@@ -264,11 +306,16 @@ priv fn listed(g: Guard, path: str) -> bool {
     false
 }
 
+/// Why nothing can be judged, or not a path with this text.
+priv fn unusable(g: Guard, path: str) -> Option<Refusal> {
+    if g.home.is_empty() { return .Some(.NoHome) }
+    if g.problem is .Some(_) { return .Some(.BadWhitelist) }
+    check_text(path)
+}
+
 /// Whether `path` may be deleted: `.Ok` is the resolved path, `.Err` the outcome to report.
 priv fn judge(g: Guard, path: str) -> Result<str, Outcome> needs { std.sys.Fs } {
-    if g.home.is_empty() { return .Err(.Refused(.NoHome)) }
-    if g.problem is .Some(_) { return .Err(.Refused(.BadWhitelist)) }
-    if check_text(path) is .Some(r) { return .Err(.Refused(r)) }
+    if unusable(g, path) is .Some(r) { return .Err(.Refused(r)) }
     let plain = std.path.normalize(path)
     if plain == "/" { return .Err(.Refused(.Protected)) }
     if listed(g, plain) { return .Err(.Refused(.Whitelisted)) }
@@ -302,6 +349,37 @@ pub fn Guard.remove(g: Guard, path: str, mode: Mode) -> Outcome needs { std.sys.
             },
         },
     }
+}
+
+/// Whether the command of another tool may delete in `folder`: `.None`, or the outcome to report. The
+/// command takes the folder as a whole, so one path that the whitelist protects in it is enough to
+/// refuse. A folder that doesn't exist is judged too, because it can appear before the command runs.
+pub fn Guard.allows(g: Guard, folder: str) -> Option<Outcome> needs { std.sys.Fs } {
+    if unusable(g, folder) is .Some(r) { return .Some(.Refused(r)) }
+    let plain = std.path.normalize(folder)
+    if listed(g, plain) { return .Some(.Refused(.Whitelisted)) }
+    try {
+        let real = real_place(plain)?
+        if check_tool_policy(g.home, real) is .Some(r) { return .Some(.Refused(r)) }
+        if listed(g, real) { return .Some(.Refused(.Whitelisted)) }
+        // Tools differ in what they do with a link in place of their folder, or of one directly in it.
+        if std.sys.Fs.lstat(real)?.kind is .Symlink { return .Some(.Refused(.SymbolicLink)) }
+        for e in std.sys.Fs.list(real)? {
+            if e.kind is .Symlink { return .Some(.Refused(.SymbolicLink)) }
+        }
+        .None
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind, .. } => .Some(.Failed(.Io(kind))),
+        std.NotFound => .Some(.Refused(.Protected)),
+    }
+}
+
+/// `path` with the links in the folders above it resolved, as far as those exist.
+priv fn real_place(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    let above = std.path.parent(path)?
+    let real = if above == "/" || std.sys.Fs.exists(above)? { std.sys.Fs.resolve(above)? } else { real_place(above)? }
+    std.path.join(real, std.path.file_name(path)?)
 }
 
 /// Folders inside `SYSTEM` that users may write to, so a benchmark can use them.

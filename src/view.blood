@@ -372,6 +372,28 @@ pub fn targets(p: Paint, name: str, list: Vec<mdoctor.clean.Target>, sizes: Map<
     out
 }
 
+/// The commands of other tools in one module's part of a cleanup plan. All of them are shown, in full,
+/// with the folders they clean.
+pub fn commands(p: Paint, name: str, list: Vec<mdoctor.tools.Command>, sizes: Map<str, u64>, home: str) -> str {
+    let mine = [x.clone() for x in list if x.module == name]
+    if mine.is_empty() { return "" }
+    let total: u64 = 0
+    for x in mine { total += mdoctor.clean.command_size(x, sizes) }
+    let count = "${mine.len()} item(s) cleaned by their own tools, ${mdoctor.text.size(total)}"
+    let rows: Vec<Vec<mdoctor.layout.Cell>> = []
+    let out = "\n${p.bold(name)}${p.own(" — ")}$count\n"
+    for x in mine {
+        let kb = mdoctor.clean.command_size(x, sizes)
+        let covers = "${x.what} in ${std.text.join([plain(mdoctor.text.tilde(d, home)) for d in x.filled], " and ")}"
+        rows.push(sized(mdoctor.text.size(kb), covers))
+        rows.push([words(""), path(plain(x.line()))])
+        let size = ""
+        std.text.push_pad_start(mut size, mdoctor.text.size(kb), 11, std.text.Char(' '))
+        out.push("  $size  $covers\n               ${plain(x.line())}\n")
+    }
+    if p.styled { boxed(p, "$name: $count", ["Size", "What, and the command"], rows, []) } else { out }
+}
+
 /// A row with a size, aligned at its end, and a path.
 priv fn sized(size: str, file: str) -> Vec<mdoctor.layout.Cell> {
     let cell = ""
@@ -418,6 +440,13 @@ pub fn total(p: Paint, items: u64, kb: u64) -> str {
 pub fn failure(p: Paint, file: str, why: str, step: str) -> str {
     if p.styled { return boxed(p, p.own("✗ Not deleted"), [], [[words("Path"), path(plain(file))], [words("Reason"), words(why)], [words("Next step"), words(step)]], []) }
     "  not deleted: ${plain(file)}${p.own(" — ")}$why\n    Next step: $step\n"
+}
+
+/// The folder `file` that the command `x` did not clean, why, and what the user can do.
+pub fn command_failure(p: Paint, x: mdoctor.tools.Command, file: str, why: str, step: str) -> str {
+    let command = plain(x.line())
+    if p.styled { return boxed(p, p.own("✗ Not cleaned"), [], [[words("Path"), path(plain(file))], [words("Command"), path(command)], [words("Reason"), words(why)], [words("Next step"), words(step)]], []) }
+    "  not cleaned: ${plain(file)}${p.own(" — ")}$why\n    Command: $command\n    Next step: $step\n"
 }
 
 /// What a forced run did in each module that had anything to do.

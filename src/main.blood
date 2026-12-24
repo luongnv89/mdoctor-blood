@@ -427,10 +427,14 @@ priv fn fix(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>, p
 priv fn plan_now(chosen: Vec<mdoctor.registry.Module>, a: Args, h: mdoctor.host.Host) -> mdoctor.clean.Plan needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, mdoctor.probe.Trace } fails { std.sys.IoError } {
     let answers = mdoctor.probe.Answers.new()
     mdoctor.probe.run([mdoctor.probe.cmd(mdoctor.clean.ps_command(h), 10)], mut answers)?
+    let tools = mdoctor.tools.all(h, mdoctor.tools.settings())
     let c = mdoctor.clean.Context {
         host: h.clone()
         running: mdoctor.clean.running_from(answers.get(mdoctor.clean.ps_command(h)))
         has_brew: std.sys.which("brew", .BinaryOnly) is .Some(_)
+        programs: mdoctor.tools.installed(tools)
+        tools: [t.clone() for t in tools]
+        dev_caches: chosen.any { m => m.name == "dev_caches" }
         now_ns: std.sys.Clock.wall().ns
         days: a.days
     }
@@ -462,7 +466,7 @@ priv fn with_settings(a: Args) -> Result<Args, str> needs { std.sys.Env } {
     .Ok(b)
 }
 
-priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>, p: mdoctor.view.Paint) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, mdoctor.probe.Trace } fails { std.sys.IoError } {
+priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>, p: mdoctor.view.Paint) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Trace } fails { std.sys.IoError } {
     let a = match with_settings(asked) {
         .Ok(b) => b.clone(),
         .Err(why) => {
@@ -507,23 +511,33 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
             .Gone | .Removed => (),
         }
     }
-    let measured = mdoctor.probe.Answers.new()
-    mdoctor.probe.run(mdoctor.clean.size_probes(targets), mut measured)?
-    let sizes = mdoctor.clean.sizes(targets, measured)
-    for m in chosen { say(mdoctor.view.targets(p, m.name, targets, sizes, h.home, a.verbose))? }
+    let commands: Vec<mdoctor.tools.Command> = []
+    for x in plan.commands {
+        match x.blocked(guard) {
+            .None => commands.push(x.clone()),
+            .Some(b) => if !b.gone { plan.skipped.push(mdoctor.clean.Skipped { module: x.module.clone(), path: b.folder.clone(), why: not_run(x, b.why) }) },
+        }
+    }
+    let sizes = measure(targets, commands)?
+    for m in chosen {
+        say(mdoctor.view.targets(p, m.name, targets, sizes, h.home, a.verbose))?
+        say(mdoctor.view.commands(p, m.name, commands, sizes, h.home))?
+    }
     say(mdoctor.view.notes(p, plan.notes))?
     say(mdoctor.view.skipped(p, plan.skipped, h.home))?
     let total: u64 = 0
     for t in targets { total += sizes.lookup(t.path) ?? 0 }
-    say(mdoctor.view.total(p, targets.len(), total))?
-    if targets.is_empty() && (!a.force || plan.skipped.is_empty()) { return 0 }
+    for x in commands { total += mdoctor.clean.command_size(x, sizes) }
+    let items = targets.len() + commands.len()
+    say(mdoctor.view.total(p, items, total))?
+    if items == 0 && (!a.force || plan.skipped.is_empty()) { return 0 }
     if !a.force {
         say(mdoctor.view.line(p, "Nothing was deleted. Run again with --force to delete these items."))?
         return 0
     }
-    if !targets.is_empty() {
+    if items > 0 {
         if !a.yes {
-            match confirm(p, targets.len())? {
+            match confirm(p, items)? {
                 .Yes => (),
                 .No => return 0,
                 .Nothing => return 1,
@@ -533,10 +547,78 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
         let again = plan_now(chosen, a, h)?
         for s in mdoctor.clean.dropped(targets, again) { plan.skipped.push(s.clone()) }
         targets = mdoctor.clean.in_both(targets, again.targets)
+        for s in mdoctor.clean.dropped_commands(commands, again) { plan.skipped.push(s.clone()) }
+        commands = mdoctor.clean.commands_in_both(commands, again.commands)
     }
     let log = mdoctor.cleanup_log.Log.start(h.home, [m.name.clone() for m in chosen])
     for s in plan.skipped { log.add(timestamp(), s.module, s.path, .Skipped, s.why) }
-    delete(guard, targets, sizes, h, p, mut log)?
+    // The tools first: a program such as Corepack's Yarn can be in a cache that is a target.
+    let freed: u64 = 0
+    for x in commands {
+        let (kb, signal) = run_command(guard, x, sizes, h, p, mut log)?
+        freed += kb
+        if signal is .Some(s) {
+            say(mdoctor.view.results(p, log.counts))?
+            std.sys.Stdio.eprintln("mdoctor: interrupted. Nothing more was deleted.")
+            return interrupted(s)
+        }
+    }
+    delete(guard, targets, sizes, freed, h, p, mut log)?
+}
+
+/// Why the command `x` is left out.
+priv fn not_run(x: mdoctor.tools.Command, why: str) -> str { "$why, so '${mdoctor.view.plain(x.line())}' is not run" }
+
+/// The size of each target and of each folder that a command cleans, in kibibytes.
+priv fn measure(targets: Vec<mdoctor.clean.Target>, commands: Vec<mdoctor.tools.Command>) -> Map<str, u64> needs { std.sys.Process, mdoctor.probe.Trace } fails { std.sys.IoError } {
+    let all = mdoctor.clean.command_folders(commands)
+    for t in targets { all.push(t.clone()) }
+    let measured = mdoctor.probe.Answers.new()
+    mdoctor.probe.run(mdoctor.clean.size_probes(all), mut measured)?
+    mdoctor.clean.sizes(all, measured)
+}
+
+/// Runs one command of another tool, records it in `log` and reports it if it failed. Returns what it
+/// freed in kibibytes, and the signal that asked mdoctor to stop.
+priv fn run_command(guard: mdoctor.safety.Guard, x: mdoctor.tools.Command, sizes: Map<str, u64>, h: mdoctor.host.Host, p: mdoctor.view.Paint, mut log: mdoctor.cleanup_log.Log) -> (u64, Option<std.sys.Signal>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Trace } fails { std.sys.IoError } {
+    if x.blocked(guard) is .Some(b) {
+        log.add_command(timestamp(), x.module, x.filled, x.line(), if b.gone { .Skipped } else { .Failed }, b.why)
+        if !b.gone { say(mdoctor.view.command_failure(p, x, mdoctor.text.tilde(b.folder, h.home), b.why, b.step))? }
+        return (0, .None)
+    }
+    progress(p, "Running ${mdoctor.view.plain(x.line())}…")
+    let before = mdoctor.tools.removable(x.folders, x.parts, ALL_FILES)
+    let (reply, signal) = supervised(x.probe())?
+    let after = mdoctor.tools.removable(x.folders, x.parts, ALL_FILES)
+    let problem = if reply is .Some(r) { x.problem(r, before, after) } else { Option<str>.Some("the command was interrupted") }
+    if problem is .Some(why) {
+        log.add_command(timestamp(), x.module, x.filled, x.line(), .Failed, why)
+        say(mdoctor.view.command_failure(p, x, mdoctor.text.tilde(x.place(), h.home), why, "Run the command yourself to see all it says. Part of the folder may already be gone."))?
+        return (0, signal)
+    }
+    log.add_command(timestamp(), x.module, x.filled, x.line(), .Cleaned, "")
+    let left = mdoctor.clean.command_size(x, measure([], [x.clone()])?)
+    let had = mdoctor.clean.command_size(x, sizes)
+    (if had > left { had - left } else { 0 }, signal)
+}
+
+/// No limit for counting files.
+priv const ALL_FILES: u64 = 18_446_744_073_709_551_615
+
+/// Runs `probe` alone. A signal stops it, and nothing may run after it. The reply is `.None` when the
+/// command did not get to its end.
+priv fn supervised(probe: mdoctor.probe.Probe) -> (Option<mdoctor.probe.Reply>, Option<std.sys.Signal>) needs { std.sys.Signals, mdoctor.probe.Solo } fails { std.sys.IoError } {
+    // Only while the command runs: the deletions of mdoctor itself end at once with a signal.
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    defer std.sys.Signals.close(move signals)?
+    try {
+        let r = mdoctor.probe.Solo.run(probe, signals)?
+        // One that came as the command ended would be lost with the watcher.
+        (.Some(r), std.sys.Signals.try_recv(signals)?)
+    } catch {
+        mdoctor.probe.Interrupted { signal } => (.None, .Some(signal)),
+        e => fail e,
+    }
 }
 
 /// One line of standard input, or what there is before its end. It reads byte by byte, so that the
@@ -574,9 +656,9 @@ priv fn confirm(p: mdoctor.view.Paint, n: u64) -> Consent needs { std.sys.Stdio 
 }
 
 /// Deletes `targets` one by one, records each in `log`, reports each that could not be deleted and
-/// ends with the counts. The exit status depends only on the deletions, not on the log.
-priv fn delete(guard: mdoctor.safety.Guard, targets: Vec<mdoctor.clean.Target>, sizes: Map<str, u64>, h: mdoctor.host.Host, p: mdoctor.view.Paint, mut log: mdoctor.cleanup_log.Log) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    let kb: u64 = 0
+/// ends with the counts, also of the commands before, which freed `freed` kibibytes. The exit status depends only on the deletions, not on the log.
+priv fn delete(guard: mdoctor.safety.Guard, targets: Vec<mdoctor.clean.Target>, sizes: Map<str, u64>, freed: u64, h: mdoctor.host.Host, p: mdoctor.view.Paint, mut log: mdoctor.cleanup_log.Log) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let kb = freed
     for t in targets {
         let (outcome, why, step): (mdoctor.cleanup_log.Outcome, str, str) = match guard.remove(t.path, .Force) {
             .Removed => (.Deleted, "", ""),

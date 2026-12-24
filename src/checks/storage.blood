@@ -395,6 +395,7 @@ priv fn by_hand(h: mdoctor.host.Host, path: str) -> str {
         "Library/Containers/com.docker.docker" | ".docker" | ".local/share/docker" => return "free space in Docker itself, see 'docker system df'; don't delete the folder, your volumes can be in it",
         "Library/Caches/Homebrew" => return "run 'brew cleanup --prune=all' to delete the downloads of Homebrew",
         "Library/Developer/CoreSimulator/Devices" => return "'xcrun simctl delete unavailable' deletes the simulators that your Xcode can't run, with the data in them",
+        ".local/share/pnpm" | ".local/share/pnpm/store" | "Library/pnpm" | "Library/pnpm/store" => return "run 'pnpm store prune' to delete the packages that no project uses",
         ".ollama" => return "see your models with 'ollama list' and delete one with 'ollama rm NAME'",
         _ => (),
     }
