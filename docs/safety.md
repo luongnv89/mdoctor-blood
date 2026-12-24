@@ -65,7 +65,7 @@ mdoctor doesn't know a folder that you set only in a settings file of the tool, 
 | Folder | Why not the tool's own command |
 |---|---|
 | `.npm`, on a Mac also `Library/Caches/npm` | `npm cache clean` refuses to work without `--force` |
-| `.yarn/cache` | Yarn 2 and later clean the cache of one project, not a shared one |
+| `.yarn/cache` | The command of Yarn 2 and later cleans the cache of the current project or the one in `~/.yarn/berry`, not this folder |
 | `.m2/repository`, `.gradle/caches`, `.cargo/registry/cache` | Maven, Gradle and Cargo have no command that empties it |
 | `.cache/puppeteer` | Its command comes through `npx`, which can download it first |
 
