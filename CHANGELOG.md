@@ -1,0 +1,18 @@
+# Changelog
+
+What changed for users, the newest version first, in the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [0.1.0] - Unreleased
+
+The first version: [mdoctor](https://github.com/luongnv89/mdoctor) 5.0.0, rewritten in Blood. The README lists [what differs from the original](README.md#compared-with-the-original).
+
+### Added
+
+- `check` runs the health checks, gives a score and saves a Markdown report. `--json` writes the same fields as the original.
+- `clean` shows what a cleanup would delete. With `--force` it asks, deletes and writes a log. `--interactive` lets you choose the modules.
+- `fix` prints the commands that solve a problem, and never runs them.
+- `diagnose` finds out why a machine is slow.
+- `benchmark` measures disk, network and CPU speed.
+- `info`, `list`, `history`, `version` and `help`.
+- `install.sh`, `uninstall.sh` and `mdoctor update` for released programs, with a check of the SHA-256 checksum.
+- Guides: [safety and recovery](docs/safety.md), [which command for which problem](docs/guidebook.md), [contributing](CONTRIBUTING.md), [security](SECURITY.md), and a [skill for AI agents](skills/mdoctor-blood/SKILL.md).
