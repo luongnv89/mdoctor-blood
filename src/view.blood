@@ -562,6 +562,9 @@ priv fn common_options() -> str {
     "$color$debug$help\nFORCE_COLOR=1 writes colors also when the output is not a terminal.\n"
 }
 
+/// Where a full check leaves its report.
+priv fn report_note() -> str { "A full check saves a report in ${mdoctor.markdown.file("~")}, which only you can read.\nIt has the complete output of the package managers that reported something.\nThe report before it is kept in ${mdoctor.markdown.older_file("~")}.\n" }
+
 /// What there is to know about the command called `name` besides its options. Often empty.
 priv fn details(p: Paint, name: str, mods: Vec<mdoctor.registry.Module>) -> str {
     let list = ""
@@ -580,7 +583,7 @@ priv fn details(p: Paint, name: str, mods: Vec<mdoctor.registry.Module>) -> str 
     }
     for m in mdoctor.registry.of_kind(mods, kind) { list.push(rated(p, m.name, m.risk, m.about)) }
     match kind {
-        .Check => "\n${p.bold("Checks:")}\n$list",
+        .Check => "\n${p.bold("Checks:")}\n$list\n${report_note()}",
         .Clean => "\n${p.bold("Cleanup settings (environment variables):")}\n${entry("DAYS_OLD_OVERRIDE", "A number: the same as --days")}${entry("MDOCTOR_ASSUME_YES", "true: the same as --yes")}\n${p.bold("Cleanup modules:")}\n$list\nPaths in ~/.config/mdoctor/cleanup_whitelist are never deleted.\nMDOCTOR_CLEANUP_WHITELIST_FILE names another file to use instead.\nWhat 'clean --force' did is recorded in ${mdoctor.cleanup_log.file("~")}.\n",
         .Fix => "\n${p.bold("Fix targets:")}\n$list${entry(mdoctor.fix.ALL, "Print them for ${mdoctor.registry.names(mdoctor.fix.for_all(mods))}")}\nmdoctor only prints the commands.\nThe risk beside a target is that of running them.\n",
     }
@@ -594,7 +597,7 @@ priv fn usage(c: mdoctor.registry.Command) -> str { "${c.name} ${c.operand}".tri
 pub fn start(p: Paint) -> str {
     let out = "${title(p)}\n"
     for c in mdoctor.registry.commands() { out.push(rated(p, usage(c), c.risk, c.about)) }
-    out.push("\nStart with 'mdoctor check': it only reads.\nFor the options of a command, run 'mdoctor help COMMAND'.\nFor all help, run 'mdoctor help'.\n")
+    out.push("\nStart with 'mdoctor check': it only reads, and saves its score and a report.\nFor the options of a command, run 'mdoctor help COMMAND'.\nFor all help, run 'mdoctor help'.\n")
     p.own(out)
 }
 
@@ -606,7 +609,7 @@ pub fn help(p: Paint, mods: Vec<mdoctor.registry.Module>) -> str {
         out.push(rated(p, usage(c), c.risk, c.about))
         for o in options(c.name) { out.push(entry("  ${o.0}", o.1)) }
         // All checks have the same risk, so their names are enough here.
-        more.push(if c.name == "check" { "\n${p.bold("Checks:")} ${mdoctor.registry.names(mdoctor.registry.of_kind(mods, .Check))}\n" } else { details(p, c.name, mods) })
+        more.push(if c.name == "check" { "\n${p.bold("Checks:")} ${mdoctor.registry.names(mdoctor.registry.of_kind(mods, .Check))}\n${report_note()}" } else { details(p, c.name, mods) })
     }
     out.push("\n${p.bold("Options for every command:")}\n${common_options()}$more")
     p.own(out)

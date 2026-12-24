@@ -66,7 +66,7 @@ main() {
     is_mdoctor_blood "$target" || die "$target is not mdoctor-blood, so it is left as it is"
     rm -f "$target"
     printf 'Removed %s\n' "$target"
-    printf 'Your score history and cleanup log (~/.mdoctor-blood) and whitelist (~/.config/mdoctor, shared with the original mdoctor) are kept.\n'
+    printf 'Your score history, reports and cleanup log (~/.mdoctor-blood) and whitelist (~/.config/mdoctor, shared with the original mdoctor) are kept.\n'
 }
 
 main "$@"

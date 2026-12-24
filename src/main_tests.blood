@@ -141,7 +141,7 @@ test "the start page shows each command with its risk and suggests a check" {
     let want = ["check [SAFE]", "clean [HIGH]", "fix TARGET [SAFE]", "diagnose [SAFE]", "benchmark [LOW]", "update [MED]", "info [SAFE]", "list [SAFE]", "history [N] [SAFE]", "version [SAFE]", "help [COMMAND] [SAFE]"]
     assert rows.len() == want.len()
     for i in 0..rows.len() { assert std.text.join(rows[i], " ").starts_with("${want[i]} ") }
-    assert r.out.contains("\nStart with 'mdoctor check'")
+    assert r.out.contains("\nStart with 'mdoctor check': it only reads, and saves its score and a report.\n")
     for l in r.out.lines() { assert l.len() <= 80 }
     assert said("--no-color")?.out == r.out
 }
@@ -193,7 +193,7 @@ test "options and notes are in all help and on the page of their command" {
     let notes = [
         ("check", "--json"), ("clean", "--interactive"), ("clean", "--days N"), ("update", "--check"), ("version", "--no-color"), ("version", "--debug"), ("list", "FORCE_COLOR=1"),
         ("clean", "DAYS_OLD_OVERRIDE"), ("clean", "MDOCTOR_ASSUME_YES"), ("clean", "MDOCTOR_CLEANUP_WHITELIST_FILE"),
-        ("clean", "~/.config/mdoctor/cleanup_whitelist"), ("clean", "~/.mdoctor-blood/cleanup.jsonl"),
+        ("clean", "~/.config/mdoctor/cleanup_whitelist"), ("clean", "~/.mdoctor-blood/cleanup.jsonl"), ("check", "~/.mdoctor-blood/report.md"), ("check", "~/.mdoctor-blood/report.1.md"),
         ("benchmark", "MDOCTOR_BENCH_HOST"), ("benchmark", "(default example.com)"), ("benchmark", "MDOCTOR_BENCH_DIR"), ("benchmark", "256 MB"),
     ]
     for (name, text) in notes { assert page("", .Debian, false).contains(text) && page(name, .Debian, false).contains(text) }
@@ -752,6 +752,74 @@ test "JSON has the original's fields and survives odd text" {
     assert first.field("category")?.as_str()? == "System"
     assert first.field("status")?.as_str()? == "warn"
     assert first.field("message")?.as_str()? == "quote \" slash \\ tab \t é"
+}
+
+test "JSON is the same whether or not a report keeps the output of a tool" {
+    let s = mdoctor.report.Section.new("homebrew", "Homebrew")
+    s.warn("brew doctor found issues.")
+    let mods = mdoctor.registry.modules(.MacOs)
+    let before = mdoctor.view.json([s.clone()], mods, mdoctor.report.score([s.clone()]), "2026-01-02T03:04:05Z", "host")
+    s.attach("brew doctor")
+    assert mdoctor.view.json([s.clone()], mods, mdoctor.report.score([s.clone()]), "2026-01-02T03:04:05Z", "host") == before
+}
+
+/// Saves the report "new" as `line` does at its end. Returns what it wrote to stdout and stderr.
+priv fn kept(line: str, p: mdoctor.view.Paint) -> (str, str) needs { std.test.Asserts, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let .Ok(a) = parse(mdoctor.text.words(line)) else {
+        assert false
+        return ("", "")
+    }
+    keep_report(a, mdoctor.host.Host { os: .Debian, name: "", home: "/home/ada" }, p, "new")?
+    (std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+}
+
+test "a full check ends with the place of its report, but JSON output does not name it" {
+    let plain = mdoctor.view.Paint { on: false }
+    for (line, p, said) in [("check", plain, "Report: ~/.mdoctor-blood/report.md\n"), ("check", drawn(80), "Report: ~/.mdoctor-blood/report.md\n"), ("check --json", plain, "")] {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            assert kept(line, p)? == (said.clone(), "")
+            assert std.sys.Fs.read_text("/home/ada/.mdoctor-blood/report.md")? == "new"
+        }
+    }
+}
+
+test "a full check saves its score and its report, and one check alone saves neither" {
+    let s = mdoctor.report.Section.new("homebrew", "Homebrew")
+    s.warn("brew doctor found issues.")
+    s.attach("brew doctor")
+    let score = mdoctor.report.score([s.clone()])
+    let answers = mdoctor.probe.Answers.new()
+    answers.say_code("brew doctor", 1, "Warning: foo\n")
+    for (line, home, full) in [("check", "/home/ada", true), ("check --json", "/home/ada", true), ("check -m homebrew", "/home/ada", false), ("check", "", false)] {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let .Ok(a) = parse(mdoctor.text.words(line)) else {
+                assert false
+                return
+            }
+            keep(a, mdoctor.host.Host { os: .MacOs, name: "", home: home.clone() }, mdoctor.view.Paint { on: false }, [s.clone()], score, answers, "2026-01-02T03:04:05Z", "host")?
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+            if full {
+                assert mdoctor.history.load(home) == [mdoctor.history.Entry { timestamp: "2026-01-02T03:04:05Z", score: score.score, rating: score.rating.clone(), warnings: 1, failures: 0 }]
+                assert std.sys.Fs.read_text(mdoctor.markdown.file(home))? == mdoctor.markdown.render([s.clone()], score, answers, "2026-01-02T03:04:05Z", "host")
+            } else {
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                assert !std.sys.Fs.exists("$home/.mdoctor-blood")?
+            }
+        }
+    }
+}
+
+test "a report that can't be saved is reported once on stderr, and the check goes on" {
+    for line in ["check", "check --json"] {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            // Something else stands where the folder should be.
+            std.sys.Fs.make_dir_all("/home/ada")?
+            std.sys.write_text("/home/ada/.mdoctor-blood", "x")?
+            let (out, err) = kept(line, mdoctor.view.Paint { on: false })?
+            assert out.is_empty() && err.lines().len() == 1
+            assert err.starts_with("mdoctor: could not save the report /home/ada/.mdoctor-blood/report.md: ")
+        }
+    }
 }
 
 test "JSON gives a check its own category, not that of a fix with the same name" {
