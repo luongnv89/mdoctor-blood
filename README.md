@@ -132,12 +132,7 @@ A full check, also with `--json`, saves a Markdown report as `~/.mdoctor-blood/r
 
 The total has each of these folders once, also those too small for a line of their own. Links are left out, and so are single files directly in `~/.cache`, `~/.local` and the like.
 
-A file that several folders share by a hard link counts once in these cases:
-
-- the folders are all `node_modules`, all `venv`, all `.venv`, all build output, or all environments of the same conda folder
-- a `node_modules` shares it with `~/.local/share/pnpm`, or a `venv` or `.venv` with `~/.cache/uv`
-
-When any other two of the measured folders share a file, it can count in both.
+A file that several folders share by a hard link counts once in the total. For this, one more `du` measures all the folders together. The line of each folder can still include the file, so the lines can add up to more than the total. If that `du` doesn't finish within 2 minutes or misses a folder, the total is the sum of the separate sizes, and the output says that a shared file can be in it more than once.
 
 What Docker uses is shown when Docker is running. It is not in the total, because the same bytes can be in one of the folders.
 

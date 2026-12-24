@@ -56,14 +56,23 @@ pub fn du_total(paths: Vec<str>) -> mdoctor.probe.Probe {
     mdoctor.probe.Probe { argv: move argv, secs: DU_SECS }
 }
 
-/// Folders reported with their largest children. A link is left out: what it leads to can be
-/// measured under its own name.
-priv fn trees(h: mdoctor.host.Host) -> Vec<str> needs { std.sys.Fs } {
+/// Folders reported with their largest children. One that is a link is only named: what it leads to
+/// can be measured under its own name.
+priv fn tree_names(h: mdoctor.host.Host) -> Vec<str> {
     let v: Vec<str> = if h.mac() {
         ["Library/Application Support", "Library/Caches", "Library/Containers", "Library/Group Containers", "Library/Developer", "Library/CloudStorage"]
     } else { [] }
     for t in [".cache", ".local", "miniconda3/envs", "anaconda3/envs"] { v.push(t.clone()) }
-    v.retain { t => real_folder("${h.home}/$t") }
+    v
+}
+
+/// The trees that are there.
+priv fn trees(h: mdoctor.host.Host) -> Vec<str> needs { std.sys.Fs } { [t.clone() for t in tree_names(h) if real_folder("${h.home}/$t")] }
+
+/// The trees that are only a link, such as a `~/.cache` moved to a larger disk.
+priv fn linked_trees(h: mdoctor.host.Host) -> Vec<str> needs { std.sys.Fs } {
+    let v = ["${h.home}/$t" for t in tree_names(h)]
+    v.retain { d => (try std.sys.Fs.lstat(d)).ok() is .Some(st) && st.kind is .Symlink }
     v
 }
 
@@ -245,7 +254,40 @@ priv fn agent_scratch(a: mdoctor.probe.Answers) -> Option<str> needs { std.sys.F
 pub fn storage_follow_up(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Vec<mdoctor.probe.Probe> needs { std.sys.Fs } {
     let v = [g.probe() for g in groups(h, a)]
     if agent_scratch(a) is .Some(dir) { v.push(du_total([dir.clone()])) }
+    let all = together(h, a)
+    if all.len() > 1 { v.push(du_total(all)) }
     v
+}
+
+/// The folders that one more `du` measures together for the total: each with a size in the first
+/// answers, and those that the other follow-up commands measure. One `du` counts a file once, however
+/// many of its folders have a hard link to it. A folder that was too slow the first time is left out,
+/// so it can't use up the time for all.
+priv fn together(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Vec<str> needs { std.sys.Fs } {
+    let first: Vec<Vec<str>> = []
+    for t in trees(h) { first.append_move(batches(h, t)) }
+    for d in dot_dirs(h) { first.push([d.clone()]) }
+    for d in app_dirs(h) { first.push([d.clone()]) }
+    let v: Vec<str> = []
+    for dirs in first {
+        for r in du_rows(a.get(du_total(dirs).key()).out) {
+            // The last row can be cut off when `du` was stopped.
+            if dirs.contains(r.path) { v.push(r.path.clone()) }
+        }
+    }
+    for g in groups(h, a) {
+        for p in g.paths { v.push(p.clone()) }
+    }
+    if agent_scratch(a) is .Some(dir) { v.push(dir.clone()) }
+    v
+}
+
+/// The size of the folders `sized` with each file in it once. `.None` when the `du` for all of them
+/// didn't give a row for exactly these: then a file they share can be in a row that is missing, or in
+/// that of a folder which is not in the total.
+priv fn shared_once(h: mdoctor.host.Host, a: mdoctor.probe.Answers, sized: Set<str>) -> Option<u64> needs { std.sys.Fs } {
+    let rows = du_rows(a.get(du_total(together(h, a)).key()).out)
+    if rows.len() == sized.len() && (rows.all { r => sized.contains(r.path) }) { .Some(sum(rows)) } else { .None }
 }
 
 /// A next step, and how much there is to gain.
@@ -254,9 +296,12 @@ priv struct Step {
     text: str
 }
 
-/// What was measured so far. Every size goes through `measure`, so the total holds each folder once.
+/// What was measured so far. Every size goes through `measure`, so `total` holds each folder once. A
+/// file that several folders share can still be in it more than once; see `shared_once`.
 priv struct Scan {
     total: u64
+    /// The folders in `total`.
+    sized: Set<str>
     /// Folders without a size, because `du` ran out of time or for another reason.
     late: Vec<str>
     failed: Vec<str>
@@ -277,6 +322,7 @@ priv fn Scan.measure_with(mut all: Scan, a: mdoctor.probe.Answers, du: mdoctor.p
     for p in paths {
         if by.lookup(p) is .Some(kb) {
             all.total += kb
+            let _ = all.sized.insert(p.clone())
             rows.push(Size { kb, path: p.clone() })
         } else if r.timed_out { all.late.push(p.clone()) } else { all.failed.push(p.clone()) }
     }
@@ -347,7 +393,7 @@ priv fn by_hand(h: mdoctor.host.Host, path: str) -> str {
 pub fn storage(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section needs { std.sys.Fs } {
     let s = mdoctor.report.Section.new("storage", "Storage Hogs Analysis")
     s.wrote("  └─ ")
-    let all = Scan { total: 0, late: [], failed: [], steps: [], any: false }
+    let all = Scan { total: 0, sized: Set.new(), late: [], failed: [], steps: [], any: false }
     for t in trees(h) { tree(mut s, mut all, h, a, t) }
     for d in dot_dirs(h) {
         let label = mdoctor.text.tilde(d, h.home)
@@ -369,12 +415,17 @@ pub fn storage(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report
     }
     let apps_step = applications(mut s, mut all, h, a)
     docker(mut s, mut all, a.get(DOCKER_DF))
-    if all.total > 0 { s.info("Total size scanned: ${mdoctor.text.size(all.total)}") }
+    let exact: Option<u64> = if all.sized.len() > 1 { shared_once(h, a, all.sized) } else { .Some(all.total) }
+    let total = exact ?? all.total
+    if total > 0 { s.info("Total size scanned: ${mdoctor.text.size(total)}") }
+    if exact is .None { s.info("The folders could not all be measured together, so a file that several of them share by a hard link can be in the total more than once.") }
+    let links = linked_trees(h)
+    unmeasured(mut s, h, "Not measured, because it is a link", links)
     unmeasured(mut s, h, "Not in the total, too large to measure in time", all.late)
     unmeasured(mut s, h, "Not in the total, could not be measured", all.failed)
     let unsearched = [d.clone() for d in project_dirs(h) if a.get(find_projects(d).key()).timed_out]
     unmeasured(mut s, h, "Not searched to the end in time, so dependencies and build output can be missing", unsearched)
-    if !all.any && all.late.is_empty() && all.failed.is_empty() && unsearched.is_empty() { s.ok("No major storage hogs found.") }
+    if !all.any && links.is_empty() && all.late.is_empty() && all.failed.is_empty() && unsearched.is_empty() { s.ok("No major storage hogs found.") }
     all.steps.sort_by { x, y => y.kb.cmp(x.kb) }
     all.steps.truncate(MAX_STEPS)
     for x in all.steps { s.advise(x.text) }

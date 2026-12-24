@@ -230,7 +230,9 @@ test "storage reports a folder once and lists what is in it" {
         a.say("du -sk /Users/ada/.ollama", "204800\t/Users/ada/.ollama\n")
         a.say(find_projects("/Users/ada/code").key(), "/Users/ada/code/app/node_modules\n")
         let next = storage_follow_up(mac(), a)
-        assert next.len() == 1
+        assert next.len() == 2
+        // The slow folder isn't measured again.
+        assert next[1].key() == "du -sk /Users/ada/.cache/uv /Users/ada/.cache/x /Users/ada/.ollama /Users/ada/code/app/node_modules"
         a.say(next[0].key(), "1048576\t/Users/ada/code/app/node_modules\n")
         let s = storage(mac(), a)
         assert s.has(.Warn, "~/.cache: 2.00 GB")
@@ -330,7 +332,7 @@ test "storage measures cloud storage, ~/.local, conda environments, build output
             }
             a.say(find_projects("$home/src").key(), listed)
             let next = [p.key() for p in storage_follow_up(h, a)]
-            assert next == [du_total(built).key(), "du -sk /tmp/claude-501"]
+            assert next.len() == 3 && next[0] == du_total(built).key() && next[1] == "du -sk /tmp/claude-501"
             a.say(next[0], std.text.join(["$GB\t$b\n" for b in built], ""))
             let s = storage(h, a)
             assert s.has(.Warn, "~/.local: 7.00 GB")
@@ -375,18 +377,97 @@ test "the total holds each measured folder once" {
             let lines = ["$home/code/$d\n" for d in ["web/.next", "web/.next/node_modules", "web/.next/build", "web/.next/build/node_modules", "web/node_modules", "docs/build", "docs/build/venv"]]
             a.say(find_projects("$home/code").key(), std.text.join(lines, ""))
             let paths = say_du(mut a, storage_probes(h))
+            let next = storage_follow_up(h, a)
+            let together = say_du(mut a, [next.pop()?])
             // These two are measured again, only to find what the dependencies share with them.
             let again: Vec<str> = ["$home/.local/share/pnpm", "$home/.cache/uv"]
-            for x in say_du(mut a, storage_follow_up(h, a)) {
+            for x in say_du(mut a, next) {
                 if again.contains(x) { again.retain { y => y != x } } else { paths.push(x.clone()) }
             }
             assert again.is_empty()
+            // The last `du` has all of them, for the total.
+            together.sort()
+            paths.sort()
+            assert together == paths
             for x in paths {
                 assert (paths.filter { y => y == x || y.starts_with("$x/") }).len() == 1
             }
             for d in ["web/.next", "web/node_modules", "docs/build/venv"] { assert paths.contains("$home/code/$d") }
-            assert storage(h, a).has(.Info, "Total size scanned: ${paths.len()}.00 MB")
+            let s = storage(h, a)
+            assert s.has(.Info, "Total size scanned: ${paths.len()}.00 MB") && !s.has(.Info, "measured together")
         }
+    }
+}
+
+test "a file that any measured folders share by a hard link counts once in the total" {
+    provide { std.sys.MemFs } {
+        let a = mdoctor.probe.Answers.new()
+        let uv = "/home/ada/.cache/uv"
+        let share = "/home/ada/.local/share/uv"
+        let deps = "/home/ada/code/a/node_modules"
+        std.sys.Fs.make_dir_all("/home/ada/code")?
+        sized(mut a, [(uv.clone(), 204_800), (share.clone(), 204_900)])?
+        a.say(find_projects("/home/ada/code").key(), "$deps\n")
+        a.say(du_total([deps.clone()]).key(), "1024\t$deps\n")
+        let all = "du -sk $uv $share $deps"
+        assert [p.key() for p in storage_follow_up(debian(), a)] == [du_total([deps.clone()]).key(), all.clone()]
+        // The two uv folders share 200 MB. Each line keeps the size of its own folder. The exit status
+        // doesn't matter: `du` also fails for a file it may not read.
+        a.say_code(all, 1, "204800\t$uv\n100\t$share\n1024\t$deps\n")
+        let s = storage(debian(), a)
+        assert s.has(.Info, "~/.cache: 200.00 MB") && s.has(.Info, "~/.local: 200.09 MB")
+        assert s.has(.Info, "Total size scanned: 201.09 MB") && !s.has(.Info, "measured together")
+    }
+}
+
+test "the total says so when it can count a shared file more than once" {
+    provide { std.sys.MemFs } {
+        let a = mdoctor.probe.Answers.new()
+        let uv = "/home/ada/.cache/uv"
+        let ollama = "/home/ada/.ollama"
+        let deps = "/home/ada/code/a/node_modules"
+        std.sys.Fs.make_dir_all("/home/ada/code")?
+        sized(mut a, [(uv.clone(), 2048), (ollama.clone(), 4096)])?
+        a.say(find_projects("/home/ada/code").key(), "$deps\n")
+        a.say(du_total([deps.clone()]).key(), "1024\t$deps\n")
+        let all = "du -sk $uv $ollama $deps"
+        let note = "The folders could not all be measured together, so a file that several of them share by a hard link can be in the total more than once."
+        let complete = "2048\t$uv\n1\t$ollama\n1024\t$deps\n"
+        // It never started, ran out of time, or missed a folder that has a size.
+        let never = mdoctor.probe.Reply {}
+        let late = mdoctor.probe.Reply { started: true, timed_out: true, out: "2048\t$uv\n1\t/home/ada/.oll" }
+        let missed = mdoctor.probe.Reply { started: true, code: 1, out: "2048\t$uv\n1024\t$deps\n" }
+        for r in [never, late, missed] {
+            a.put(all, r.clone())
+            let s = storage(debian(), a)
+            assert s.has(.Info, "Total size scanned: 7.00 MB") && s.has(.Info, note)
+        }
+        a.say(all, complete)
+        assert storage(debian(), a).has(.Info, "Total size scanned: 3.00 MB")
+        // A folder without a size of its own stays out of the total, and what it shares can be in its row.
+        a.say_timeout(du_total([deps.clone()]).key())
+        let s = storage(debian(), a)
+        assert s.has(.Info, "Total size scanned: 6.00 MB") && s.has(.Info, note)
+        assert s.has(.Info, "Not in the total, too large to measure in time: ~/code/a/node_modules")
+        // One folder shares nothing with another.
+        let one = mdoctor.probe.Answers.new()
+        one.say("du -sk $uv", "2048\t$uv\n")
+        assert storage_follow_up(debian(), one).is_empty()
+        assert !storage(debian(), one).has(.Info, note)
+    }
+}
+
+test "a tree that is a link is named" {
+    provide { std.sys.MemFs } {
+        for d in ["/data/cache/uv", "/home/ada/.local/lib", "/home/ada/miniconda3"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.Fs.symlink("/data/cache", "/home/ada/.cache")?
+        let a = mdoctor.probe.Answers.new()
+        a.say("du -sk /home/ada/.local/lib", "1024\t/home/ada/.local/lib\n")
+        let s = storage(debian(), a)
+        assert s.findings.any { f => f.text == "Not measured, because it is a link: ~/.cache" }
+        assert s.has(.Info, "Total size scanned: 1.00 MB") && s.count(.Ok) == 0
+        std.sys.Fs.symlink("/data/envs", "/home/ada/miniconda3/envs")?
+        assert storage(debian(), a).has(.Info, "because it is a link: ~/.cache, ~/miniconda3/envs")
     }
 }
 
@@ -415,11 +496,11 @@ test "what dependencies share with the folder they are linked from counts once" 
         a.say(find_projects(code).key(), "$code/a/node_modules\n$code/b/node_modules\n$code/c/venv\n$code/d/.venv\n")
         // Neither folder has a size, so neither is in the total.
         a.say_timeout("du -sk $uv")
-        assert [p.key() for p in storage_follow_up(debian(), a)] == ["du -sk $code/a/node_modules $code/b/node_modules", "du -sk $code/c/venv", "du -sk $code/d/.venv"]
+        assert [p.key() for p in storage_follow_up(debian(), a)] == ["du -sk $code/a/node_modules $code/b/node_modules", "du -sk $code/c/venv", "du -sk $code/d/.venv", "du -sk $code/a/node_modules $code/b/node_modules $code/c/venv $code/d/.venv"]
         a.say("du -sk $uv", "4096\t$uv\n")
         a.say("du -sk $pnpm", "8192\t$pnpm\n")
         let next = [p.key() for p in storage_follow_up(debian(), a)]
-        assert next == ["du -sk $pnpm $code/a/node_modules $code/b/node_modules", "du -sk $uv $code/c/venv", "du -sk $uv $code/d/.venv"]
+        assert next == ["du -sk $pnpm $code/a/node_modules $code/b/node_modules", "du -sk $uv $code/c/venv", "du -sk $uv $code/d/.venv", "du -sk $uv $pnpm $code/a/node_modules $code/b/node_modules $code/c/venv $code/d/.venv"]
         a.say(next[0], "8192\t$pnpm\n1024\t$code/a/node_modules\n1024\t$code/b/node_modules\n")
         a.say(next[1], "4096\t$uv\n1024\t$code/c/venv\n")
         a.say(next[2], "4096\t$uv\n1024\t$code/d/.venv\n")
@@ -539,7 +620,9 @@ test "every folder without a size is named" {
         // `find` was stopped in the middle of a line.
         a.put(find_projects("/Users/ada/code").key(), mdoctor.probe.Reply { started: true, timed_out: true, out: "/Users/ada/code/a/node_modules\n/Users/ada/code/b/node_modules\n/Users/ada/code/venv" })
         let next = storage_follow_up(mac(), a)
-        assert [p.key() for p in next] == ["du -sk /Users/ada/code/a/node_modules /Users/ada/code/b/node_modules"]
+        // Nothing else has a size, so the `du` for the total is the same command. It runs once.
+        let du = "du -sk /Users/ada/code/a/node_modules /Users/ada/code/b/node_modules"
+        assert [p.key() for p in next] == [du.clone(), du.clone()]
         // `du` was stopped after the first folder.
         a.put(next[0].key(), mdoctor.probe.Reply { started: true, timed_out: true, out: "2048\t/Users/ada/code/a/node_modules\n" })
         let s = storage(mac(), a)
