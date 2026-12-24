@@ -129,6 +129,7 @@ test "the start page shows each command with its risk and suggests a check" {
     assert rows.len() == want.len()
     for i in 0..rows.len() { assert std.text.join(rows[i], " ").starts_with("${want[i]} ") }
     assert r.out.contains("\nStart with 'mdoctor check'")
+    for l in r.out.lines() { assert l.len() <= 80 }
     assert said("--no-color")?.out == r.out
 }
 
@@ -171,6 +172,8 @@ test "the help lists the risk of each cleanup module and fix target of this mach
         assert !page(name, .Debian, false).contains("ios_backups")
     }
     for name in ["", "fix"] { assert page(name, .Debian, false).contains("\n  dns            [LOW]  Flush DNS cache\n") && page(name, .Debian, false).contains("The risk beside a target is that of running them.") }
+    // On two lines: together they are wider than 80 columns.
+    for name in ["", "fix"] { assert page(name, .Debian, false).contains("\nmdoctor only prints the commands.\nThe risk beside a target is that of running them.\n") }
 }
 
 test "options and notes are in all help and on the page of their command" {
