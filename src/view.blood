@@ -491,7 +491,7 @@ pub fn history(p: Paint, all: Vec<mdoctor.history.Entry>, n: u64) -> str {
     let head: Vec<str> = if wide { ["Time", "Score", "", "Change", "Findings", "Rating"] } else { ["Time", "Score", "Change", "Findings", "Rating"] }
     let notes: Vec<mdoctor.layout.Cell> = []
     // One run has no trend: "same" would contradict its change.
-    if from + 1 < all.len() { notes.push(words("Trend: ${moved(mdoctor.history.change(all[from].score, all[all.len() - 1].score)).text}")) }
+    if from + 1 < all.len() { notes.push(words("Trend over these ${all.len() - from} runs: ${moved(mdoctor.history.change(all[from].score, all[all.len() - 1].score)).text}")) }
     if mdoctor.history.dropped(all) is .Some(drop) { notes.push(tinted(.Yellow, drop)) }
     boxed(p, "Score history (last ${all.len() - from} of ${all.len()})", head, rows, notes)
 }

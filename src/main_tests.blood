@@ -799,6 +799,27 @@ test "history keeps the newest entries and skips broken lines" {
     }
 }
 
+/// A disk that can't read any file.
+priv layer std.sys.Fs.Unreadable: std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { fail std.sys.io_of(std.os.EIO, path) }
+    ..
+}
+
+test "a history that can't be read is not overwritten" {
+    provide { std.sys.MemFs } {
+        let e = mdoctor.history.Entry { timestamp: "t", score: 80, rating: "x", warnings: 0, failures: 0 }
+        mdoctor.history.save("/h", e)?
+        let file = mdoctor.history.file("/h")
+        let damaged = std.sys.Fs.read(file)?
+        provide { std.sys.Fs.Unreadable } { assert (try mdoctor.history.save("/h", e)) is .Err(_) }
+        assert std.sys.Fs.read(file)? == damaged
+        damaged.push(0xff)
+        std.sys.Fs.write(file, damaged)?
+        assert (try mdoctor.history.save("/h", e)) is .Err(_)
+        assert std.sys.Fs.read(file)? == damaged
+    }
+}
+
 test "a score above 100 in a damaged history file fills the bar and stays readable" {
     let entries = [mdoctor.history.Entry { timestamp: "t", score, rating: "x", warnings: 1, failures: 2 } for score in [0u64, 76, 100, 104, 105, 1000]]
     let full = std.text.repeat("█", 20)
@@ -806,7 +827,7 @@ test "a score above 100 in a damaged history file fills the bar and stays readab
     for row in ["0      ${std.text.repeat("░", 20)}  -       ", "76     ${std.text.repeat("█", 15)}░░░░░  up 76   ", "100    $full  up 24   ", "104    $full  up 4    ", "105    $full  up 1    ", "1000   $full  up 895  "] {
         assert text.contains("│ t     ${row}1 warn, 2 fail  x ")
     }
-    assert text.contains("│ Trend: up 1000 ")
+    assert text.contains("│ Trend over these 6 runs: up 1000 ")
 }
 
 /// What `line` says after full checks with these scores.
@@ -839,7 +860,7 @@ test "history on a terminal shows each change, the ratings and a drop, all on st
     provide { std.sys.SystemProcess } {
         let r = after([48, 81, 81, 74], "history 3", true, 80)?
         assert r.status == 0 && r.err.is_empty()
-        for part in ["│ Time                  Score  Change  Findings        Rating ", "│ 2026-01-02T03:04:05Z  81     up 33   1 warn, 2 fail  Good ", "│ 2026-01-03T03:04:05Z  81     same    2 warn, 2 fail  Good ", "│ 2026-01-04T03:04:05Z  74     down 7  3 warn, 2 fail  Needs attention ", "│ Trend: down 7 ", "│ Score dropped from 81 to 74 (down 7 points) since last run. "] { assert r.out.contains(part) }
+        for part in ["│ Time                  Score  Change  Findings        Rating ", "│ 2026-01-02T03:04:05Z  81     up 33   1 warn, 2 fail  Good ", "│ 2026-01-03T03:04:05Z  81     same    2 warn, 2 fail  Good ", "│ 2026-01-04T03:04:05Z  74     down 7  3 warn, 2 fail  Needs attention ", "│ Trend over these 3 runs: down 7 ", "│ Score dropped from 81 to 74 (down 7 points) since last run. "] { assert r.out.contains(part) }
         assert after([48], "history", true, 80)?.out.contains("│ 2026-01-01T03:04:05Z  48     -       0 warn, 2 fail  Critical – fix issues ")
         assert !after([81, 81], "history", true, 80)?.out.contains("dropped")
         // One run has a change but no trend.
@@ -1054,7 +1075,7 @@ test "meters show the share in use and the score" {
         assert mdoctor.view.info(p, "host", [s.clone()], []).contains("│                        ████████████████░░░░ 84% ")
         assert mdoctor.view.summary(p, [], mdoctor.report.score([])).contains("│ Score     ████████████████████ 100/100 (Excellent) ")
         let h = on_screen("history 2", true, 110, [])?.out
-        assert h.contains("╭─ Score history (last 2 of 3) ─") && h.contains(" 76     ███████████████░░░░░  up 28   1 warn, 2 fail  Good ") && h.contains("│ Trend: up 16 ") && !h.contains(" 48 ")
+        assert h.contains("╭─ Score history (last 2 of 3) ─") && h.contains(" 76     ███████████████░░░░░  up 28   1 warn, 2 fail  Good ") && h.contains("│ Trend over these 2 runs: up 16 ") && !h.contains(" 48 ")
         assert !on_screen("history 2", true, 109, [])?.out.contains("█")
     }
 }
