@@ -15,8 +15,11 @@ test "every registered check has a report, and commands its report can find" {
                 let s = report(m.name, h, mdoctor.probe.Answers.new())
                 assert s is .Some(_)
                 assert (s ?? mdoctor.report.Section.new("", "")).module == m.name
-                for p in probes(m.name, h) {
+                let asked = probes(m.name, h)
+                asked.append_move(follow_up(m.name, h, mdoctor.probe.Answers.new()))
+                for p in asked {
                     assert !p.argv.is_empty() && p.secs > 0
+                    assert !p.key().contains("sudo")
                 }
             }
         }
@@ -156,6 +159,37 @@ test "security on Debian" {
     assert s.has(.Info, "TCP sockets: 2")
 }
 
+test "Remote Login on a Mac is on, off or not known" {
+    let a = mdoctor.probe.Answers.new()
+    a.say(REMOTE_LOGIN, "system/com.openssh.sshd = {\n\tactive count = 0\n\tstate = not running\n}\n")
+    assert security(mac(), a).has(.Info, "Remote Login (SSH): on")
+    let missing = "Bad request.\nCould not find service \"com.openssh.sshd\" in domain for system\n"
+    a.put(REMOTE_LOGIN, mdoctor.probe.Reply { started: true, code: 113, err: missing.clone() })
+    assert security(mac(), a).has(.Ok, "Remote Login (SSH): off")
+    a.put(REMOTE_LOGIN, mdoctor.probe.Reply { started: true, code: 1, err: "Operation not permitted\n" })
+    assert security(mac(), a).has(.Info, "Remote Login (SSH): could not determine")
+    a.put(REMOTE_LOGIN, mdoctor.probe.Reply { started: true, timed_out: true, err: missing.clone() })
+    assert security(mac(), a).has(.Info, "Remote Login (SSH): could not determine")
+    assert security(mac(), mdoctor.probe.Answers.new()).has(.Info, "Remote Login (SSH): could not determine")
+}
+
+test "the firewall on Linux without ufw, and with tools outside PATH" {
+    let none = "No firewall tool found (ufw or iptables)"
+    let present = "ufw is not installed; iptables is present, but its rules need root to verify"
+    assert security(debian(), mdoctor.probe.Answers.new()).has(.Info, none)
+    for folder in ["", "/usr/sbin/"] {
+        let a = mdoctor.probe.Answers.new()
+        a.say("${folder}iptables --version", "iptables v1.8.11 (nf_tables)\n")
+        let s = security(debian(), a)
+        assert s.has(.Info, present) && !s.has(.Info, none) && s.count(.Warn) == 0
+        a.say("${folder}ufw status", "Status: active\n")
+        let t = security(debian(), a)
+        assert t.has(.Ok, "Firewall (ufw): active") && !t.has(.Info, "iptables")
+    }
+    let asked = [p.key() for p in security_probes(debian())]
+    for key in ["ufw status", "/usr/sbin/ufw status", "iptables --version", "/usr/sbin/iptables --version"] { assert asked.contains(key) }
+}
+
 test "startup on Linux" {
     provide { std.sys.MemFs } {
         let a = mdoctor.probe.Answers.new()
@@ -164,6 +198,15 @@ test "startup on Linux" {
         let s = startup(debian(), a)
         assert s.has(.Info, "Enabled systemd services: 2")
         assert s.has(.Warn, "Failed systemd services: 1")
+        assert s.has(.Info, "Enabled user-level systemd services: could not determine")
+        a.say(USER_UNITS, "")
+        assert startup(debian(), a).has(.Info, "Enabled user-level systemd services: 0")
+        a.say(USER_UNITS, "c.service enabled enabled\nd.service enabled enabled\ne.service enabled enabled\n")
+        // The user's services are counted also when the system's can't be asked for.
+        a.say_code(FAILED_UNITS, 1, "")
+        assert startup(debian(), a).has(.Info, "Enabled user-level systemd services: 3")
+        a.say_code(USER_UNITS, 1, "")
+        assert startup(debian(), a).has(.Info, "Enabled user-level systemd services: could not determine")
     }
 }
 
