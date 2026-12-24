@@ -202,6 +202,25 @@ test "choosing modules doesn't confirm the deletion" {
     assert piped.status == 1 && piped.trash && piped.err.contains("without a terminal")
 }
 
+test "a forced run deletes the old reports at home and only lists those of the system" {
+    provide { Machine } {
+        let old = std.sys.FileTime.At(std.time.Timestamp { ns: std.sys.Clock.wall().ns - 40 * 86_400_000_000_000 })
+        let mine = "/home/ada/.local/share/apport/a.crash"
+        let system = ["/var/crash/b.crash", "/var/lib/systemd/coredump/core.c.zst"]
+        for f in [mine.clone(), system[0].clone(), system[1].clone()] {
+            std.sys.Fs.make_dir_all(std.path.parent(f) ?? "/")?
+            std.sys.write_text(f, "x")?
+            std.sys.Fs.set_times(f, old, old)?
+        }
+        let r = cleaned("clean --force --yes -m crash_reports", "", false)?
+        assert r.status == 0 && !std.sys.Fs.exists(mine)?
+        assert r.out.contains("~/.local/share/apport/a.crash\n") && r.out.contains("Deleted 1 item(s)")
+        assert r.out.contains("\nCrash reports and core dumps\n  1 KB  ${system[0]} (listed only — delete it yourself)\n  1 KB  ${system[1]} (listed only — delete it yourself)\n")
+        assert !r.out.contains("Large files in Downloads")
+        for f in system { assert std.sys.Fs.exists(f)? }
+    }
+}
+
 test "the score matches the original's formula" {
     let s = mdoctor.report.Section.new("m", "M")
     s.ok("a")

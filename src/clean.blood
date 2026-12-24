@@ -7,12 +7,18 @@ pub struct Target {
     pub path: str
 }
 
+/// A file that is only shown to the reader. It is never a target, so nothing can delete it.
+pub struct Note {
+    pub heading: str
+    pub text: str
+}
+
 pub struct Plan {
     pub targets: Vec<Target>
     /// What was left alone, and why.
     pub skipped: Vec<(str, str)>
-    /// Lines to show the reader, such as the large files in Downloads.
-    pub notes: Vec<str>
+    /// The files that are only listed. Those with the same heading follow each other.
+    pub notes: Vec<Note>
 }
 
 pub fn Plan.new() -> Plan { Plan { targets: [], skipped: [], notes: [] } }
@@ -31,6 +37,8 @@ pub struct Context {
 priv const DAY_NS: i64 = 86_400_000_000_000
 /// A file in Downloads this large is worth a line: 500 MB.
 priv const LARGE_BYTES: u64 = 524_288_000
+/// Where Linux keeps crash reports and core dumps of the whole system. They are only listed.
+priv const SYSTEM_CRASHES: [str; 2] = ["/var/crash", "/var/lib/systemd/coredump"]
 
 /// Lists the running programs.
 pub fn ps_command(h: mdoctor.host.Host) -> str { if h.mac() { "ps -axco comm" } else { "ps -eo comm" } }
@@ -110,7 +118,12 @@ priv fn children(module: str, dir: str, mut p: Plan) needs { std.sys.Fs } {
 /// Whether `path` was last changed more than `days` whole days ago.
 priv fn older(c: Context, path: str, days: u64) -> bool needs { std.sys.Fs } {
     let .Some(st) = (try std.sys.Fs.lstat(path)).ok() else { return false }
-    st.modified.ns < c.now_ns && (c.now_ns - st.modified.ns) / DAY_NS > days.to_i64()
+    changed_before(c, st, days)
+}
+
+priv fn changed_before(c: Context, st: std.sys.Stat, days: u64) -> bool {
+    // From 106,751 days (292 years) on, the limit in nanoseconds doesn't fit an i64: nothing is that old.
+    days < 106_751 && st.modified.ns <= c.now_ns - (days.to_i64() + 1) * DAY_NS
 }
 
 /// The folders directly in `dir` older than `days`.
@@ -151,13 +164,7 @@ pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
                 if older(c, f, c.days ?? 7) { p.targets.push(Target { module: "logs", path: f.clone() }) }
             }
         },
-        "crash_reports" => {
-            let dir = if mac { "$home/Library/Logs/DiagnosticReports" } else { "$home/.local/share/apport" }
-            for f in files_under(dir, "", mut p) {
-                let report = f.ends_with(".crash") || f.ends_with(".ips") || f.ends_with(".diag")
-                if report && older(c, f, c.days ?? 30) { p.targets.push(Target { module: "crash_reports", path: f.clone() }) }
-            }
-        },
+        "crash_reports" => crash_reports(c, mut p),
         "downloads" => downloads(c, mut p),
         "ios_backups" => old_dirs(module, "$home/Library/Application Support/MobileSync/Backup", c.days ?? 90, c, mut p),
         "browser" => for b in browsers(c.host) {
@@ -225,14 +232,60 @@ priv fn cache_owner(c: Context, name: str, path: str) -> Option<str> {
     .None
 }
 
+/// Old crash reports in the home directory are deleted. On Linux, core dumps and everything in the
+/// system folders are only listed.
+priv fn crash_reports(c: Context, mut p: Plan) needs { std.sys.Fs } {
+    let home = c.host.home.clone()
+    let mac = c.host.mac()
+    let dir = if mac { "$home/Library/Logs/DiagnosticReports" } else { "$home/.local/share/apport" }
+    for f in files_under(dir, "", mut p) {
+        if f.ends_with(".crash") || f.ends_with(".ips") || f.ends_with(".diag") {
+            if old_crash(c, f, mut p) is .Some(_) { p.targets.push(Target { module: "crash_reports", path: f.clone() }) }
+        } else if !mac && core_dump(f) { list_crash(c, f, mut p) }
+    }
+    if mac { return }
+    for dir in SYSTEM_CRASHES {
+        for f in files_under(dir, "", mut p) {
+            if f.ends_with(".crash") || core_dump(f) { list_crash(c, f, mut p) }
+        }
+    }
+}
+
+/// Whether the file `path` is named like a core dump: `core.1234`, `app.core`, or systemd's
+/// `core.app.1000.….zst`.
+priv fn core_dump(path: str) -> bool {
+    path[(std.text.rfind(path, "/") ?? 0)..].starts_with("/core.") || path.ends_with(".core")
+}
+
+/// The size of the crash file `path` if it is old. One that can't be examined becomes a skip.
+priv fn old_crash(c: Context, path: str, mut p: Plan) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        if changed_before(c, st, c.days ?? 30) { .Some(st.len) } else { .None }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            p.skipped.push((path.clone(), "can't be read (${kind.message()})"))
+            .None
+        },
+    }
+}
+
+priv fn list_crash(c: Context, path: str, mut p: Plan) needs { std.sys.Fs } {
+    if old_crash(c, path, mut p) is .Some(bytes) { p.list_only("Crash reports and core dumps", path, bytes, c.host.home) }
+}
+
+/// Shows a file of `bytes` bytes under `heading`. A small file counts as 1 KB, not as nothing.
+priv fn Plan.list_only(mut p: Plan, heading: str, path: str, bytes: u64, home: str) {
+    let kb = bytes / 1024 + (if bytes % 1024 > 0 { 1 } else { 0 })
+    p.notes.push(Note { heading: heading.clone(), text: "${mdoctor.text.size(kb)}  ${mdoctor.text.tilde(path, home)} (listed only — delete it yourself)" })
+}
+
 /// Large old files in Downloads are only listed. mdoctor never deletes there.
 priv fn downloads(c: Context, mut p: Plan) needs { std.sys.Fs } {
     let home = c.host.home.clone()
     for f in files_under("$home/Downloads", "", mut p) {
         let bytes = if (try std.sys.Fs.lstat(f)).ok() is .Some(st) { st.len } else { 0 }
-        if bytes > LARGE_BYTES && older(c, f, c.days ?? 7) {
-            p.notes.push("${mdoctor.text.size(bytes / 1024)}  ${mdoctor.text.tilde(f, home)} (listed only — delete it yourself)")
-        }
+        if bytes > LARGE_BYTES && older(c, f, c.days ?? 7) { p.list_only("Large files in Downloads", f, bytes, home) }
     }
 }
 

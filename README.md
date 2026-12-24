@@ -119,6 +119,8 @@ All deleting is done in [`src/safety.blood`](src/safety.blood). A benchmark and 
 - your whitelist covers neither it nor anything inside it
 - you passed `--force` and confirmed
 
+On Linux, crash reports and core dumps in `/var/crash` and `/var/lib/systemd/coredump` are list-only: `clean` shows the ones older than 30 days with their size and never deletes them, also with `--force`. Core dumps in `~/.local/share/apport` are only listed too; old crash reports there are deleted. A folder that can't be read is reported, and `sudo` is not used.
+
 After you confirm, mdoctor plans again and deletes only what is in both plans. An app you opened in the meantime keeps its cache.
 
 To protect a path, add it to `~/.config/mdoctor/cleanup_whitelist`, one per line. This is the same file the original uses. If a line can't be understood, mdoctor refuses to clean anything.
@@ -134,7 +136,7 @@ Deleted items don't go to the Trash and can't be restored. Caches are rebuilt wh
 | | Original (Bash) | This version |
 |---|---|---|
 | `check` | 20 modules on macOS, 18 on Debian and Arch | The same modules, with a few findings left out (see below) |
-| `clean` | 14 modules on macOS | 9: trash, caches, logs, downloads (lists only), crash_reports, ios_backups, browser, xcode, dev_caches |
+| `clean` | 14 modules on macOS | 9: trash, caches, logs, downloads (lists only), crash_reports (lists only in the Linux system folders), ios_backups, browser, xcode, dev_caches |
 | `fix` | 9 targets on macOS | The same targets. `wifi` says when it finds no Wi-Fi interface instead of assuming `en0`, and `pacman` doesn't list unmerged configuration files |
 | `diagnose` | Yes | The same default limits. A signal that can't be read is shown as unavailable, never as healthy |
 | `benchmark` | Yes | The same tests and sizes. `/tmp` is refused also when `MDOCTOR_BENCH_DIR` names it, and a failed `dd` is shown as failed, not as a speed |

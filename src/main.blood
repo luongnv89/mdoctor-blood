@@ -383,8 +383,14 @@ priv fn clean(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>,
     mdoctor.probe.run(mdoctor.clean.size_probes(targets), mut measured)?
     let sizes = mdoctor.clean.sizes(targets, measured)
     for m in chosen { say(mdoctor.view.targets(p, m.name, targets, sizes, h.home, a.verbose))? }
-    if !plan.notes.is_empty() { say("\n${p.bold("Large files in Downloads")}\n")? }
-    for n in plan.notes { say("  ${mdoctor.view.plain(n)}\n")? }
+    let heading = ""
+    for n in plan.notes {
+        if n.heading != heading {
+            heading = n.heading.clone()
+            say("\n${p.bold(heading)}\n")?
+        }
+        say("  ${mdoctor.view.plain(n.text)}\n")?
+    }
     if !plan.skipped.is_empty() { say("\n${p.bold("Left alone")}\n")? }
     for s in plan.skipped { say("  ${mdoctor.view.plain(mdoctor.text.tilde(s.0, h.home))} — ${s.1}\n")? }
     let total: u64 = 0

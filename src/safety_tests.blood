@@ -103,6 +103,26 @@ test "a forced run refuses everything outside the roots" {
     }
 }
 
+test "a forced run refuses the crash reports in the system folders" {
+    provide { std.sys.MemFs } {
+        seed("")?
+        // A cleanable folder that leads there doesn't help either.
+        std.sys.Fs.symlink("/var/crash", "/Users/ada/.cache/crash")?
+        let g = Guard.open(HOME, LIST)
+        for dir in ["/var/crash", "/var/lib/systemd/coredump"] {
+            std.sys.Fs.make_dir_all(dir)?
+            for name in ["core.1234", "app.core", "app.crash"] {
+                std.sys.write_text("$dir/$name", "x")?
+                assert refused(g.remove("$dir/$name", .Force), .Protected)
+                assert std.sys.Fs.exists("$dir/$name")?
+            }
+            assert refused(g.remove(dir, .Force), .Protected)
+        }
+        assert refused(g.remove("/Users/ada/.cache/crash/app.crash", .Force), .Protected)
+        assert std.sys.Fs.exists("/var/crash/app.crash")?
+    }
+}
+
 test "links are never followed" {
     provide { std.sys.MemFs } {
         seed("")?
