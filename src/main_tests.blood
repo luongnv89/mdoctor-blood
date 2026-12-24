@@ -767,6 +767,23 @@ test "text from other programs can't control the terminal" {
     assert mdoctor.view.plain("a\x1b[31mb\nc é") == "a?[31mb?c é"
 }
 
+test "no box lets text from other programs control the terminal" {
+    let p = drawn(80)
+    let bad = "a\x1b[31mb"
+    let d = mdoctor.checks.Diagnosis { sections: [], critical: [bad.clone()], warnings: [bad.clone()], unavailable: [bad.clone()] }
+    let views: Vec<(str, u64)> = [
+        (mdoctor.view.targets(p, "caches", [mdoctor.clean.Target { module: "caches", path: bad.clone() }], Map.new(), "/h", false), 1),
+        (mdoctor.view.failure(p, bad, "gone", "look"), 1),
+        (mdoctor.view.diagnosis(p, d), 3),
+        (mdoctor.view.speeds(p, [mdoctor.benchmark.Row { name: "disk", outcome: .Measured { value: bad.clone(), note: "" } }]), 1),
+        (mdoctor.view.info(p, bad, [], [("git", bad.clone())]), 2),
+    ]
+    for (text, times) in views {
+        assert !text.contains("\x1b")
+        assert text.split("a?[31mb").len() == times + 1
+    }
+}
+
 test "history keeps the newest entries and skips broken lines" {
     provide { std.sys.MemFs } {
         let e = mdoctor.history.Entry { timestamp: "t", score: 0, rating: "x", warnings: 0, failures: 0 }
