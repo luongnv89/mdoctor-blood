@@ -95,6 +95,9 @@ priv fn root_row(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Vec<str> {
     if w.len() >= 6 { w } else { [] }
 }
 
+/// A size in a row of `df -Pk`.
+priv fn df_size(kb: str) -> str { if mdoctor.text.uint(kb) is .Some(n) { mdoctor.text.size(n) } else { "unknown" } }
+
 pub fn disk_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> { [mdoctor.probe.cmd(df_command(h), 10)] }
 
 pub fn disk(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section {
@@ -110,6 +113,7 @@ pub fn disk(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Se
     s.info("Root filesystem usage: $used%")
     s.meter(.Some(used))
     if mdoctor.text.uint(w[1]) is .Some(size) && mdoctor.text.uint(w[3]) is .Some(free) { s.info("${mdoctor.text.size(free)} free of ${mdoctor.text.size(size)}") }
+    s.info("df: ${w[0]}, size ${df_size(w[1])}, used ${df_size(w[2])}, available ${df_size(w[3])}, ${w[4]}, mounted on ${std.text.join(w.slice(5, w.len()), " ")}")
     if used >= 90 {
         s.fail("Disk is almost full (>= 90%).")
         s.advise("Free disk space on / (currently $used% used): delete large files, clean caches, or move archives to external storage.")

@@ -78,6 +78,7 @@ priv const APPS: str = "mdfind kMDItemContentType == 'com.apple.application-bund
 pub fn apps_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
     let v = [crashes(d) for d in crash_dirs(h)]
     if h.mac() { v.push(mdoctor.probe.Probe { argv: ["mdfind", "kMDItemContentType == 'com.apple.application-bundle'"], secs: 15 }) }
+    if h.os == mdoctor.host.Os.Debian { v.push(mdoctor.probe.cmd("dpkg -l", 30)) }
     v
 }
 
@@ -119,6 +120,10 @@ pub fn apps(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Se
     if h.mac() {
         let n = mdoctor.text.count_lines(a.get(APPS).out)
         if n > 0 { s.info("Installed applications: approximately $n") }
+    }
+    if h.os == mdoctor.host.Os.Debian {
+        let list = a.get("dpkg -l")
+        if !late(mut s, list, "dpkg -l") { s.info("Installed packages (dpkg): ${if list.ok() { "${mdoctor.text.count_prefix(list.out, "ii")}" } else { "could not determine" }}") }
     }
     s
 }

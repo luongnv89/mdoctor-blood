@@ -18,6 +18,8 @@ priv const SP_BLUETOOTH: str = "system_profiler SPBluetoothDataType"
 priv const SP_USB: str = "system_profiler SPUSBDataType"
 priv const POWER_SUPPLY: str = "/sys/class/power_supply"
 priv const THERMAL: str = "/sys/class/thermal"
+priv const CPUS: str = "/sys/devices/system/cpu"
+priv const CPU_FREQUENCY: str = "sysctl -n hw.cpufrequency"
 
 pub fn battery_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
     if !h.mac() { return [] }
@@ -92,6 +94,8 @@ priv fn battery_linux(mut s: mdoctor.report.Section) needs { std.sys.Fs } {
         let dir = "$POWER_SUPPLY/${e.name}"
         if sys_file("$dir/type") != "Battery" || sys_file("$dir/present") == "0" { continue }
         found = true
+        let maker = "${sys_file("$dir/manufacturer")} ${sys_file("$dir/model_name")}".trim()
+        if !maker.is_empty() { s.info("Battery ${e.name}: $maker") }
         let pct = sys_file("$dir/capacity")
         if !pct.is_empty() { s.info("Battery ${e.name}: $pct% (${sys_file("$dir/status")})") }
         for unit in ["charge", "energy"] {
@@ -115,6 +119,7 @@ pub fn hardware_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
             mdoctor.probe.cmd("sysctl -n hw.physicalcpu", 10),
             mdoctor.probe.cmd("sysctl -n hw.logicalcpu", 10),
             mdoctor.probe.cmd("sysctl -n hw.memsize", 10),
+            mdoctor.probe.cmd(CPU_FREQUENCY, 10),
             mdoctor.probe.cmd("sysctl -n machdep.xcpm.cpu_thermal_level", 10),
         ]
     }
@@ -126,13 +131,16 @@ pub fn hardware(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.repor
     if !h.mac() {
         let cpu = a.text("lscpu")
         s.info("CPU: ${or_unknown(mdoctor.text.after(cpu, "Model name:") ?? "")}")
-        s.info("Cores: ${or_unknown(a.text("nproc"))} logical")
+        let physical = physical_cores()
+        s.info("Cores: ${if physical == 0 { "unknown" } else { "$physical" }} physical, ${or_unknown(a.text("nproc"))} logical")
         if meminfo_kb(a, "MemTotal:") is .Some(kb) { s.info("Memory: ${mdoctor.text.size(kb)}") }
         thermal_linux(mut s)
         return s
     }
     if mdoctor.text.after(a.text(SP_HARDWARE), "Model Name:") is .Some(m) { s.info("Model: $m") }
-    s.info("CPU: ${or_unknown(a.text("sysctl -n machdep.cpu.brand_string"))}")
+    let cpu = a.text("sysctl -n machdep.cpu.brand_string")
+    s.info("CPU: ${or_unknown(cpu)}")
+    base_frequency(mut s, cpu, a.text(CPU_FREQUENCY))
     s.info("Cores: ${or_unknown(a.text("sysctl -n hw.physicalcpu"))} physical, ${or_unknown(a.text("sysctl -n hw.logicalcpu"))} logical")
     if mdoctor.text.uint(a.text("sysctl -n hw.memsize")) is .Some(b) { s.info("Memory: ${mdoctor.text.size(b / 1024)}") }
     if mdoctor.text.uint(a.text("sysctl -n machdep.xcpm.cpu_thermal_level")) is .Some(level) {
@@ -146,6 +154,23 @@ pub fn hardware(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.repor
         s.info("CPU thermal level: not available (Apple Silicon or unsupported)")
     }
     s
+}
+
+/// Only Intel Macs have this value, in hertz.
+priv fn base_frequency(mut s: mdoctor.report.Section, cpu: str, hertz: str) {
+    let hz = mdoctor.text.uint(hertz) ?? 0
+    if hz > 0 { s.info("CPU base frequency: ${mdoctor.text.fixed2(hz, 1_000_000_000)} GHz") } else if mdoctor.text.has(cpu, "intel") { s.info("CPU base frequency: unknown") }
+}
+
+/// How many cores Linux has, or 0 when that can't be read. The threads of one core name the same
+/// siblings. A `core_id` repeats in every socket, and /proc/cpuinfo has none on ARM.
+priv fn physical_cores() -> u64 needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    for e in std.sys.Fs.list(CPUS) ?? [] {
+        let siblings = sys_file("$CPUS/${e.name}/topology/thread_siblings_list")
+        if !siblings.is_empty() { let _ = seen.insert(siblings) }
+    }
+    seen.len()
 }
 
 priv fn or_unknown(s: str) -> str { if s.is_empty() || s == "-" { "unknown" } else { s.clone() } }
@@ -243,5 +268,7 @@ pub fn usb(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
         s.ok("Connected USB devices: ${devices.len()}")
         s.info("Devices: ${std.text.join(devices, ", ")}")
     }
+    let high = [l.clone() for l in r.out.lines() if (mdoctor.text.uint(mdoctor.text.after(l, "Current Available (mA):") ?? "") ?? 0) > 500].len()
+    if high > 0 { s.info("High-power USB ports (more than 500 mA): $high") }
     s
 }
