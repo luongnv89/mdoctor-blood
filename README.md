@@ -28,7 +28,7 @@ This installs the latest release as `~/.local/bin/mdoctor`:
 curl -fsSL https://raw.githubusercontent.com/luongnv89/mdoctor-blood/main/install.sh | sh
 ```
 
-You need macOS 15+ on Apple Silicon, or Linux on x86-64 or arm64 with glibc 2.34+ (Ubuntu 22.04, Debian 12 or newer). Run it again to get a newer release.
+You need macOS 15+ on Apple Silicon, or Linux on x86-64 or arm64 with glibc 2.34+ (Ubuntu 22.04, Debian 12 or newer). Later, `mdoctor update` gets a newer release.
 
 The program is called `mdoctor`, like the original. If you use both, choose another name or folder:
 
@@ -39,6 +39,19 @@ curl -fsSL https://raw.githubusercontent.com/luongnv89/mdoctor-blood/main/instal
 `MDOCTOR_BINARY_NAME` and `MDOCTOR_BIN_DIR` do the same. The installer never uses `sudo` and never replaces a file that is not this program.
 
 It installs a file only if its SHA-256 checksum is the one in the release. That shows the download is intact, not who made it: the checksum comes from the same place. You can also download the program and `SHA256SUMS` yourself from the [releases](https://github.com/luongnv89/mdoctor-blood/releases).
+
+### Update
+
+```sh
+mdoctor update --check   # only says whether there is a newer release
+mdoctor update           # installs it
+```
+
+This replaces the program you run with the latest release, wherever it is and whatever its name. A program you built from source is replaced too when it is older than the release. It is not replaced when it is up to date or newer.
+
+The new program is downloaded with `curl` into a private folder beside the installed one. It takes its place only if its SHA-256 checksum is the one in the release and it runs on your machine. If anything fails, or you press Ctrl-C, the installed version stays as it was. Only `kill -9` or a crash can leave a `.mdoctor-update.*` folder behind; you can delete it.
+
+`update` never uses `sudo`, so it needs write access to the folder of the program.
 
 ### Uninstall
 
@@ -75,6 +88,7 @@ If you also use the original, give this one another name with `-o`.
 | `mdoctor fix dns` | Prints the commands that fix a problem. Never runs them. |
 | `mdoctor diagnose` | Finds out why a machine is slow: CPU, memory, swap, disk, zombies, open files and connections. Prints remedies, critical ones first. Never runs them. |
 | `mdoctor benchmark` | Measures disk write and read, DNS lookup, HTTPS fetch and gzip speed. Writes a 256 MB file and removes it. |
+| `mdoctor update` | Installs the latest release after verifying it. `--check` only says whether there is a newer one. |
 | `mdoctor info`, `list`, `history` | System overview, all modules, past scores. |
 
 A full check pings 1.1.1.1 and github.com, looks up google.com, and asks your package managers for updates. It saves the score in `~/.mdoctor-blood/history.jsonl`.
@@ -96,7 +110,7 @@ The test files are in a private folder of their own. They are removed at the end
 
 ## How deleting is kept safe
 
-All deleting is done in [`src/safety.blood`](src/safety.blood). The benchmark removes only the files it made. For everything else there is one function, and it removes a path only if:
+All deleting is done in [`src/safety.blood`](src/safety.blood). A benchmark and an update remove only the files they made. For everything else there is one function, and it removes a path only if:
 
 - it is strictly inside one of 20 known cache, log or trash folders in your home directory, after links in its parent folders are resolved
 - it is not a protected folder and not a symbolic link
@@ -122,7 +136,8 @@ Deleted items don't go to the Trash and can't be restored. Caches are rebuilt wh
 | `fix` | 9 targets on macOS | 6 |
 | `diagnose` | Yes | The same default limits. A signal that can't be read is shown as unavailable, never as healthy |
 | `benchmark` | Yes | The same tests and sizes. `/tmp` is refused also when `MDOCTOR_BENCH_DIR` names it, and a failed `dd` is shown as failed, not as a speed |
-| `update`, `clean --interactive` | Yes | No |
+| `update` | From the channel `stable` or `main` | Only to the latest release. There is no `--channel`: the `main` branch has no built programs to download |
+| `clean --interactive` | Yes | No |
 
 Other differences:
 
@@ -151,7 +166,7 @@ Checks that mostly wait for other programs gain little: `updates` takes about 20
 | Tests, build, `check`, `clean` preview | Run | Run | Not run |
 | `clean --force` on real files | **Not run yet** | Run in a container | Not run |
 | `benchmark` | **Not run yet** | Run | Not run |
-| Install and uninstall scripts | **Not run yet** | Run with a made-up release | Not run |
+| Install and uninstall scripts, `update` | **Not run yet** | Run with a made-up release | Not run |
 
 On macOS, deleting is tested only against an in-memory file system. The Arch reports are tested only with made-up sample output.
 
@@ -160,7 +175,7 @@ On macOS, deleting is tested only against an in-memory file system. The Arch rep
 ```sh
 blood test                  # all tests; none of them touches your files
 blood check && blood lint   # before you commit
-sh tests/install_test.sh    # the install and uninstall scripts, in a temporary folder
+sh tests/install_test.sh ./mdoctor   # install, update and uninstall, in a temporary folder
 ```
 
 A check never starts a process itself. It lists the commands it needs, they all run in one parallel batch, and the report is made from their answers. That is why the Linux reports can be tested on a Mac. [AGENTS.md](AGENTS.md) shows how to add a check.

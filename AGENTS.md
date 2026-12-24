@@ -8,7 +8,7 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 - Test: `blood test`
 - Before a commit: `blood check && blood lint && blood test`
 - Build: `blood build mdoctor.main -o ./mdoctor`
-- After a change to `install.sh` or `uninstall.sh`: `shellcheck install.sh uninstall.sh tests/install_test.sh && sh tests/install_test.sh ./mdoctor`
+- After a change to `install.sh`, `uninstall.sh` or `src/update.blood`, with a new build: `shellcheck install.sh uninstall.sh tests/install_test.sh && sh tests/install_test.sh ./mdoctor`
 
 ## Layout
 
@@ -20,6 +20,7 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 | `src/checks/` | The health checks; `dispatch.blood` finds them by name |
 | `src/clean.blood` | Plans a cleanup; only reads |
 | `src/benchmark.blood` | The speed tests |
+| `src/update.blood` | Replaces the program with the latest release |
 | `src/safety.blood` | Decides whether a path may be deleted, and deletes it |
 | `src/view.blood` | Text and JSON output |
 | `install.sh`, `uninstall.sh` | Install the latest release, and remove it |
@@ -49,4 +50,4 @@ Only the owner releases.
 2. Start the Release workflow by hand. It builds and checks all three programs and publishes nothing.
 3. Push the tag, such as `v0.1.0`. The release becomes public only when all three programs are ready. If a job got no runner, run it again.
 
-Keep the names of the release files: `mdoctor-macos-arm64`, `mdoctor-linux-x86_64`, `mdoctor-linux-arm64` and `SHA256SUMS`. Installers that are already out there ask for them.
+Keep the names of the release files: `mdoctor-macos-arm64`, `mdoctor-linux-x86_64`, `mdoctor-linux-arm64` and `SHA256SUMS`. Installers and programs that are already out there ask for them.
