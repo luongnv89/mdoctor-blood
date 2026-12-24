@@ -27,6 +27,8 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 | `src/safety.blood` | Decides whether a path may be deleted, and deletes it |
 | `src/view.blood` | Text and JSON output: the plain text for pipes and the styled one for terminals |
 | `src/layout.blood` | Boxes, tables, meters and line breaks of the styled output |
+| `docs/safety.md`, `docs/guidebook.md` | What a cleanup deletes and how to recover; which command fits which problem |
+| `skills/mdoctor-blood/` | The skill that teaches AI agents to use the program |
 | `install.sh`, `uninstall.sh` | Install the latest release, and remove it |
 | `.github/workflows/release.yml` | Builds, checks and publishes a release |
 
@@ -37,6 +39,7 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 - A change to `src/safety.blood` needs a test for what it refuses.
 - Checks only read. They must not change the machine, use `sudo` or start a process themselves.
 - `install.sh` and `uninstall.sh` know the program by the text `/.mdoctor-blood/history.jsonl` in it. Keep that path in the program.
+- A change to a command, a module, an age limit or a path also goes into the README, `docs/` and the skill. Run the commands you write there.
 - Sample output in tests is made up: no real host names, addresses or user names.
 
 ## Add a check
@@ -50,7 +53,7 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 
 Only the owner releases.
 
-1. Set the same version in `package.blood` and in `VERSION` in `src/main.blood`, and merge that.
+1. Set the same version in `package.blood` and in `VERSION` in `src/main.blood`, and give it its date in `CHANGELOG.md`. For the first release, also remove "There is no release yet" from `README.md` and `SECURITY.md`. Merge that.
 2. Start the Release workflow by hand. It builds and checks all three programs and publishes nothing.
 3. Push the tag, such as `v0.1.0`. The release becomes public only when all three programs are ready. If a job got no runner, run it again.
 
