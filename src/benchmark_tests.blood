@@ -15,6 +15,7 @@ priv const ZIP: str = "gzip -c /home/ada/.cache/mdoctor/mdoctor-bench.0/cpu"
 
 /// Answers commands with made-up replies and makes the files that `dd` would. The command `stop`
 /// is interrupted. The disk has no room for the CPU test's file next to the disk test's.
+/// With a reply to `someone else`, a file that mdoctor didn't make appears during the last command.
 priv layer Canned(move replies: mdoctor.probe.Answers, move stop: str): mdoctor.probe.Solo needs { std.sys.Fs } {
     fn run(p: mdoctor.probe.Probe, signals: std.sys.SignalWatcher) -> mdoctor.probe.Reply fails { std.sys.IoError, mdoctor.probe.Interrupted } { canned(replies, stop, p)? }
 }
@@ -24,6 +25,7 @@ priv fn canned(replies: mdoctor.probe.Answers, stop: str, p: mdoctor.probe.Probe
     for a in p.argv {
         if a.starts_with("of=/home/") { std.sys.write_text(a[3..], "x")? }
     }
+    if p.key() == ZIP && replies.get("someone else").ok() { std.sys.write_text("$MADE/theirs", "x")? }
     if p.key() == stop { fail mdoctor.probe.Interrupted { signal: .Term } }
     replies.get(p.key())
 }
@@ -171,6 +173,33 @@ test "a run that can't write its results removes its files" {
             mdoctor.probe.Interrupted { .. } => false,
         }
         assert failed && std.sys.Fs.list(DIR)?.is_empty()
+    }
+}
+
+test "files that can't be removed are reported" {
+    let a = good()
+    a.say("someone else", "")
+    provide { Fakes, Canned(a.clone(), "") } {
+        let signals = std.sys.Signals.open([.Term])?
+        defer std.sys.Signals.close(move signals)?
+        std.sys.Fs.make_dir_all(DIR)?
+        assert !run(Place { base: .Ok(DIR), kind: "ext4", mac: false }, .Ok("example.com"), mdoctor.view.Paint { on: false }, signals)?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("could not remove the test files in $MADE: ")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Results")
+        assert std.sys.Fs.exists("$MADE/theirs")?
+    }
+}
+
+test "a folder that is already there is left alone" {
+    provide { Fakes, Canned(good(), "") } {
+        let signals = std.sys.Signals.open([.Term])?
+        defer std.sys.Signals.close(move signals)?
+        std.sys.Fs.make_dir_all(MADE)?
+        std.sys.write_text("$MADE/disk", "theirs")?
+        assert run(Place { base: .Ok(DIR), kind: "ext4", mac: false }, .Ok("example.com"), mdoctor.view.Paint { on: false }, signals)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        for name in ["Write", "Read", "gzip"] { assert out.contains("$name: skipped, no folder could be made in $DIR: ") }
+        assert std.sys.Fs.read_text("$MADE/disk")? == "theirs"
     }
 }
 
