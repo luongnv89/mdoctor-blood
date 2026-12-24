@@ -219,7 +219,13 @@ priv fn run(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std
         "history" => {
             let n = if a.operand.is_empty() { Option<u64>.Some(10) } else { mdoctor.text.uint(a.operand) }
             if n is .Some(count) && count > 0 {
-                say(mdoctor.view.history(p, mdoctor.history.load(h.home), count))?
+                let all = mdoctor.history.load(h.home)
+                say(mdoctor.view.history(p, all, count))?
+                if !p.styled {
+                    // Stdout has only records then.
+                    if all.is_empty() { std.sys.Stdio.eprintln(mdoctor.history.NONE) }
+                    if mdoctor.history.dropped(all) is .Some(drop) { std.sys.Stdio.eprintln("Warning: $drop") }
+                }
                 0
             } else {
                 std.sys.Stdio.eprintln("mdoctor: history needs a number, not '${a.operand}'")

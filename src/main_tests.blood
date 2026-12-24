@@ -795,17 +795,61 @@ test "history keeps the newest entries and skips broken lines" {
         assert all.len() == mdoctor.history.KEEP
         assert all[all.len() - 1].score == (mdoctor.history.KEEP + 4) % 101
         assert mdoctor.history.parse("junk\n{}\n").is_empty()
-        assert mdoctor.history.show(all, 3).contains("last 3 of 100")
-        assert mdoctor.history.show([], 3).contains("No history")
+        assert mdoctor.view.history(drawn(80), all, 3).contains("last 3 of 100")
     }
 }
 
 test "a score above 100 in a damaged history file fills the bar and stays readable" {
     let entries = [mdoctor.history.Entry { timestamp: "t", score, rating: "x", warnings: 1, failures: 2 } for score in [0u64, 76, 100, 104, 105, 1000]]
     let full = std.text.repeat("█", 20)
-    let rows = ["    0  ${std.text.repeat("·", 20)}", "   76  ${std.text.repeat("█", 15)}·····", "  100  $full", "  104  $full", "  105  $full", "  1000  $full"]
-    assert mdoctor.history.show(entries, 6) == "Score history (last 6 of 6)\n\n${std.text.join(["  t$r  1 warn, 2 fail\n" for r in rows], "")}\n  Trend: up 1000\n"
-    assert mdoctor.view.history(drawn(80), entries, 6).contains(" 1000 ")
+    let text = mdoctor.view.history(drawn(120), entries, 6)
+    for row in ["0      ${std.text.repeat("░", 20)}  -       ", "76     ${std.text.repeat("█", 15)}░░░░░  up 76   ", "100    $full  up 24   ", "104    $full  up 4    ", "105    $full  up 1    ", "1000   $full  up 895  "] {
+        assert text.contains("│ t     ${row}1 warn, 2 fail  x ")
+    }
+    assert text.contains("│ Trend: up 1000 ")
+}
+
+/// What `line` says after full checks with these scores.
+priv fn after(scores: [u64], line: str, terminal: bool, cols: u16) -> Said needs { std.test.Asserts, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.apply(std.sys.EnvMap.empty(), vars([("HOME", "/h"), ("LANG", "C.UTF-8"), ("NO_COLOR", "1")])?)), std.sys.Clock.Fixed, std.sys.Stdio.Capture, mdoctor.probe.Trace.Off, std.sys.Signals.Test, Unstarted } {
+        for i in 0..scores.len() { mdoctor.history.save("/h", mdoctor.history.Entry { timestamp: "2026-01-0${i + 1}T03:04:05Z", score: scores[i], rating: mdoctor.report.rating(scores[i]), warnings: i, failures: 2 })? }
+        ran_on(line, terminal, cols)?
+    }
+}
+
+test "history in a pipe is one record of six fields per run, oldest first, and notes go to stderr" {
+    provide { std.sys.SystemProcess } {
+        let r = after([48, 81, 81, 74], "history", false, 80)?
+        assert r.status == 0
+        assert r.out == "2026-01-01T03:04:05Z\t48\t-\tCritical – fix issues ASAP\t0\t2\n2026-01-02T03:04:05Z\t81\tup\tGood\t1\t2\n2026-01-03T03:04:05Z\t81\tsame\tGood\t2\t2\n2026-01-04T03:04:05Z\t74\tdown\tNeeds attention\t3\t2\n"
+        assert r.err == "Warning: Score dropped from 81 to 74 (down 7 points) since last run.\n"
+        // The first record is compared with the run before it, although that one isn't shown.
+        let one = after([81, 80], "history 1", false, 80)?
+        assert one.out == "2026-01-02T03:04:05Z\t80\tdown\tGood\t1\t2\n"
+        assert one.err == "Warning: Score dropped from 81 to 80 (down 1 point) since last run.\n"
+        // Only a drop at the newest run counts.
+        let quiet: Vec<[u64]> = [[90, 80, 80], [90, 80, 81], [80]]
+        for scores in quiet { assert after(scores, "history", false, 80)?.err.is_empty() }
+        let none = after([], "history", false, 80)?
+        assert none.status == 0 && none.out.is_empty() && none.err == "No history yet. Run 'mdoctor check' first.\n"
+    }
+}
+
+test "history on a terminal shows each change, the ratings and a drop, all on stdout" {
+    provide { std.sys.SystemProcess } {
+        let r = after([48, 81, 81, 74], "history 3", true, 80)?
+        assert r.status == 0 && r.err.is_empty()
+        for part in ["│ Time                  Score  Change  Findings        Rating ", "│ 2026-01-02T03:04:05Z  81     up 33   1 warn, 2 fail  Good ", "│ 2026-01-03T03:04:05Z  81     same    2 warn, 2 fail  Good ", "│ 2026-01-04T03:04:05Z  74     down 7  3 warn, 2 fail  Needs attention ", "│ Trend: down 7 ", "│ Score dropped from 81 to 74 (down 7 points) since last run. "] { assert r.out.contains(part) }
+        assert after([48], "history", true, 80)?.out.contains("│ 2026-01-01T03:04:05Z  48     -       0 warn, 2 fail  Critical – fix issues ")
+        assert !after([81, 81], "history", true, 80)?.out.contains("dropped")
+        let none = after([], "history", true, 80)?
+        assert none.out == "No history yet. Run 'mdoctor check' first.\n" && none.err.is_empty()
+    }
+}
+
+test "a damaged history file can't add a field or a line to a record" {
+    let entries: Vec<mdoctor.history.Entry> = [mdoctor.history.Entry { timestamp: "a\tb", score: 5, rating: "é\tc\nd", warnings: 1, failures: 2 }]
+    assert mdoctor.view.history(mdoctor.view.Paint { on: false }, entries, 1) == "a?b\t5\t-\té?c?d\t1\t2\n"
 }
 
 test "Linux families" {
@@ -838,7 +882,7 @@ priv fn on_screen(line: str, terminal: bool, cols: u16, more: [(str, str)]) -> S
         let old = std.sys.FileTime.At(std.time.Timestamp { ns: std.sys.Clock.wall().ns - 40 * 86_400_000_000_000 })
         std.sys.Fs.set_times("/var/crash/a.crash", old, old)?
         std.sys.Fs.symlink("/home/ada/Documents", "$TRASH/link")?
-        for score in [48u64, 76, 92] { mdoctor.history.save("/home/ada", mdoctor.history.Entry { timestamp: "2026-01-02T03:04:05Z", score, rating: "", warnings: 1, failures: 2 })? }
+        for score in [48u64, 76, 92] { mdoctor.history.save("/home/ada", mdoctor.history.Entry { timestamp: "2026-01-02T03:04:05Z", score, rating: mdoctor.report.rating(score), warnings: 1, failures: 2 })? }
         ran_on(line, terminal, cols)?
     }
 }
@@ -1006,9 +1050,9 @@ test "meters show the share in use and the score" {
         assert mdoctor.view.info(p, "host", [s.clone()], []).contains("│ Root filesystem usage  84% ")
         assert mdoctor.view.info(p, "host", [s.clone()], []).contains("│                        ████████████████░░░░ 84% ")
         assert mdoctor.view.summary(p, [], mdoctor.report.score([])).contains("│ Score     ████████████████████ 100/100 (Excellent) ")
-        let h = on_screen("history 2", true, 80, [])?.out
-        assert h.contains("╭─ Score history (last 2 of 3) ─") && h.contains(" 76     ███████████████░░░░░  1 warn, 2 fail ") && h.contains("│ Trend: up 16 ") && !h.contains(" 48 ")
-        assert (provide { Whole, std.sys.Env.Overlay(vars([("HOME", "/home/ada")])?) } { ran("history", true)? }).out == "No history yet. Run 'mdoctor check' first.\n"
+        let h = on_screen("history 2", true, 110, [])?.out
+        assert h.contains("╭─ Score history (last 2 of 3) ─") && h.contains(" 76     ███████████████░░░░░  up 28   1 warn, 2 fail  Good ") && h.contains("│ Trend: up 16 ") && !h.contains(" 48 ")
+        assert !on_screen("history 2", true, 109, [])?.out.contains("█")
     }
 }
 
