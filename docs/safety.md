@@ -47,7 +47,7 @@ If you moved a cache with `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `PRE_COMMIT_HOME`, `G
 - **The command names the folder**, for example `env PIP_CACHE_DIR=/home/ada/.cache/pip pip3 cache purge`. This wins over the settings of the tool, so the command can't clean another folder than the one in the preview. It runs in `/`, where no project changes what the tool does.
 - **The tool's own checks stay on.** No option such as `--force` is passed. uv, for example, waits when another uv uses the cache. mdoctor stops a command after 10 minutes.
 - **No `sudo`.** No command needs it. One that did would have to be marked for it in the code. It would then run with `sudo -n`, which fails instead of asking for a password.
-- **There is no second way.** If the tool isn't on your `PATH`, fails, or removes nothing, mdoctor reports that and leaves the files alone. Also `caches` never deletes these folders: it leaves them to `dev_caches`.
+- **There is no second way.** If the tool isn't on your `PATH`, fails, or removes nothing, mdoctor reports that and leaves the files alone. No module deletes these folders itself, also when a variable puts one in a folder that mdoctor empties, such as `~/.npm`: they are left to the command.
 
 These caches mdoctor leaves alone, because their command can't be held to the folder:
 

@@ -402,6 +402,66 @@ test "caches leaves the folders of tools alone, also those that a variable names
     }
 }
 
+test "no module deletes the folder of a tool that a variable puts where it empties" {
+    // The variable, its folder, what is left of the targets, and the line that stays without the tool.
+    let left_alone = "only uv may clean it, and 'uv' was not found"
+    for (name, value, kept, line) in [
+        ("YARN_CACHE_FOLDER", ".yarn/cache", ".npm/_cacache .npm/uvc", ".yarn/cache: only Yarn may clean it, and 'yarn' was not found"),
+        ("YARN_CACHE_FOLDER", ".yarn", ".npm/_cacache .npm/uvc", ".yarn: only Yarn may clean it, and 'yarn' was not found"),
+        ("UV_CACHE_DIR", ".npm/uvc", ".npm/_cacache .yarn/cache/v6", ".npm/uvc: $left_alone"),
+        ("UV_CACHE_DIR", "linked/uvc", ".npm/_cacache .yarn/cache/v6", "linked/uvc: $left_alone"),
+        ("UV_CACHE_DIR", ".npm/uvc/deep", ".npm/_cacache .yarn/cache/v6", ".npm/uvc/deep: $left_alone"),
+    ] {
+        for present in [true, false] {
+            provide { std.sys.MemFs } {
+                for f in [".npm/_cacache/a", ".npm/uvc/deep/a", ".yarn/cache/v6/a", ".yarn/cache/v6/b"] { put("$HOME/$f", 0)? }
+                std.sys.Fs.symlink("$HOME/.npm", "$HOME/linked")?
+                let c = ctx(.Debian, [])
+                let set: Map<str, str> = Map.new()
+                set.insert(name.clone(), "$HOME/$value")
+                c.tools = mdoctor.tools.all(c.host, set)
+                if !present { c.programs = Map.new() }
+                let p = Plan.new()
+                plan("dev_caches", c, mut p)
+                assert paths(p) == ["$HOME/$k" for k in kept.split(" ")]
+                // The folder has its command or its reason, once.
+                assert [x.place() for x in p.commands] == (if present { ["$HOME/$value"] } else { [] })
+                let lines: Vec<str> = if value.ends_with("/deep") { ["$HOME/.npm/uvc: only uv may clean its cache in ~/.npm/uvc/deep"] } else { [] }
+                if !present { lines.push("$HOME/$line") }
+                let said = left(p)
+                said.sort()
+                lines.sort()
+                assert said == lines && p.skipped.all { s => s.module == "dev_caches" }
+            }
+        }
+    }
+}
+
+test "a folder that is left to a tool never goes without a line" {
+    provide { std.sys.MemFs } {
+        // pip removes nothing of this, and the link is for the guard to refuse.
+        for f in [".npm/_cacache/a", ".npm/_logs/a", ".cache/uv/a", ".local/share/Trash/files/a/b", ".local/share/Trash/files/c"] { put("$HOME/$f", 0)? }
+        std.sys.Fs.make_dir_all("$HOME/.gradle/caches")?
+        std.sys.Fs.symlink("$HOME/.cache/uv", "$HOME/.gradle/caches/link")?
+        let c = ctx(.Debian, [])
+        let set: Map<str, str> = Map.new()
+        set.insert("PIP_CACHE_DIR", "$HOME/.npm")
+        set.insert("YARN_CACHE_FOLDER", "$HOME/.local/share/Trash/files")
+        c.tools = mdoctor.tools.all(c.host, set)
+        let p = Plan.new()
+        plan("dev_caches", c, mut p)
+        assert paths(p) == ["$HOME/.gradle/caches/link"] && left(p) == ["$HOME/.npm: only pip may clean it"]
+        // Another module says it only when `dev_caches` doesn't.
+        for dev_caches in [true, false] {
+            c.dev_caches = dev_caches
+            let lines: Vec<str> = if dev_caches { [] } else { ["$HOME/.local/share/Trash/files: left to 'mdoctor clean -m dev_caches'"] }
+            let q = Plan.new()
+            plan("trash", c, mut q)
+            assert q.targets.is_empty() && left(q) == lines
+        }
+    }
+}
+
 test "a folder that two settings name gets one command" {
     provide { std.sys.MemFs } {
         for f in [".cache/uv/a", ".cache/other/a"] { put("$HOME/$f", 0)? }

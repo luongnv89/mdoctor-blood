@@ -250,6 +250,7 @@ pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
     if home.is_empty() { return }
     let mac = c.host.mac()
     let before = p.skipped.len()
+    let first = p.targets.len()
     match module {
         "trash" | "ios_backups" | "xcode" | "dev_caches" => {
             for d in places(module, c.host) {
@@ -276,6 +277,8 @@ pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
         },
         _ => (),
     }
+    // `caches` looks at each entry itself, before it asks whether a program uses it.
+    if module != "caches" { leave_to_tools(c, first, mut p) }
     for i in before..p.skipped.len() { p.skipped[i].module = module.clone() }
 }
 
@@ -302,27 +305,61 @@ priv struct Owned {
     dir: str
     /// The folder with its links resolved.
     real: str
+    parts: Vec<mdoctor.tools.Part>
 }
 
 priv fn owned_folders(c: Context) -> Vec<Owned> needs { std.sys.Fs } {
     let v: Vec<Owned> = []
     for t in c.tools {
-        for d in t.folders { v.push(Owned { tool: t.name.clone(), dir: d.clone(), real: std.sys.Fs.resolve(d) ?? d.clone() }) }
+        for d in t.folders { v.push(Owned { tool: t.name.clone(), dir: d.clone(), real: std.sys.Fs.resolve(d) ?? d.clone(), parts: t.parts.clone() }) }
     }
     v
 }
 
-/// Why `caches` leaves the entry `path` to the tool that owns it, and whether it is the folder itself.
-/// `.None` when no tool in `all` does.
-priv fn owned(c: Context, all: Vec<Owned>, path: str) -> Option<(str, bool)> needs { std.sys.Fs } {
+/// Why something that holds the folder `o`, or is in it, is left alone.
+priv fn Owned.why(o: Owned, home: str) -> str { "only ${o.tool} may clean its cache in ${mdoctor.text.tilde(o.dir, home)}" }
+
+priv const LEFT_TO_DEV: str = "left to 'mdoctor clean -m dev_caches'"
+
+/// The folder in `all` that `path` is, lies in or holds, and whether `path` is it or lies in it.
+priv fn owned(all: Vec<Owned>, path: str) -> Option<(Owned, bool)> needs { std.sys.Fs } {
     let real = std.sys.Fs.resolve(path) ?? path.clone()
     for o in all {
-        if o.dir == path { return .Some(("left to 'mdoctor clean -m dev_caches'", true)) }
-        for (a, b) in [(o.dir.clone(), path.clone()), (o.real.clone(), real.clone())] {
-            if mdoctor.safety.covers(a, b) || mdoctor.safety.covers(b, a) { return .Some(("only ${o.tool} may clean its cache in ${mdoctor.text.tilde(o.dir, c.host.home)}", false)) }
-        }
+        if mdoctor.safety.covers(o.dir, path) || mdoctor.safety.covers(o.real, real) { return .Some((o.clone(), true)) }
+        if mdoctor.safety.covers(path, o.dir) || mdoctor.safety.covers(real, o.real) { return .Some((o.clone(), false)) }
     }
     .None
+}
+
+/// Takes the targets from number `first` on out of `p` that are in the folder of a tool or hold one:
+/// a variable can put it in a folder that a module empties. mdoctor never deletes there itself, also
+/// when the tool is missing or its command is refused.
+priv fn leave_to_tools(c: Context, first: u64, mut p: Plan) needs { std.sys.Fs } {
+    if p.targets.len() == first { return }
+    let tools = owned_folders(c)
+    let told = Set.new()
+    let keep: Vec<Target> = [t.clone() for t in p.targets[0..first]]
+    for t in p.targets[first..].to_vec() {
+        // The guard refuses a link and says so, wherever it leads.
+        let link = (try std.sys.Fs.lstat(t.path)).ok() is .Some(st) && st.kind is .Symlink && !tools.any { o => o.dir == t.path }
+        if link {
+            keep.push(t.clone())
+            continue
+        }
+        let .Some((o, inside)) = owned(tools, t.path) else {
+            keep.push(t.clone())
+            continue
+        }
+        if !inside {
+            p.leave(t.path, o.why(c.host.home))
+            continue
+        }
+        // One line for the folder, not one for each entry. `tool_caches` gives it when the tool has
+        // something to remove there.
+        if !told.insert(o.dir.clone()) || c.dev_caches && mdoctor.tools.removable([o.dir.clone()], o.parts, 1) > 0 { continue }
+        p.leave(o.dir, if c.dev_caches { "only ${o.tool} may clean it" } else { LEFT_TO_DEV })
+    }
+    p.targets = keep
 }
 
 /// Why a browser's cache must be left alone right now.
@@ -346,9 +383,9 @@ priv fn caches(dir: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
             p.leave(path, "left to 'brew cleanup'")
             continue
         }
-        if owned(c, tools, path) is .Some(why) {
+        if owned(tools, path) is .Some((o, _)) {
             // In a plan with `dev_caches` the folder itself has its line there.
-            if !(why.1 && c.dev_caches) { p.leave(path, why.0) }
+            if o.dir != path { p.leave(path, o.why(c.host.home)) } else if !c.dev_caches { p.leave(path, LEFT_TO_DEV) }
             continue
         }
         if cache_owner(c, e.name, path) is .Some(app) {
