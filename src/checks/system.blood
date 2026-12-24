@@ -134,7 +134,7 @@ pub fn updates(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report
         .MacOs => updates_mac(mut s, a),
         .Debian => {
             let r = a.get("apt list --upgradable")
-            if !late(mut s, r, "apt list --upgradable") { pending(mut s, mdoctor.text.count_with(r.out, "upgradable"), "sudo apt update && sudo apt upgrade") }
+            if !late(mut s, r, "apt list --upgradable") { pending(mut s, mdoctor.text.count_with(r.out, "upgradable"), "apt list --upgradable", "sudo apt update && sudo apt upgrade") }
             let security = [l.clone() for l in a.text("apt-get -s upgrade").lines() if l.starts_with("Inst ") && mdoctor.text.has(l, "security")].len()
             if security > 0 {
                 s.warn("$security security update(s) pending")
@@ -143,7 +143,7 @@ pub fn updates(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report
         },
         .Arch => {
             let r = a.get("pacman -Qu")
-            if !late(mut s, r, "pacman -Qu") { pending(mut s, mdoctor.text.count_lines(r.out), "sudo pacman -Syu") }
+            if !late(mut s, r, "pacman -Qu") { pending(mut s, mdoctor.text.count_lines(r.out), "pacman -Qu", "sudo pacman -Syu") }
         },
         .OtherLinux => s.info("Update status: not supported on this distribution."),
     }
@@ -173,10 +173,12 @@ priv fn updates_mac(mut s: mdoctor.report.Section, a: mdoctor.probe.Answers) {
     }
 }
 
-priv fn pending(mut s: mdoctor.report.Section, n: u64, command: str) {
+/// Reports `n` updates that `list` found and `command` installs.
+priv fn pending(mut s: mdoctor.report.Section, n: u64, list: str, command: str) {
     if n > 0 {
         s.warn("$n package update(s) available")
         s.advise("Run '$command' to apply pending updates.")
+        s.attach(list)
     } else {
         s.ok("All packages are up to date.")
     }

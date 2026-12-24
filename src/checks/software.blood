@@ -52,6 +52,7 @@ pub fn homebrew(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
         if doctor.ok() { s.ok("brew doctor reports no major issues.") } else {
             s.warn("brew doctor found issues.")
             s.advise("Run 'brew doctor' and follow its suggestions.")
+            s.attach("brew doctor")
         }
     }
     let r = a.get(BREW_OUTDATED)
@@ -61,6 +62,7 @@ pub fn homebrew(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
         s.warn("${old.len()} outdated Homebrew formula(e) found.")
         sample(mut s, "Sample outdated formulae:", old, 5)
         s.advise("Update Homebrew: 'brew update && brew upgrade', then optionally 'brew cleanup -s'.")
+        s.attach(BREW_OUTDATED)
     }
     s
 }
@@ -84,6 +86,7 @@ pub fn node(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
         if doctor.ok() { s.ok("npm doctor passed.") } else {
             s.warn("npm doctor reported issues.")
             s.advise("Run 'npm doctor' and fix what it reports (permissions, PATH, etc.).")
+            s.attach("npm doctor")
         }
     }
     let r = a.get(NPM_OUTDATED)
@@ -93,6 +96,7 @@ pub fn node(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
         s.warn("${old.len()} outdated global npm package(s).")
         sample(mut s, "Sample outdated global npm packages:", [mdoctor.text.words(l)[0].clone() for l in old], 5)
         s.advise("Update global npm packages: 'npm outdated -g', then 'npm update -g'.")
+        s.attach(NPM_OUTDATED)
     }
     s
 }
@@ -118,6 +122,7 @@ pub fn python(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
         if check.ok() { s.ok("pip3 check passed (no dependency issues in the current environment).") } else {
             s.warn("pip3 check reported issues.")
             s.advise("Run 'pip3 check' and resolve the version conflicts it lists.")
+            s.attach("pip3 check")
         }
     }
     let r = a.get(PIP_OUTDATED)
@@ -127,6 +132,7 @@ pub fn python(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
         s.warn("${old.len()} outdated pip3 package(s) in the current environment.")
         sample(mut s, "Sample outdated Python packages:", [mdoctor.text.words(l)[0].clone() for l in old], 5)
         s.advise("Update Python packages with 'pip3 install --upgrade <package>'. Prefer a virtual environment per project.")
+        s.attach(PIP_OUTDATED)
     }
     s
 }
@@ -295,6 +301,7 @@ pub fn apt(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
         if audit.out.trim().is_empty() { s.ok("No broken packages.") } else {
             s.warn("Broken packages detected")
             s.advise("Fix broken packages: sudo dpkg --configure -a && sudo apt --fix-broken install")
+            s.attach("dpkg --audit")
         }
     }
     let residual = mdoctor.text.count_prefix(list, "rc")
@@ -321,6 +328,7 @@ pub fn pacman(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
     if orphans > 0 {
         s.info("Orphan packages: $orphans")
         s.advise("Review orphan packages with 'pacman -Qtdq', then remove them with 'sudo pacman -Rns'.")
+        s.attach("pacman -Qtdq")
     } else {
         s.ok("No orphan packages.")
     }
@@ -329,6 +337,7 @@ pub fn pacman(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
     if unmerged > 0 {
         s.warn("$unmerged unmerged .pacnew/.pacsave file(s) under /etc")
         s.advise("Review unmerged configs with 'pacdiff' (pacman-contrib) and merge them.")
+        s.attach(PACNEW)
     }
     s
 }

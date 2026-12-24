@@ -34,10 +34,12 @@ pub struct Section {
     /// How texts begin that mdoctor wrote with characters beyond ASCII. What follows may be a name
     /// from the machine, which must be shown as it is.
     pub own: Vec<str>
+    /// The commands whose complete output belongs in the saved report, by their `Probe.key`.
+    pub outputs: Vec<str>
 }
 
 pub fn Section.new(module: str, title: str) -> Section {
-    Section { module: module.clone(), title: title.clone(), findings: [], actions: [], own: [] }
+    Section { module: module.clone(), title: title.clone(), findings: [], actions: [], own: [], outputs: [] }
 }
 
 pub fn Section.ok(mut s: Section, text: str) { s.findings.push(Finding { level: .Ok, text: text.clone() }) }
@@ -56,6 +58,9 @@ pub fn Section.wrote(mut s: Section, start: str) { s.own.push(start.clone()) }
 
 /// Suggests a next step.
 pub fn Section.advise(mut s: Section, text: str) { s.actions.push(text.clone()) }
+
+/// Keeps the complete output of `command` for the saved report: a finding only counts or samples it.
+pub fn Section.attach(mut s: Section, command: str) { s.outputs.push(command.clone()) }
 
 /// How many findings have `level`.
 pub fn Section.count(s: Section, level: Level) -> u64 {
