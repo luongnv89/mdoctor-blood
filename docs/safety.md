@@ -17,7 +17,8 @@ This page is about this program, not about the original mdoctor, which cleans mo
 | `trash` | Everything in `~/.Trash` | Everything in `~/.local/share/Trash/files` and `info` | None |
 | `caches` | Everything in `~/Library/Caches`, with [exceptions](#what-is-never-deleted) | Everything in `~/.cache`, with the same exceptions | None |
 | `browser` | Caches of Chrome, Safari and Firefox | Caches of Chrome, Chromium and Firefox | None |
-| `dev_caches` | Package caches, see below | Package caches, see below | None |
+| `dev_caches` | Package caches, and unused images and build cache of [Docker](#docker), see below | The same | None |
+| `reclaim` | Stopped containers and unused images of [Docker](#docker) | The same | None |
 | `logs` | Files in `~/Library/Logs`, except in `DiagnosticReports` | Files in `~/.local/share/mdoctor`, the logs of the original mdoctor | 7 days |
 | `crash_reports` | `.crash`, `.ips` and `.diag` files in `~/Library/Logs/DiagnosticReports` | The same kinds of files in `~/.local/share/apport` | 30 days |
 | `xcode` | `DerivedData` and simulator caches | – | None |
@@ -31,7 +32,7 @@ With an age limit, an item is deleted when its last change was more days ago. Wi
 
 ### Caches that their own tool cleans
 
-`dev_caches` runs these commands. The preview shows each one in full, with its folder and size:
+`dev_caches` runs these commands, and those for [Docker](#docker). The preview shows each one in full, with its folder and size:
 
 | Tool | Command | What it deletes |
 |---|---|---|
@@ -69,6 +70,29 @@ mdoctor doesn't know a folder that you set only in a settings file of the tool, 
 | `.m2/repository`, `.gradle/caches`, `.cargo/registry/cache` | Maven, Gradle and Cargo have no command that empties it |
 | `.cache/puppeteer` | Its command comes through `npx`, which can download it first |
 
+### Docker
+
+> **A full `mdoctor clean --force` also removes your stopped containers**, with the files that were written in them. Look for `reclaim` in the preview.
+
+| Module | What goes | Command, after `docker --host ADDRESS` |
+|---|---|---|
+| `reclaim` | Each container that has exited or was never started | `container rm ID` |
+| `reclaim` | Then each image that no other container uses, also one with a tag | `image rm ID` |
+| `dev_caches` | The build cache | `builder prune --all --force` |
+| `dev_caches` | Each image that no container uses at all. When the cleanup also covers `reclaim`, that lists the images | `image rm ID` |
+| `dev_caches` | Each volume that no container uses, only with `MDOCTOR_ALLOW_DOCKER_PRUNE=true` | `volume rm NAME` |
+
+The preview shows each thing with its size and its command, the 10 largest of each module without `--verbose`.
+
+- **What stays:** every container that is running, paused, restarting or in any other state, and its image. Volumes stay without the variable, and a volume whose driver isn't `local` stays also with it, because its data can be on another machine.
+- **Only what you saw goes.** Each command names one thing. After you confirm, mdoctor asks Docker again, and leaves out what changed. The build cache is the exception: it goes as a whole, as it is at that moment.
+- **Docker's own checks stay on.** No command removes something by force, so Docker refuses a container that runs again, or an image or a volume that is in use. If a container could not be removed, mdoctor leaves its image too. The `--force` for the build cache only skips Docker's question.
+- **An image with names in several repositories, or with several tags,** is removed by those names instead of its ID. mdoctor looks right before it whether they still belong to that image.
+- **Only a Docker on this machine.** mdoctor uses the address that your Docker context, `DOCKER_CONTEXT` or `DOCKER_HOST` gives, but only if it starts with `unix://`. For the build cache it adds `env BUILDX_BUILDER=default`, so a builder that you chose with `docker buildx use` keeps its cache.
+- **When in doubt, nothing goes.** If Docker is not running, or an answer fails, takes too long or can't be understood, the preview gives the reason, and the rest of the cleanup goes on.
+
+**Your whitelist doesn't protect anything in Docker**, because it holds paths. To keep all of it, set `MDOCTOR_DOCKER_SAFE_PRUNE=false`, which wins over the other variable. To keep one container, start it. To keep one image, keep a running container of it, or clean only the modules you want with `-m`.
+
 ### What comes back and what doesn't
 
 | | What | Comes back |
@@ -76,8 +100,10 @@ mdoctor doesn't know a folder that you set only in a settings file of the tool, 
 | **Gone for good** | The Trash, iOS backups, Xcode archives, logs and crash reports | Only from a backup |
 | **Gone for good** | Packages that you put in `~/.m2/repository` with `mvn install` | When you build them again |
 | **Gone for good** | Files that a program or you keep in a cache folder although they are no cache | Only from a backup |
-| **Slow** | Large downloads, such as AI models in `~/.cache/huggingface`, and package caches | When they are downloaded again. Until then you can't work offline |
-| **Easy** | Other caches and `DerivedData` | When the program needs them |
+| **Gone for good** | Files that were written in a stopped container, and Docker volumes | Only from a backup |
+| **Gone for good** | Docker images that you built | When you build them again, if you still have what they were made from |
+| **Slow** | Large downloads, such as AI models in `~/.cache/huggingface` and Docker images, and package caches | When they are downloaded again. Until then you can't work offline |
+| **Easy** | Other caches, `DerivedData` and Docker's build cache | When the program needs them |
 
 ## What is never deleted
 
@@ -88,6 +114,8 @@ A path is deleted only if it passes every check in [`src/safety.blood`](../src/s
 - a tool's cache that is a symbolic link, or has one directly in it
 - otherwise what a symbolic link leads to. A link directly in one of the folders stays too. One deeper inside goes with its folder, but is never followed
 - what your [whitelist](#protect-a-path) protects
+
+What Docker keeps is in no folder that these checks know. It has [its own rules](#docker).
 
 If your home directory is itself in a system folder, such as `/root` or `/var/home/ada`, nothing is deleted at all.
 
@@ -168,7 +196,7 @@ mdoctor can't restore anything. What you can do is find out what is gone, and ge
    Each line has the time, the module and the path. The README describes [the format](../README.md#cleanup-log). When you read it, keep in mind:
 
    - A deleted folder is one line. The files that were in it are not named.
-   - `cleaned` means that a tool removed files in that folder with the `command` in the line.
+   - `cleaned` means that a tool removed files in that folder, or that thing in Docker, with the `command` in the line.
    - `failed` can mean that a part of a folder is gone.
    - Older lines are in `cleanup.jsonl.1`. Lines older than those are lost, because each file holds at most 1 MiB.
    - The log can have gaps. mdoctor said so during the cleanup if it could not write it. If the cleanup was interrupted, for example with Ctrl-C, a part of the item it was working on can be gone without a line. Compare the log with your saved preview.
@@ -179,6 +207,7 @@ mdoctor can't restore anything. What you can do is find out what is gone, and ge
    |---|---|
    | `caches`, `browser` | Start the program again. It makes or downloads its cache again. For anything else, use a backup |
    | `dev_caches` | Install or build your project again. For your own Maven packages, run `mvn install` in their projects |
+   | `reclaim`, and Docker in `dev_caches` | Pull or build the image again, and start a new container from it. The log has the name of each. For files in a container or volume, use a backup |
    | `xcode` | `DerivedData` comes back with the next build, an archive only from a backup |
    | `trash`, `ios_backups`, `logs`, `crash_reports` | Use a backup |
 
@@ -197,4 +226,5 @@ If mdoctor deleted something that this page says is left alone, please [report i
 - CocoaPods could not be tried. Its command follows from its source code.
 - A pip older than 23.3 doesn't know the downloads of newer versions and leaves them there.
 - A running program is recognized by its name. One that keeps its cache under another name isn't noticed.
-- You can get back less space than the sizes say, for example when files are shared by hard links.
+- You can get back less space than the sizes say, for example when files are shared by hard links. The size of a Docker image includes the layers that it shares with others, so the total for images is the most you can get back.
+- Removing things from Docker is tested only with a made-up Docker. With a real one, only the preview has been run.
