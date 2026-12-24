@@ -40,7 +40,7 @@ pub fn follow_up(module: str, h: mdoctor.host.Host, a: mdoctor.probe.Answers) ->
 }
 
 /// What `module` makes of the answers. `.None` when no check has that name.
-pub fn report(module: str, h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Option<mdoctor.report.Section> needs { std.sys.Fs } {
+pub fn report(module: str, h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Option<mdoctor.report.Section> needs { std.sys.Fs, std.sys.Env } {
     .Some(match module {
         "battery" => battery(h, a),
         "hardware" => hardware(h, a),

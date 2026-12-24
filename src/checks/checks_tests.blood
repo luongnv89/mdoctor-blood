@@ -9,7 +9,7 @@ priv fn arch() -> mdoctor.host.Host { mdoctor.host.Host { os: .Arch, name: "Arch
 priv const MEMINFO: str = "MemTotal:       16000000 kB\nMemFree:         1000000 kB\nMemAvailable:    8000000 kB\nSwapTotal:       2000000 kB\nSwapFree:        1500000 kB\n"
 
 test "every registered check has a report, and commands its report can find" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
         for h in [mac(), debian(), arch()] {
             for m in mdoctor.registry.of_kind(mdoctor.registry.modules(h.os), .Check) {
                 let s = report(m.name, h, mdoctor.probe.Answers.new())
@@ -214,17 +214,112 @@ test "network finds the interface, then its address" {
     let a = mdoctor.probe.Answers.new()
     a.say("route -n get default", "   route to: default\n  interface: en0\n")
     let next = network_follow_up(mac(), a)
-    assert next.len() == 1 && next[0].key() == "ipconfig getifaddr en0"
+    assert next.len() == 2 && next[0].key() == "ipconfig getifaddr en0" && next[1].key() == "netstat -n -d -I en0"
     a.say("ipconfig getifaddr en0", "192.0.2.7\n")
     a.put(NSLOOKUP, mdoctor.probe.Reply { started: true, code: 0, ms: 900 })
     a.say_code("ping -c 1 -W 1000 1.1.1.1", 2, "")
-    let s = network(mac(), a)
+    let s = provide { std.sys.Env.Empty } { network(mac(), a) }
     assert s.has(.Info, "192.0.2.7")
     assert s.has(.Warn, "900ms")
     assert s.has(.Warn, "Cannot reach 1.1.1.1")
     let b = mdoctor.probe.Answers.new()
     b.say("ip route show default", "default via 192.0.2.1 dev wlan0 proto dhcp\n")
     assert interface(debian(), b) == "wlan0"
+}
+
+/// The findings of the network check on a Linux machine whose active interface is eth0.
+priv fn on_eth0(dev: str) -> mdoctor.report.Section {
+    let a = mdoctor.probe.Answers.new()
+    a.say("ip route show default", "default via 192.0.2.1 dev eth0 proto dhcp\n")
+    if !dev.is_empty() { a.say(NET_DEV, "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n$dev") }
+    provide { std.sys.Env.Empty } { network(debian(), a) }
+}
+
+test "errors and drops of the active interface on Linux" {
+    let s = on_eth0("veth0: 10 1 91 92 0 0 0 0 10 1 93 94 0 0 0 0\n  eth0: 5000 40 3 7 0 0 0 0 6000 50 0 2 0 0 0 0\n")
+    assert s.has(.Info, "Network errors on eth0: 3 received, 0 sent")
+    assert s.has(.Info, "Dropped packets on eth0: 7 received, 2 sent")
+    // The number can follow the colon at once.
+    assert on_eth0("  eth0:5000 40 0 0 0 0 0 0 6000 50 1 0 0 0 0 0\n").has(.Info, "Network errors on eth0: 0 received, 1 sent")
+    let clean = on_eth0("veth0: 10 1 91 92 0 0 0 0 10 1 93 94 0 0 0 0\n  eth0: 5000 40 0 0 0 0 0 0 6000 50 0 0 0 0 0 0\n")
+    assert !clean.has(.Info, "Network errors") && !clean.has(.Info, "Dropped packets")
+}
+
+test "a counter that can't be read on Linux is unknown" {
+    // No answer, only another interface, and a line that is cut off.
+    for dev in ["", "veth0: 10 1 91 92 0 0 0 0 10 1 93 94 0 0 0 0\n", "  eth0: 5000 40 3 7\n"] {
+        let s = on_eth0(dev)
+        assert s.has(.Info, "Network errors on eth0: could not determine")
+        assert s.has(.Info, "Dropped packets on eth0: could not determine")
+    }
+    let half = on_eth0("  eth0: 5000 40 x 7 0 0 0 0 6000 50 0 2 0 0 0 0\n")
+    assert half.has(.Info, "Network errors on eth0: could not determine")
+    assert half.has(.Info, "Dropped packets on eth0: 7 received, 2 sent")
+}
+
+priv const NETSTAT_TITLES: str = "Name       Mtu   Network       Address            Ipkts Ierrs    Opkts Oerrs  Coll Drop\n"
+
+/// The findings of the network check on a Mac whose active interface is `i`.
+priv fn on_mac(i: str, netstat_out: str) -> mdoctor.report.Section {
+    let a = mdoctor.probe.Answers.new()
+    a.say("route -n get default", "  interface: $i\n")
+    if !netstat_out.is_empty() { a.say(netstat(i), netstat_out) }
+    provide { std.sys.Env.Empty } { network(mac(), a) }
+}
+
+test "errors and drops of the active interface on a Mac" {
+    let s = on_mac("en0", "${NETSTAT_TITLES}en0        1500  <Link#4>      02:00:00:00:00:01  9000     5     8000     6     0    7\nen0        1500  192.0.2       192.0.2.7          9000     -     8000     -     -    -\n")
+    assert s.has(.Info, "Network errors on en0: 5 received, 6 sent")
+    assert s.has(.Info, "Dropped packets on en0: 7 sent")
+    // A VPN interface has no address.
+    let vpn = on_mac("utun4", "${NETSTAT_TITLES}utun4      1380  <Link#18>                          9000     0     8000     6     0    0\n")
+    assert vpn.has(.Info, "Network errors on utun4: 0 received, 6 sent")
+    assert !vpn.has(.Info, "Dropped packets")
+    let clean = on_mac("en0", "${NETSTAT_TITLES}en0        1500  <Link#4>      02:00:00:00:00:01  9000     0     8000     0     0    0\n")
+    assert !clean.has(.Info, "Network errors") && !clean.has(.Info, "Dropped packets")
+}
+
+test "a counter that can't be read on a Mac is unknown" {
+    // No answer, no row of the link itself, and a row that is cut off.
+    for out in ["", "${NETSTAT_TITLES}en0        1500  192.0.2       192.0.2.7          9000     -     8000     -     -    -\n", "${NETSTAT_TITLES}en0  <Link#4>\n"] {
+        let s = on_mac("en0", out)
+        assert s.has(.Info, "Network errors on en0: could not determine")
+        assert s.has(.Info, "Dropped packets on en0: could not determine")
+    }
+    let no_drops = on_mac("en0", "Name       Mtu   Network       Address            Ipkts Ierrs    Opkts Oerrs  Coll\nen0        1500  <Link#4>      02:00:00:00:00:01  9000     5     8000     6     0\n")
+    assert no_drops.has(.Info, "Network errors on en0: 5 received, 6 sent")
+    assert no_drops.has(.Info, "Dropped packets on en0: could not determine")
+    let a = mdoctor.probe.Answers.new()
+    a.say("route -n get default", "  interface: en0\n")
+    a.say_timeout("netstat -n -d -I en0")
+    assert (provide { std.sys.Env.Empty } { network(mac(), a) }).has(.Info, "Network errors on en0: could not determine")
+}
+
+test "a proxy on a Mac names its protocols" {
+    for (http, https, want) in [("1", "0", "(HTTP: Yes, HTTPS: No)"), ("0", "1", "(HTTP: No, HTTPS: Yes)"), ("1", "1", "(HTTP: Yes, HTTPS: Yes)"), ("0", "0", "")] {
+        let a = mdoctor.probe.Answers.new()
+        a.say("scutil --proxy", "<dictionary> {\n  HTTPEnable : $http\n  HTTPSEnable : $https\n}\n")
+        let s = provide { std.sys.Env.Empty } { network(mac(), a) }
+        assert s.has(.Info, "Web proxy configured $want") == !want.is_empty()
+        assert s.has(.Info, "Web proxy") == !want.is_empty()
+    }
+}
+
+test "proxy variables are named without their values" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("https_proxy", "http://ada:s3cret@proxy.example:3128"), ("HTTP_PROXY", "http://proxy.example"), ("http_proxy", "")])?) } {
+        for h in [mac(), debian()] {
+            let s = network(h, mdoctor.probe.Answers.new())
+            assert s.has(.Info, "Proxy configured via environment variables: https_proxy, HTTP_PROXY")
+            for part in ["s3cret", "ada", "proxy.example"] {
+                for f in s.findings { assert !f.text.contains(part) }
+                for step in s.actions { assert !step.contains(part) }
+            }
+        }
+    }
+    assert !(provide { std.sys.Env.Empty } { network(debian(), mdoctor.probe.Answers.new()) }).has(.Info, "Proxy configured")
+    // A value that isn't text still means that a proxy is set.
+    let odd = provide { std.sys.Env.Empty, std.sys.Env.Overlay(std.sys.EnvPatch.set_bytes(std.sys.EnvPatch.new(), "HTTPS_PROXY", [49, 255])?) } { network(debian(), mdoctor.probe.Answers.new()) }
+    assert odd.has(.Info, "Proxy configured via environment variables: HTTPS_PROXY")
 }
 
 test "performance on a Mac and on Linux" {

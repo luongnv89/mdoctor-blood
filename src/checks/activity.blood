@@ -3,6 +3,10 @@ namespace mdoctor.checks
 
 priv const NSLOOKUP: str = "nslookup google.com"
 priv const PS_ZOMBIES: str = "ps -eo pid,ppid,stat,comm"
+priv const NET_DEV: str = "cat /proc/net/dev"
+
+/// The variables programs read a proxy from, as in the original.
+priv const PROXY_VARIABLES: [str; 4] = ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"]
 
 priv fn ping(h: mdoctor.host.Host, target: str) -> str { if h.mac() { "ping -c 1 -W 1000 $target" } else { "ping -c 1 -W 1 $target" } }
 
@@ -15,6 +19,7 @@ pub fn network_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
         v.push(mdoctor.probe.cmd("scutil --proxy", 15))
     } else {
         v.push(mdoctor.probe.cmd("ip -o link show up", 15))
+        v.push(mdoctor.probe.cmd(NET_DEV, 10))
     }
     v
 }
@@ -26,11 +31,13 @@ pub fn interface(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> str {
     if rest.is_empty() { "" } else { rest[0].clone() }
 }
 
+priv fn netstat(i: str) -> str { "netstat -n -d -I $i" }
+
 /// What can be asked once the active interface is known.
 pub fn network_follow_up(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Vec<mdoctor.probe.Probe> {
     let i = interface(h, a)
     if i.is_empty() { return [] }
-    if h.mac() { [mdoctor.probe.cmd("ipconfig getifaddr $i", 10)] } else { [mdoctor.probe.cmd("ip -4 -o addr show $i", 10)] }
+    if h.mac() { [mdoctor.probe.cmd("ipconfig getifaddr $i", 10), mdoctor.probe.cmd(netstat(i), 10)] } else { [mdoctor.probe.cmd("ip -4 -o addr show $i", 10)] }
 }
 
 priv fn reach(mut s: mdoctor.report.Section, r: mdoctor.probe.Reply, target: str) {
@@ -44,7 +51,83 @@ priv fn reach(mut s: mdoctor.report.Section, r: mdoctor.probe.Reply, target: str
     }
 }
 
-pub fn network(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section {
+/// Counters of an interface since it came up. `.None` is one that couldn't be read.
+@derive(Copy)
+priv struct Counters {
+    errors_in: Option<u64> = .None
+    errors_out: Option<u64> = .None
+    drops_in: Option<u64> = .None
+    drops_out: Option<u64> = .None
+}
+
+priv fn number_at(w: Vec<str>, at: u64) -> Option<u64> { if at < w.len() { mdoctor.text.digits(w[at]) } else { .None } }
+
+/// The counters of `i` in `/proc/net/dev`.
+priv fn linux_counters(out: str, i: str) -> Counters {
+    for l in out.lines() {
+        if (try std.text.split_once(l, ":")).ok() is .Some(p) {
+            // The whole name must match: veth0 also ends in eth0.
+            if p.before.trim() != i { continue }
+            let w = mdoctor.text.words(p.after)
+            return Counters { errors_in: number_at(w, 2), drops_in: number_at(w, 3), errors_out: number_at(w, 10), drops_out: number_at(w, 11) }
+        }
+    }
+    Counters {}
+}
+
+/// The number under `title`. It is counted from the end of the line, because the address before the numbers can be blank.
+priv fn under(titles: Vec<str>, row: Vec<str>, title: str) -> Option<u64> {
+    for k in 0..titles.len() {
+        if titles[k] != title { continue }
+        let from_end = titles.len() - k
+        return if from_end <= row.len() { number_at(row, row.len() - from_end) } else { .None }
+    }
+    .None
+}
+
+/// The counters in the output of `netstat -n -d -I`. Only the row of the link itself has errors and drops,
+/// and macOS counts only the packets dropped on the way out.
+priv fn mac_counters(out: str) -> Counters {
+    let titles = mdoctor.text.words(mdoctor.text.first_line(out))
+    for l in out.lines() {
+        if !l.contains("<Link#") { continue }
+        let row = mdoctor.text.words(l)
+        return Counters { errors_in: under(titles, row, "Ierrs"), errors_out: under(titles, row, "Oerrs"), drops_out: under(titles, row, "Drop") }
+    }
+    Counters {}
+}
+
+/// Says how many packets had `what`, if any. A healthy link also drops some, so this is never a warning.
+priv fn count_both(mut s: mdoctor.report.Section, what: str, received: Option<u64>, sent: Option<u64>) {
+    if received is .Some(r) && sent is .Some(t) {
+        if r > 0 || t > 0 { s.info("$what: $r received, $t sent") }
+    } else {
+        s.info("$what: could not determine")
+    }
+}
+
+priv fn count_problems(mut s: mdoctor.report.Section, h: mdoctor.host.Host, a: mdoctor.probe.Answers, i: str) {
+    let c = if h.mac() { mac_counters(a.text(netstat(i))) } else { linux_counters(a.text(NET_DEV), i) }
+    count_both(mut s, "Network errors on $i", c.errors_in, c.errors_out)
+    if !h.mac() { count_both(mut s, "Dropped packets on $i", c.drops_in, c.drops_out) } else if c.drops_out is .Some(n) {
+        if n > 0 { s.info("Dropped packets on $i: $n sent") }
+    } else {
+        s.info("Dropped packets on $i: could not determine")
+    }
+}
+
+priv fn yes_no(on: bool) -> str { if on { "Yes" } else { "No" } }
+
+/// The proxy variables that are set. Only their names, because a value can hold a password.
+priv fn proxy_variables() -> Vec<str> needs { std.sys.Env } {
+    let set: Vec<str> = []
+    for name in PROXY_VARIABLES {
+        if std.sys.Env.var_bytes(name) is .Some(b) && !b.is_empty() { set.push(name.clone()) }
+    }
+    set
+}
+
+pub fn network(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section needs { std.sys.Env } {
     let s = mdoctor.report.Section.new("network", "Network Diagnostics")
     reach(mut s, a.get(ping(h, "1.1.1.1")), "1.1.1.1")
     reach(mut s, a.get(ping(h, "github.com")), "github.com")
@@ -72,12 +155,15 @@ pub fn network(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report
             mdoctor.text.after(a.text("ip -4 -o addr show $i"), "inet ") ?? ""
         }
         if !ip.is_empty() { s.info("Local IP address: ${ip.split("/")[0]}") }
+        count_problems(mut s, h, a, i)
     }
     if h.mac() {
         let vpn = mdoctor.text.count_with(a.text("scutil --nc list"), "(Connected)")
         if vpn > 0 { s.info("VPN: $vpn connection(s) active") }
         let proxy = a.text("scutil --proxy")
-        if proxy.contains("HTTPEnable : 1") || proxy.contains("HTTPSEnable : 1") { s.info("Web proxy configured") }
+        let http = proxy.contains("HTTPEnable : 1")
+        let https = proxy.contains("HTTPSEnable : 1")
+        if http || https { s.info("Web proxy configured (HTTP: ${yes_no(http)}, HTTPS: ${yes_no(https)})") }
     } else {
         let tunnels: u64 = 0
         for l in a.text("ip -o link show up").lines() {
@@ -89,6 +175,8 @@ pub fn network(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report
         }
         if tunnels > 0 { s.info("VPN: $tunnels tunnel interface(s) active") }
     }
+    let variables = proxy_variables()
+    if !variables.is_empty() { s.info("Proxy configured via environment variables: ${std.text.join(variables, ", ")}") }
     s
 }
 
