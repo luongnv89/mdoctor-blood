@@ -783,6 +783,14 @@ test "history keeps the newest entries and skips broken lines" {
     }
 }
 
+test "a score above 100 in a damaged history file fills the bar and stays readable" {
+    let entries = [mdoctor.history.Entry { timestamp: "t", score, rating: "x", warnings: 1, failures: 2 } for score in [0u64, 76, 100, 104, 105, 1000]]
+    let full = std.text.repeat("█", 20)
+    let rows = ["    0  ${std.text.repeat("·", 20)}", "   76  ${std.text.repeat("█", 15)}·····", "  100  $full", "  104  $full", "  105  $full", "  1000  $full"]
+    assert mdoctor.history.show(entries, 6) == "Score history (last 6 of 6)\n\n${std.text.join(["  t$r  1 warn, 2 fail\n" for r in rows], "")}\n  Trend: up 1000\n"
+    assert mdoctor.view.history(drawn(80), entries, 6).contains(" 1000 ")
+}
+
 test "Linux families" {
     assert mdoctor.host.linux_family("ID=ubuntu\nID_LIKE=debian\n") == mdoctor.host.Os.Debian
     assert mdoctor.host.linux_family("ID=debian\n") == mdoctor.host.Os.Debian

@@ -48,10 +48,11 @@ pub fn show(all: Vec<Entry>, n: u64) -> str {
     let out = "Score history (last ${all.len() - from} of ${all.len()})\n\n"
     for i in from..all.len() {
         let e = all[i].clone()
-        let bar = std.text.repeat("█", e.score / 5)
+        // A damaged file can hold a score above 100.
+        let filled = std.num.min(e.score / 5, 20)
         let score = ""
         std.text.push_u64_pad_start(mut score, e.score, 3, std.text.Char(' '))
-        out.push("  ${e.timestamp}  $score  $bar${std.text.repeat("·", 20 - e.score / 5)}  ${e.warnings} warn, ${e.failures} fail\n")
+        out.push("  ${e.timestamp}  $score  ${std.text.repeat("█", filled)}${std.text.repeat("·", 20 - filled)}  ${e.warnings} warn, ${e.failures} fail\n")
     }
     out.push("\n  Trend: ${trend(all[from].score, all[all.len() - 1].score)}\n")
     out
