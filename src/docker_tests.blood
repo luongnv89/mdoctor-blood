@@ -18,6 +18,8 @@ priv const Q_SIZES: str = "$PREFIX system df --verbose --format {{range .Volumes
 priv const Q_USERS: str = "$PREFIX container inspect --format {{.Id}}|{{.Image}} "
 priv const Q_NAMES: str = "$PREFIX image inspect --format {{.Id}}|{{join .RepoTags \",\"}}|{{join .RepoDigests \",\"}} "
 
+priv const Q_ALL: str = "$PREFIX container ls --all --no-trunc --format {{.ID}}"
+
 /// The ID of the container called with this hexadecimal digit, and that of an image.
 priv fn box(digit: str) -> str { std.text.repeat(digit, 64) }
 
@@ -300,17 +302,64 @@ test "an image goes by its ID, or by its names when Docker would want --force fo
         let c = remover(nine(tags, digests))
         assert std.text.join(c.argv, " ") == "$PREFIX image rm $want" && c.refused() is .None
         // Several names are looked up again before the run, and an ID is not.
-        let same = answers(docker())
+        let same = checked(want, "")
         let lookup = "$PREFIX image inspect --format {{.Id}} $want"
-        for (reply, ok) in [("${std.text.repeat("${image("9")}\n", want.split(" ").len())}", true), ("${image("9")}\n${image("8")}\n", false), ("${image("9")}\n", false), ("", false)] {
+        let every = std.text.repeat("${image("9")}\n", want.split(" ").len())
+        for (reply, ok) in [(every.clone(), true), ("${image("9")}\n${image("8")}\n", false), ("${image("9")}\n", false), ("", false)] {
             same.say(lookup, reply)
-            let answer = provide { std.sys.MemFs, Canned(same.clone()) } { (unchanged(c), std.sys.Fs.read_text("/asked") ?? "") }
-            assert if want == image("9") { answer.0 && answer.1 == "" } else { answer.0 == ok && answer.1 == "$lookup\n" }
+            let (why, asked) = provide { std.sys.MemFs, Canned(same.clone()) } { kept(c) }
+            assert if want == image("9") { why is .None && asked == "" } else { why == (if ok { Option<str>.None } else { .Some("changed since the preview") }) && asked.starts_with("$lookup\n$Q_ALL\n") }
         }
-        same.say_code(lookup, 1, "${image("9")}\n${image("9")}\n")
-        assert provide { std.sys.MemFs, Canned(same.clone()) } { unchanged(c) } == (want == image("9"))
+        same.say_code(lookup, 1, every)
+        assert (provide { std.sys.MemFs, Canned(same.clone()) } { kept(c) }.0 is .None) == (want == image("9"))
     }
     for (tags, digests, name) in [("a:1,b:2,c:3", "", "a:1 and 2 more tag(s)"), ("", "app@$digest", "app without a tag"), ("", "", "without a name")] { assert remover(nine(tags, digests)).place() == "Docker image $name (999999999999)" }
+}
+
+/// What Docker answers right before the image 9 is removed by its names `want`. A container that runs
+/// and a stopped one use other images, and those in `more` use what it says, as "ID|image ID" lines.
+priv fn checked(want: str, more: str) -> mdoctor.probe.Answers {
+    let a = mdoctor.probe.Answers.new()
+    a.say("$PREFIX image inspect --format {{.Id}} $want", std.text.repeat("${image("9")}\n", want.split(" ").len()))
+    let users = "${box("a")}|${image("1")}\n${box("b")}|${image("2")}\n$more"
+    let ids = [l.split("|")[0].clone() for l in users.lines()]
+    a.say(Q_ALL, std.text.join(["$id\n" for id in ids], ""))
+    a.say("$Q_USERS${std.text.join(ids, " ")}", users)
+    a
+}
+
+/// Why `c` may not run right now, and what Docker was asked.
+priv fn kept(c: mdoctor.tools.Command) -> (Option<str>, str) needs { std.sys.Fs, mdoctor.probe.Batch } { (why_kept(c), std.sys.Fs.read_text("/asked") ?? "") }
+
+test "an image goes by its names only if Docker says right before that no container uses it" {
+    let c = remover(nine("app:1,app:2", ""))
+    let (free, asked) = provide { std.sys.MemFs, Canned(checked("app:1 app:2", "")) } { kept(c) }
+    assert free is .None && asked == "$PREFIX image inspect --format {{.Id}} app:1 app:2\n$Q_ALL\n$Q_USERS${box("a")} ${box("b")}\n"
+    assert provide { std.sys.MemFs, Canned(checked("app:1 app:2", "${box("c")}|${image("9")}\n")) } { kept(c) }.0 == .Some("a container uses it now")
+    // Without a container there is nothing to look up.
+    let none = checked("app:1 app:2", "")
+    none.say(Q_ALL, "")
+    let (why, questions) = provide { std.sys.MemFs, Canned(none.clone()) } { kept(c) }
+    assert why is .None && questions.lines().len() == 2
+    // Any other answer keeps the image.
+    let users = "$Q_USERS${box("a")} ${box("b")}"
+    for (query, what) in [("$PREFIX image inspect --format {{.Id}} app:1 app:2", "its images"), (Q_ALL.clone(), "its containers"), (users.clone(), "the images that its containers use")] {
+        for (r, why) in [
+            (mdoctor.probe.Reply {}, "'docker' could not be started"),
+            (mdoctor.probe.Reply { started: true, timed_out: true }, "Docker did not answer about $what within 60 seconds"),
+            (mdoctor.probe.Reply { started: true, code: 1, out: checked("app:1 app:2", "").get(query).out, err: "gone" }, "Docker gave an error about $what: gone"),
+            (mdoctor.probe.Reply { started: true, code: 0, out: "a|b|c\n" }, "Docker's answer about $what can't be understood"),
+        ] {
+            let a = checked("app:1 app:2", "")
+            a.put(query, r.clone())
+            assert provide { std.sys.MemFs, Canned(a.clone()) } { kept(c) }.0 == .Some(why.clone())
+        }
+    }
+    for (query, out) in [(Q_ALL.clone(), "aaaaaaaaaaaa\n"), (users.clone(), "${box("a")}|${image("1")}\n"), (users.clone(), "${box("a")}|${image("1")}\n${box("b")}|app:1\n")] {
+        let a = checked("app:1 app:2", "")
+        a.say(query, out)
+        assert (provide { std.sys.MemFs, Canned(a.clone()) } { kept(c) }.0 ?? "").ends_with("can't be understood")
+    }
 }
 
 test "a volume that can be on another machine is not removed" {

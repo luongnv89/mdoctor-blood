@@ -537,7 +537,7 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
     plan.sizes.for_each { label, kb => sizes.insert(label.clone(), kb) }
     for m in chosen {
         say(mdoctor.view.targets(p, m.name, targets, sizes, h.home, a.verbose))?
-        say(mdoctor.view.commands(p, m.name, commands, sizes, h.home, a.verbose))?
+        say(mdoctor.view.commands(p, m.name, commands, sizes, h.home))?
     }
     say(mdoctor.view.notes(p, plan.notes))?
     say(mdoctor.view.skipped(p, plan.skipped, h.home))?
@@ -604,11 +604,11 @@ priv fn measure(targets: Vec<mdoctor.clean.Target>, commands: Vec<mdoctor.tools.
 }
 
 /// Why the item of `x` must stay although Docker might remove it: a container that uses it is not
-/// among those that are `gone`, or one of its names went to something else after the plan was made.
+/// among those that are `gone`, or `mdoctor.docker.why_kept` finds a reason right now.
 priv fn why_kept(x: mdoctor.tools.Command, gone: Set<str>) -> Option<str> needs { mdoctor.probe.Batch } {
     let .Some(item) = x.item else { return .None }
     if (item.after.any { id => !gone.contains(id) }) { return .Some("a container that uses it was not removed") }
-    if mdoctor.docker.unchanged(x) { .None } else { .Some(mdoctor.clean.CHANGED.clone()) }
+    mdoctor.docker.why_kept(x)
 }
 
 /// How the run of a command ended.

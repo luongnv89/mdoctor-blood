@@ -82,12 +82,12 @@ mdoctor doesn't know a folder that you set only in a settings file of the tool, 
 | `dev_caches` | Each image that no container uses at all. When the cleanup also covers `reclaim`, that lists the images | `image rm ID` |
 | `dev_caches` | Each volume that no container uses, only with `MDOCTOR_ALLOW_DOCKER_PRUNE=true` | `volume rm NAME` |
 
-The preview shows each thing with its size and its command, the 10 largest of each module without `--verbose`.
+The preview shows each thing with its size and its command, also without `--verbose`: containers first, then the build cache, volumes and images, the largest of each kind first.
 
 - **What stays:** every container that is running, paused, restarting or in any other state, and its image. Volumes stay without the variable, and a volume whose driver isn't `local` stays also with it, because its data can be on another machine.
 - **Only what you saw goes.** Each command names one thing. After you confirm, mdoctor asks Docker again, and leaves out what changed. The build cache is the exception: it goes as a whole, as it is at that moment.
-- **Docker's own checks stay on.** No command removes something by force, so Docker refuses a container that runs again, or an image or a volume that is in use. If a container could not be removed, mdoctor leaves its image too. The `--force` for the build cache only skips Docker's question.
-- **An image with names in several repositories, or with several tags,** is removed by those names instead of its ID. mdoctor looks right before it whether they still belong to that image.
+- **Docker's own checks stay on.** No command removes something by force, so Docker refuses a container that runs again, or an image or a volume that is in use. An image with several names is an exception, see the next point. If a container could not be removed, mdoctor leaves its image too. The `--force` for the build cache only skips Docker's question.
+- **An image with names in several repositories, or with several tags,** is removed by those names instead of its ID. Docker takes the names away one by one, and refuses only the last one if a container uses the image. So mdoctor asks Docker right before it, and leaves the image alone if a container uses it by then or a name belongs to another image. If a container starts from the image in the very short time between that answer and the removal, the image can still lose names.
 - **Only a Docker on this machine.** mdoctor uses the address that your Docker context, `DOCKER_CONTEXT` or `DOCKER_HOST` gives, but only if it starts with `unix://`. For the build cache it adds `env BUILDX_BUILDER=default`, so a builder that you chose with `docker buildx use` keeps its cache.
 - **When in doubt, nothing goes.** If Docker is not running, or an answer fails, takes too long or can't be understood, the preview gives the reason, and the rest of the cleanup goes on.
 
@@ -174,7 +174,7 @@ The other rules:
 
 1. Check that `mdoctor version` ends with `(Blood)`, and that `DAYS_OLD_OVERRIDE` isn't set: `echo "$DAYS_OLD_OVERRIDE"` prints an empty line.
 2. Close your browsers, editors, builds and package managers.
-3. Read the whole preview, and save it: `mdoctor clean --verbose > cleanup-preview.txt`. Without `--verbose`, each module shows only its 10 largest items, also with `--force`.
+3. Read the whole preview, and save it: `mdoctor clean --verbose > cleanup-preview.txt`. Without `--verbose`, each module shows only the 10 largest of the files and folders that mdoctor deletes itself, also with `--force`. The commands of other tools are always all shown.
 4. Protect what you want to keep, and look at the preview again.
 5. Clean one module at a time, such as `mdoctor clean -m caches --verbose --force`, or choose some with `mdoctor clean --interactive --verbose --force`.
 6. Read the list again before you answer `y` or `yes`: it is a new one, and can have items that the preview didn't have. Any other answer deletes nothing.

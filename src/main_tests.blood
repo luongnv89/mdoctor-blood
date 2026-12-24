@@ -967,7 +967,7 @@ priv fn told(p: mdoctor.probe.Probe) -> str needs { std.sys.Fs } {
     let out: Vec<str> = []
     if q.starts_with("docker context inspect ") { return "unix:///run/docker.sock\n" }
     if q.contains(" version ") { return "29.2.1\n" }
-    if q.contains(" container ls ") { for c in held(CONTAINERS) { out.push("${c[0]}|${c[1]}|${c[2]} (virtual 9GB)|${c[3]}") } }
+    if q.ends_with(" container ls --all --no-trunc --format {{.ID}}") { for c in held(CONTAINERS) { out.push(c[0].clone()) } } else if q.contains(" container ls ") { for c in held(CONTAINERS) { out.push("${c[0]}|${c[1]}|${c[2]} (virtual 9GB)|${c[3]}") } }
     if q.contains(" container inspect ") { for c in held(CONTAINERS) { out.push("${c[0]}|${c[4]}") } }
     for i in held(IMAGES) {
         if q.contains(" image ls ") && q.contains("dangling=true") == i[2].is_empty() { out.push("${i[0]}|${i[1]}") }
@@ -1002,6 +1002,7 @@ priv fn hold(path: str, lines: Vec<Vec<str>>) needs { std.sys.Fs } fails { std.s
 
 /// Removes what the command `p` names from the fake Docker, or refuses what the real one does.
 priv fn obeyed(p: mdoctor.probe.Probe) -> mdoctor.probe.Reply needs { std.sys.Fs } fails { std.sys.IoError } {
+    let refused: Option<mdoctor.probe.Reply> = .None
     if p.argv[0] == "env" { std.sys.write_text(CACHE, "0B")? } else {
         for name in p.argv.slice(5, p.argv.len()) {
             let containers = held(CONTAINERS)
@@ -1018,7 +1019,12 @@ priv fn obeyed(p: mdoctor.probe.Probe) -> mdoctor.probe.Reply needs { std.sys.Fs
                             kept.push(i.clone())
                             continue
                         }
-                        if (containers.any { c => c[4] == i[0] }) { return denied("image is in use") }
+                        // Only the last name, or the ID, is refused when a container uses the image.
+                        if (tags.len() == 1 || i[0] == name) && (containers.any { c => c[4] == i[0] }) {
+                            refused = .Some(denied("image is in use"))
+                            kept.push(i.clone())
+                            continue
+                        }
                         tags.retain { t => t != name }
                         if i[0] != name && !tags.is_empty() { kept.push([i[0].clone(), i[1].clone(), std.text.join(tags, ",")]) }
                     }
@@ -1028,7 +1034,7 @@ priv fn obeyed(p: mdoctor.probe.Probe) -> mdoctor.probe.Reply needs { std.sys.Fs
             }
         }
     }
-    mdoctor.probe.Reply { started: true, code: 0 }
+    refused ?? mdoctor.probe.Reply { started: true, code: 0 }
 }
 
 /// Runs the commands of Docker on the fake one. Those that contain `stuck` fail, if that isn't empty.
@@ -1075,7 +1081,7 @@ test "a preview shows each stopped container, unused image and the build cache w
         docker()?
         let r = cleaned("clean -m reclaim", "", false)?
         assert r.status == 0 && started() == ""
-        assert r.out.contains("\nreclaim — 5 item(s) cleaned by their own tools, 737.30 MB\n    488.28 MB  Docker image old:1 and 1 more tag(s) (444444444444)\n               $AT image rm old:1 old:2\n    244.14 MB  Docker image db:1 (222222222222)\n               $AT image rm sha256:${box("2")}\n      4.88 MB  Docker container db (bbbbbbbbbbbb)\n               $AT container rm ${box("b")}\n         0 KB  Docker container job (cccccccccccc)\n               $AT container rm ${box("c")}\n      unknown  Docker image without a name (555555555555)\n               $AT image rm sha256:${box("5")}\n\nTotal: 5 item(s), about 737.30 MB.\n")
+        assert r.out.contains("\nreclaim — 5 item(s) cleaned by their own tools, 737.30 MB\n      4.88 MB  Docker container db (bbbbbbbbbbbb)\n               $AT container rm ${box("b")}\n         0 KB  Docker container job (cccccccccccc)\n               $AT container rm ${box("c")}\n    488.28 MB  Docker image old:1 and 1 more tag(s) (444444444444)\n               $AT image rm old:1 old:2\n    244.14 MB  Docker image db:1 (222222222222)\n               $AT image rm sha256:${box("2")}\n      unknown  Docker image without a name (555555555555)\n               $AT image rm sha256:${box("5")}\n\nTotal: 5 item(s), about 737.30 MB.\n")
         // What the build cache holds is not a question for this module.
         assert !asked().contains(" df ")
     }
@@ -1141,6 +1147,20 @@ test "a name that went to another image after the preview is not removed" {
         let r = cleaned("clean --force --yes -m reclaim", "", false)?
         assert r.status == 0 && !started().contains("old:") && held(IMAGES).any { i => i[2] == "old:2" }
         assert logged(r)?.contains("1970-01-01T00:00:00Z reclaim Docker image old:1 and 1 more tag(s) (444444444444) skipped: changed since the preview")
+    }
+}
+
+test "an image with several names keeps them all when a container starts from it during the run" {
+    for state in ["running", "created", "exited", "paused"] {
+        let begun = "${box("d")}|$state|0B|new|sha256:${box("4")}\n${box("a")}|running"
+        provide { Machine, Recorder(.Cleans), Answering, Engine(""), Afterwards(CONTAINERS, "${box("a")}|running", begun), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            docker()?
+            let r = cleaned("clean --force --yes -m reclaim", "", false)?
+            assert held(CONTAINERS).any { c => c[3] == "new" }
+            assert held(IMAGES).any { i => i[2] == "old:1,old:2" }
+            assert r.status == 0 && !started().contains("old:") && r.out.contains("  reclaim        4 deleted, 0 failed, 1 skipped\n")
+            assert logged(r)?.contains("1970-01-01T00:00:00Z reclaim Docker image old:1 and 1 more tag(s) (444444444444) skipped: a container uses it now")
+        }
     }
 }
 
@@ -1241,25 +1261,35 @@ test "a build cache that is still there afterwards is a failure, and one that ca
     }
 }
 
-test "only the ten largest items are shown, and --verbose lists all" {
+test "every item of Docker is shown, also a tiny container beside many large images" {
+    for line in ["clean", "clean -m reclaim", "clean -m reclaim --verbose"] {
+        provide { Machine, Recorder(.Cleans), Answering, Engine(""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            docker()?
+            std.sys.write_text(CONTAINERS, "${box("b")}|exited|1kB|notes|sha256:${box("1")}\n")?
+            std.sys.write_text(IMAGES, std.text.join(["sha256:${std.text.repeat("0", 62)}${10 + i}|${i}GB|app:$i\n" for i in 1..13], ""))?
+            let r = cleaned(line, "", false)?
+            let part = r.out[r.out.find("reclaim — ") ?? 0..].clone()
+            assert part.starts_with("reclaim — 13 item(s)") && !r.out.contains("more (--verbose") && listed(part).lines().len() == 13
+            // The container is first, then the images, the largest first.
+            assert [mdoctor.text.words(l)[4].clone() for l in part.lines() if l.contains("  Docker ")] == ["notes", "app:12", "app:11", "app:10", "app:9", "app:8", "app:7", "app:6", "app:5", "app:4", "app:3", "app:2", "app:1"]
+        }
+    }
+    // Before the question whether to delete too.
     provide { Machine, Recorder(.Cleans), Answering, Engine(""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
         docker()?
-        std.sys.write_text(IMAGES, "")?
-        std.sys.write_text(CONTAINERS, std.text.join(["${std.text.repeat("0", 62)}${10 + i}|exited|${i}MB|box$i|sha256:${box("1")}\n" for i in 1..13], ""))?
-        let r = cleaned("clean -m reclaim", "", false)?
-        assert r.out.contains("reclaim — 12 item(s)") && r.out.contains("  … and 2 more (--verbose lists them all)\n") && listed(r.out).lines().len() == 10
-        assert r.out.contains("container box12 (") && r.out.contains("container box3 (") && !r.out.contains("container box2 (") && !r.out.contains("container box1 (")
-        let all = cleaned("clean -m reclaim --verbose", "", false)?
-        let last = all.out[(try std.text.rfind(all.out, "reclaim — ")).ok() ?? 0..].clone()
-        assert listed(last).lines().len() == 12 && last.contains("container box1 (") && !last.contains("more (")
+        std.sys.write_text(IMAGES, std.text.join(["sha256:${std.text.repeat("0", 62)}${10 + i}|${i}GB|app:$i\n" for i in 1..13], ""))?
+        let r = cleaned("clean -m reclaim --force", "n\n", true)?
+        assert started() == "" && r.out.contains("Docker container job (") && listed(r.out).lines().len() == 14
     }
-    // In boxes too, where the commands of folders stay in full.
-    provide { Machine, Recorder(.Cleans), Answering, Engine(""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+    // In boxes, with each kind in its place after the commands of folders.
+    provide { Machine, Recorder(.Cleans), Answering, Engine(""), std.sys.Env.Overlay(vars([("PATH", "/tools"), ("MDOCTOR_ALLOW_DOCKER_PRUNE", "true")])?) } {
         docker()?
         std.sys.write_text(CONTAINERS, "")?
-        std.sys.write_text(IMAGES, std.text.join(["sha256:${std.text.repeat("0", 62)}${10 + i}|${i}MB|app:$i\n" for i in 1..12], ""))?
+        std.sys.write_text(IMAGES, std.text.join(["sha256:${std.text.repeat("0", 62)}${10 + i}|${i}GB|app:$i\n" for i in 1..12], ""))?
         let r = cleaned_as(mdoctor.view.Paint { on: false, styled: true, width: 200 }, "clean -m dev_caches", "", true)?
-        assert r.out.contains("dev_caches: 13 item(s)") && r.out.contains(UV) && r.out.contains("… and 2 more (--verbose lists them all)") && r.out.contains(" app:11 (") && !r.out.contains(" app:1 (")
+        assert r.out.contains("dev_caches: 14 item(s)") && !r.out.contains("more (--verbose")
+        let at = [r.out.find(s) ?? 0 for s in [UV, PRUNE, "Docker volume data", " app:11 (", " app:1 ("]]
+        assert at[0] > 0 && at[0] < at[1] && at[1] < at[2] && at[2] < at[3] && at[3] < at[4]
     }
 }
 
