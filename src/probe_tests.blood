@@ -19,7 +19,7 @@ test "text needs success" {
 
 test "real commands: output, exit status, a missing program, a timeout" {
     let a = Answers.new()
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Trace.Off } {
         run([
             cmd("echo hello", 5),
             cmd("false", 5),
@@ -41,7 +41,7 @@ priv fn solo(argv: Vec<str>, secs: u64) -> Reply needs { Solo, std.sys.Signals }
 }
 
 test "one command alone: exit status, errors, a missing program, a timeout" {
-    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Test, Solo.Live } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Test, Trace.Off, Solo.Live } {
         let r = solo(["sh", "-c", "echo dropped; echo oops >&2; exit 3"], 5)?
         assert r.started && r.code == 3 && r.out == "" && r.err == "oops\n"
         assert solo(["true"], 5)?.ok()
@@ -52,13 +52,13 @@ test "one command alone: exit status, errors, a missing program, a timeout" {
 }
 
 test "more output than a pipe holds does not block a command" {
-    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Test, Solo.Live } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Test, Trace.Off, Solo.Live } {
         assert solo(["dd", "if=/dev/zero", "bs=1048576", "count=4"], 20)?.ok()
     }
 }
 
 test "a signal stops the command that is running" {
-    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live, Solo.Live } {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live, Trace.Off, Solo.Live } {
         let signals = std.sys.Signals.open([.Usr1])?
         defer std.sys.Signals.close(move signals)?
         let start = std.sys.Clock.now()
@@ -69,5 +69,65 @@ test "a signal stops the command that is running" {
         }
         assert r is .Err(.Usr1)
         assert std.sys.Clock.now() - start < 20_000_000_000
+    }
+}
+
+/// The lines written about the commands, without their durations, which must be numbers.
+priv fn notes() -> Vec<str> needs { std.sys.Stdio.CaptureControl, std.test.Asserts } fails { std.Malformed } {
+    let v: Vec<str> = []
+    for l in std.sys.Stdio.Capture.stderr_text()?.lines() {
+        let w = mdoctor.text.words(l)
+        assert w.len() > 3 && w[0] == "[DEBUG]" && w[1].starts_with("duration_ms=")
+        assert mdoctor.text.digits(w[1]["duration_ms=".len()..]) is .Some(_)
+        v.push(l["[DEBUG] ${w[1]} ".len()..].clone())
+    }
+    v
+}
+
+test "each command of a batch is noted once with its result" {
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture, Trace.On } {
+        let a = Answers.new()
+        run([cmd("echo hello", 5), cmd("false", 5), cmd("echo hello", 5), cmd("mdoctor-no-such-program", 5), cmd("sleep 5", 1), Probe { argv: ["echo", "\"é\"\n\x1b[31m"], secs: 5 }], mut a)?
+        // It has its answer already, so it doesn't run again.
+        run([cmd("false", 5)], mut a)?
+        assert notes()? == [
+            "result=exit:0 command=echo hello",
+            "result=exit:1 command=false",
+            "result=not-started command=mdoctor-no-such-program",
+            "result=timed-out command=sleep 5",
+            "result=exit:0 command=echo \"é\"??[31m",
+        ]
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "a command that runs alone is noted with its result, also when a signal stops it" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live, std.sys.Stdio.Capture, Trace.On, Solo.Live } {
+        let signals = std.sys.Signals.open([.Usr2])?
+        defer std.sys.Signals.close(move signals)?
+        assert Solo.run(cmd("true", 5), signals)?.ok()
+        assert Solo.run(cmd("false", 5), signals)?.code == 1
+        assert !Solo.run(cmd("mdoctor-no-such-program", 5), signals)?.started
+        assert Solo.run(cmd("sleep 30", 1), signals)?.timed_out
+        let r = try { Solo.run(Probe { argv: ["sh", "-c", "kill -USR2 $$PPID; sleep 30"], secs: 40 }, signals)?.ok() } catch {
+            Interrupted { .. } => true,
+            e => fail e,
+        }
+        assert r
+        assert notes()? == [
+            "result=exit:0 command=true",
+            "result=exit:1 command=false",
+            "result=not-started command=mdoctor-no-such-program",
+            "result=timed-out command=sleep 30",
+            "result=stopped command=sh -c kill -USR2 $$PPID; sleep 30",
+        ]
+    }
+}
+
+test "without --debug nothing is noted" {
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture, Trace.Off } {
+        let a = Answers.new()
+        run([cmd("false", 5)], mut a)?
+        assert std.sys.Stdio.Capture.stderr_text()? == "" && std.sys.Stdio.Capture.stdout_text()? == ""
     }
 }

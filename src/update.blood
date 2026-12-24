@@ -26,18 +26,11 @@ pub struct Version {
 
 pub fn Version.text(v: Version) -> str { "${v.major}.${v.minor}.${v.patch}" }
 
-priv fn number(s: str) -> Option<u64> {
-    for i in 0..s.len() {
-        if s.byte(i) < 48 || s.byte(i) > 57 { return .None }
-    }
-    mdoctor.text.uint(s)
-}
-
 /// `1.2.3` as a version. Anything else, such as `1.2.3-rc.1`, is none.
 pub fn version(s: str) -> Option<Version> {
     let parts = s.split(".")
     if parts.len() != 3 { return .None }
-    if number(parts[0]) is .Some(major) && number(parts[1]) is .Some(minor) && number(parts[2]) is .Some(patch) {
+    if mdoctor.text.digits(parts[0]) is .Some(major) && mdoctor.text.digits(parts[1]) is .Some(minor) && mdoctor.text.digits(parts[2]) is .Some(patch) {
         return .Some(Version { major, minor, patch })
     }
     .None
@@ -100,7 +93,7 @@ priv fn must(p: mdoctor.probe.Probe, r: mdoctor.probe.Reply, what: str) fails { 
 }
 
 /// Asks GitHub for the version of the latest release.
-pub fn latest() -> Version needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+pub fn latest() -> Version needs { std.sys.Process, mdoctor.probe.Trace } fails { std.sys.IoError, Problem } {
     let p = curl(["-fsSLI", "-o", "/dev/null", "-w", "%{url_effective}"], "$REPO/releases/latest", LOOKUP_SECS)
     let answers = mdoctor.probe.Answers.new()
     mdoctor.probe.run([p.clone()], mut answers)?
@@ -127,7 +120,7 @@ priv fn finish(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoErro
 }
 
 /// Fails unless the program at `path` runs here and says that it is version `v`.
-priv fn try_out(path: str, v: Version, signals: std.sys.SignalWatcher) needs { std.sys.Process, std.sys.Signals } fails { std.sys.IoError, mdoctor.probe.Interrupted, Problem } {
+priv fn try_out(path: str, v: Version, signals: std.sys.SignalWatcher) needs { std.sys.Process, std.sys.Signals, mdoctor.probe.Trace } fails { std.sys.IoError, mdoctor.probe.Interrupted, Problem } {
     let p = mdoctor.probe.Probe { argv: [path.clone(), "version"], secs: TRY_SECS }
     let answers = mdoctor.probe.Answers.new()
     mdoctor.probe.run([p.clone()], mut answers)?
@@ -140,7 +133,7 @@ priv fn try_out(path: str, v: Version, signals: std.sys.SignalWatcher) needs { s
 
 /// Downloads version `v` into `files`, checks it and puts it in the place of `target`, which was
 /// `before` when the update started.
-priv fn replace(v: Version, file: str, target: str, before: std.sys.Stat, files: mdoctor.safety.Scratch, signals: std.sys.SignalWatcher) needs { std.sys.Process, std.sys.Fs, std.sys.Signals, mdoctor.probe.Solo } fails { std.sys.IoError, mdoctor.probe.Interrupted, Problem } {
+priv fn replace(v: Version, file: str, target: str, before: std.sys.Stat, files: mdoctor.safety.Scratch, signals: std.sys.SignalWatcher) needs { std.sys.Process, std.sys.Fs, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Trace } fails { std.sys.IoError, mdoctor.probe.Interrupted, Problem } {
     let from = "$REPO/releases/download/v${v.text()}"
     let sums = files.path(.Checksums)
     let program = files.path(.Program)
@@ -157,7 +150,7 @@ priv fn replace(v: Version, file: str, target: str, before: std.sys.Stat, files:
 
 /// Replaces the running program with version `v` and returns its path. The downloaded files are
 /// removed on every way out, also after a signal, which `signals` must already watch.
-pub fn install(v: Version, signals: std.sys.SignalWatcher) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo } fails { std.sys.IoError, mdoctor.probe.Interrupted, Problem } {
+pub fn install(v: Version, signals: std.sys.SignalWatcher) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Trace } fails { std.sys.IoError, mdoctor.probe.Interrupted, Problem } {
     let .Some(file) = asset(std.os.target(), std.os.host_arch_raw()) else { fail Problem { why: "there is no released program for this machine, only for macOS on Apple Silicon and Linux on x86_64 and arm64" } }
     let target = running()?
     let before = std.sys.Fs.lstat(target)?
