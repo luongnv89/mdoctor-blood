@@ -140,6 +140,16 @@ test "help for an unknown command names the valid ones" {
     }
 }
 
+test "an unknown command is named as it was typed" {
+    for name in ["d'où", "\"check\"", "vérifier", "日本", "a\x1b[31mb"] {
+        for line in ["help $name", "$name --help", name.clone()] {
+            let r = said(line)?
+            assert r.status == 2 && r.out == ""
+            assert r.err == "mdoctor: unknown command '$name'. Choose from: check, clean, fix, diagnose, benchmark, update, info, list, history, version, help\n"
+        }
+    }
+}
+
 /// The page of the command called `name`, or all help when it's empty.
 priv fn page(name: str, os: mdoctor.host.Os, color: bool) -> str {
     let p = mdoctor.view.Paint { on: color }
@@ -167,7 +177,7 @@ test "options and notes are in all help and on the page of their command" {
     let notes = [
         ("check", "--json"), ("clean", "--interactive"), ("clean", "--days N"), ("update", "--check"), ("version", "--no-color"),
         ("clean", "~/.config/mdoctor/cleanup_whitelist"), ("clean", "~/.mdoctor-blood/cleanup.jsonl"),
-        ("benchmark", "MDOCTOR_BENCH_HOST"), ("benchmark", "MDOCTOR_BENCH_DIR"), ("benchmark", "256 MB"),
+        ("benchmark", "MDOCTOR_BENCH_HOST"), ("benchmark", "(default example.com)"), ("benchmark", "MDOCTOR_BENCH_DIR"), ("benchmark", "256 MB"),
     ]
     for (name, text) in notes { assert page("", .Debian, false).contains(text) && page(name, .Debian, false).contains(text) }
     assert !page("check", .Debian, false).contains("--force") && !page("info", .Debian, false).contains("cleanup_whitelist")

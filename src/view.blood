@@ -275,7 +275,9 @@ priv fn details(p: Paint, name: str, mods: Vec<mdoctor.registry.Module>) -> str 
         "clean" => .Clean,
         "fix" => .Fix,
         "benchmark" => {
-            let host = entry("MDOCTOR_BENCH_HOST", "Host to look up and fetch (default example.com)")
+            // The host that an empty setting stands for.
+            let fallback = if mdoctor.benchmark.host("") is .Ok(known) { known.clone() } else { "" }
+            let host = entry("MDOCTOR_BENCH_HOST", "Host to look up and fetch (default $fallback)")
             let dir = entry("MDOCTOR_BENCH_DIR", "Existing folder for the test files, never in /tmp (default: mdoctor's cache folder)")
             return "\n${p.bold("Benchmark settings (environment variables):")}\n$host$dir\nThe disk test writes a 256 MB file, then removes it.\n"
         },
@@ -284,7 +286,7 @@ priv fn details(p: Paint, name: str, mods: Vec<mdoctor.registry.Module>) -> str 
     for m in mdoctor.registry.of_kind(mods, kind) { list.push(rated(p, m.name, m.risk, m.about)) }
     match kind {
         .Check => "\n${p.bold("Checks:")}\n$list",
-        .Clean => "\n${p.bold("Cleanup modules:")}\n$list\nPaths in ~/.config/mdoctor/cleanup_whitelist are never deleted.\nWhat 'clean --force' did is recorded in ~/.mdoctor-blood/cleanup.jsonl.\n",
+        .Clean => "\n${p.bold("Cleanup modules:")}\n$list\nPaths in ~/.config/mdoctor/cleanup_whitelist are never deleted.\nWhat 'clean --force' did is recorded in ${mdoctor.cleanup_log.file("~")}.\n",
         .Fix => "\n${p.bold("Fix targets:")}\n$list${entry(mdoctor.fix.ALL, "Print them for ${mdoctor.registry.names(mdoctor.fix.for_all(mods))}")}\nmdoctor only prints the commands. The risk beside a target is that of running them.\n",
     }
 }
