@@ -255,10 +255,12 @@ priv fn container_rows(e: str, a: mdoctor.probe.Answers) -> Result<Vec<Row>, str
     .Ok(v)
 }
 
-/// The size of each image in both lists, by ID. An image has a row for each tag.
+/// The size of each image in both lists, by ID. An image has a row for each tag. The untagged ones come
+/// first, and the images are removed in this order: a tagged image can be the parent of an untagged
+/// one, and Docker refuses to remove a parent before its child.
 priv fn image_sizes(e: str, a: mdoctor.probe.Answers) -> Result<Map<str, Option<u64>>, str> {
     let m: Map<str, Option<u64>> = Map.new()
-    for p in [images_probe(e), untagged_probe(e)] {
+    for p in [untagged_probe(e), images_probe(e)] {
         match rows(p, a, 2, IMAGES) {
             .Err(why) => return .Err(why.clone()),
             .Ok(all) => for f in all {
@@ -507,6 +509,22 @@ pub fn why_kept(x: mdoctor.tools.Command) -> Option<str> needs { mdoctor.probe.B
         .Err(why) => .Some(why.clone()),
         .Ok(used) => if (list.any { id => used.lookup(id) == .Some(item.id.clone()) }) { .Some("a container uses it now") } else { .None },
     }
+}
+
+/// Whether Docker says in `r` that the one thing that `x` names was not there any more. Only its own
+/// line about that very thing counts, in the words of new and old versions: a missing host or socket
+/// has similar ones.
+pub fn already_gone(x: mdoctor.tools.Command, r: mdoctor.probe.Reply) -> bool {
+    let .Some(item) = x.item else { return false }
+    if !r.started || r.timed_out || r.code != 1 || x.argv.len() != 6 { return false }
+    let name = x.argv[5].clone()
+    let (new, old) = match item.kind {
+        .Container => ("No such container: $name", "No such container: $name"),
+        .Image => ("No such image: $name", "No such image: $name"),
+        .Volume => ("get $name: no such volume", "No such volume: $name"),
+        .BuildCache => return false,
+    }
+    r.err.lines().any { l => l.trim() == "Error response from daemon: $new" || l.trim() == "Error: $old" }
 }
 
 /// What is left to free in the build cache at `e`. `.None` when Docker doesn't say.

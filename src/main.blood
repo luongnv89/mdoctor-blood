@@ -581,7 +581,7 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
         }
         let r = run_command(guard, x, sizes, h, p, mut log)?
         freed += r.freed
-        if r.cleaned && x.item is .Some(item) && item.kind == .Container { let _ = gone.insert(item.id.clone()) }
+        if r.gone && x.item is .Some(item) && item.kind == .Container { let _ = gone.insert(item.id.clone()) }
         if r.signal is .Some(s) {
             say(mdoctor.view.results(p, log.counts))?
             std.sys.Stdio.eprintln("mdoctor: interrupted. Nothing more was deleted.")
@@ -614,7 +614,8 @@ priv fn why_kept(x: mdoctor.tools.Command, gone: Set<str>) -> Option<str> needs 
 /// How the run of a command ended.
 @derive(Copy)
 priv struct Ended {
-    cleaned: bool
+    /// Nothing is left of what it removes, whoever removed it.
+    gone: bool
     /// In kibibytes.
     freed: u64
     /// It asked mdoctor to stop.
@@ -635,11 +636,15 @@ priv fn run_command(guard: mdoctor.safety.Guard, x: mdoctor.tools.Command, sizes
     if x.blocked(guard) is .Some(b) {
         log.add_command(timestamp(), x.module, x.places(), x.line(), if b.gone { .Skipped } else { .Failed }, b.why)
         if !b.gone { say(mdoctor.view.command_failure(p, x, mdoctor.text.tilde(b.folder, h.home), b.why, b.step))? }
-        return Ended { cleaned: false, freed: 0, signal: .None }
+        return Ended { gone: b.gone, freed: 0, signal: .None }
     }
     progress(p, "Running ${mdoctor.view.plain(x.line())}…")
     let files = mdoctor.tools.removable(x.folders, x.parts, ALL_FILES)
     let (reply, signal) = supervised(x.probe())?
+    if signal is .None && reply is .Some(r) && mdoctor.docker.already_gone(x, r) {
+        log.add_command(timestamp(), x.module, x.places(), x.line(), .Skipped, "already gone")
+        return Ended { gone: true, freed: 0, signal }
+    }
     let freed: Option<u64> = if x.item is .Some(item) && reply is .Some(r) && r.ok() { freed_item(x, item.kind, sizes) } else { .None }
     // An item is there as a whole or not at all.
     let (before, after): (u64, u64) = if x.item is .Some(_) { (1, if freed is .Some(_) { 0 } else { 1 }) } else { (files, mdoctor.tools.removable(x.folders, x.parts, ALL_FILES)) }
@@ -647,10 +652,10 @@ priv fn run_command(guard: mdoctor.safety.Guard, x: mdoctor.tools.Command, sizes
     if problem is .Some(why) {
         log.add_command(timestamp(), x.module, x.places(), x.line(), .Failed, why)
         say(mdoctor.view.command_failure(p, x, mdoctor.text.tilde(x.place(), h.home), why, if x.item is .Some(_) { "Run the preview again to see what is left, or the command yourself to see all it says." } else { "Run the command yourself to see all it says. Part of the folder may already be gone." }))?
-        return Ended { cleaned: false, freed: 0, signal }
+        return Ended { gone: false, freed: 0, signal }
     }
     log.add_command(timestamp(), x.module, x.places(), x.line(), .Cleaned, "")
-    Ended { cleaned: true, freed: freed ?? mdoctor.clean.freed(x, sizes, measure([], [x.clone()])?), signal }
+    Ended { gone: true, freed: freed ?? mdoctor.clean.freed(x, sizes, measure([], [x.clone()])?), signal }
 }
 
 /// No limit for counting files.

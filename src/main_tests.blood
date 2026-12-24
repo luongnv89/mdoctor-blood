@@ -1006,6 +1006,15 @@ priv fn obeyed(p: mdoctor.probe.Probe) -> mdoctor.probe.Reply needs { std.sys.Fs
     if p.argv[0] == "env" { std.sys.write_text(CACHE, "0B")? } else {
         for name in p.argv.slice(5, p.argv.len()) {
             let containers = held(CONTAINERS)
+            let missing = match p.argv[3] {
+                "container" => if !(containers.any { c => c[0] == name }) { "No such container: $name" } else { "" },
+                "image" => if !(held(IMAGES).any { i => i[0] == name || i[2].split(",").contains(name) }) { "No such image: $name" } else { "" },
+                _ => if !(held(VOLUMES).any { v => v[0] == name }) { "get $name: no such volume" } else { "" },
+            }
+            if !missing.is_empty() {
+                refused = .Some(denied(missing))
+                continue
+            }
             match p.argv[3] {
                 "container" => {
                     if (containers.any { c => c[0] == name && c[1] == "running" }) { return denied("container is running") }
@@ -1098,7 +1107,7 @@ test "a forced run starts exactly the commands it showed, containers before thei
         docker()?
         let r = cleaned("clean --force", "y\n", true)?
         assert r.status == 0 && !r.npm && !r.trash
-        assert started() == "/ $UV\n/ $PRUNE\n/ $AT container rm ${box("b")}\n/ $AT container rm ${box("c")}\n/ $AT image rm sha256:${box("2")}\n/ $AT image rm old:1 old:2\n/ $AT image rm sha256:${box("5")}\n"
+        assert started() == "/ $UV\n/ $PRUNE\n/ $AT container rm ${box("b")}\n/ $AT container rm ${box("c")}\n/ $AT image rm sha256:${box("5")}\n/ $AT image rm sha256:${box("2")}\n/ $AT image rm old:1 old:2\n"
         let shown = listed(r.out).lines()
         let ran = started().lines()
         shown.sort()
@@ -1147,6 +1156,40 @@ test "a name that went to another image after the preview is not removed" {
         let r = cleaned("clean --force --yes -m reclaim", "", false)?
         assert r.status == 0 && !started().contains("old:") && held(IMAGES).any { i => i[2] == "old:2" }
         assert logged(r)?.contains("1970-01-01T00:00:00Z reclaim Docker image old:1 and 1 more tag(s) (444444444444) skipped: changed since the preview")
+    }
+}
+
+/// Something else removes all containers right before a command, and Ctrl-C comes as it ends.
+priv layer Interrupting: mdoctor.probe.Solo needs { mdoctor.probe.Solo, std.sys.Fs, std.sys.Signals.TestControl } {
+    fn run(p: mdoctor.probe.Probe, signals: std.sys.SignalWatcher) -> mdoctor.probe.Reply fails { std.sys.IoError, mdoctor.probe.Interrupted } {
+        std.sys.write_text(CONTAINERS, "")?
+        let r = mdoctor.probe.Solo.run(p, signals)?
+        std.sys.Signals.Test.inject(.Int)
+        r
+    }
+}
+
+test "what something else removed before its command ran is skipped, not failed" {
+    for (file, line, module, item, counts) in [
+        // Its image waits for it, and goes.
+        (CONTAINERS, "${box("c")}|created|0B|job|sha256:${box("2")}\n", "reclaim", "Docker container job (cccccccccccc)", "4 deleted, 0 failed, 1 skipped\n\nDeleted 4 item(s), about 737.30 MB.\n"),
+        (IMAGES, "sha256:${box("2")}|256MB|db:1\n", "reclaim", "Docker image db:1 (222222222222)", "4 deleted, 0 failed, 1 skipped\n\nDeleted 4 item(s), about 493.16 MB.\n"),
+        (VOLUMES, "data|local|1.28MB\n", "dev_caches", "Docker volume data", " deleted, 0 failed, 2 skipped\n"),
+    ] {
+        provide { Machine, Recorder(.Cleans), Answering, Engine(""), Afterwards(file, line, ""), std.sys.Env.Overlay(vars([("PATH", "/tools"), ("MDOCTOR_ALLOW_DOCKER_PRUNE", "true")])?) } {
+            docker()?
+            let r = cleaned("clean --force --yes -m $module", "", false)?
+            assert r.status == 0 && !r.out.contains("not cleaned") && r.out.contains(counts)
+            assert logged(r)?.contains("1970-01-01T00:00:00Z $module $item skipped: already gone")
+            if module == "reclaim" { assert [i[2].clone() for i in held(IMAGES)] == ["web:1"] && held(CONTAINERS).len() == 1 }
+        }
+    }
+    // With a signal it stays a failure, and nothing more runs.
+    provide { Machine, Recorder(.Cleans), Answering, Engine(""), Interrupting, std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        docker()?
+        let r = cleaned("clean --force --yes -m reclaim", "", false)?
+        assert r.status == 130 && started() == "/ $AT container rm ${box("b")}\n"
+        assert logged(r)?.contains("1970-01-01T00:00:00Z reclaim Docker container db (bbbbbbbbbbbb) failed: the command failed: Error response from daemon: No such container: ${box("b")}")
     }
 }
 

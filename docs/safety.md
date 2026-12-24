@@ -82,7 +82,7 @@ mdoctor doesn't know a folder that you set only in a settings file of the tool, 
 | `dev_caches` | Each image that no container uses at all. When the cleanup also covers `reclaim`, that lists the images | `image rm ID` |
 | `dev_caches` | Each volume that no container uses, only with `MDOCTOR_ALLOW_DOCKER_PRUNE=true` | `volume rm NAME` |
 
-The preview shows each thing with its size and its command, also without `--verbose`: containers first, then the build cache, volumes and images, the largest of each kind first.
+The preview shows each thing with its size and its command, also without `--verbose`. In each module, containers come first, then the build cache, volumes and images, the largest of each kind first. A full preview shows `dev_caches` before `reclaim`.
 
 - **What stays:** every container that is running, paused, restarting or in any other state, and its image. Volumes stay without the variable, and a volume whose driver isn't `local` stays also with it, because its data can be on another machine.
 - **Only what you saw goes.** Each command names one thing. After you confirm, mdoctor asks Docker again, and leaves out what changed. The build cache is the exception: it goes as a whole, as it is at that moment.
