@@ -806,7 +806,7 @@ test "a tool cleans its own cache: shown first, then run once in /" {
     provide { Machine, Recorder(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
         install(["uv"])?
         let r = cleaned("clean --force -m dev_caches", "y\n", true)?
-        assert r.status == 0 && r.err.ends_with("\nRunning $UV...\n") && started() == "/ $UV\n" && !std.sys.Fs.exists(UV_FILE)? && !r.npm
+        assert r.status == 0 && r.err.ends_with("\nLooking again before anything is deleted...\nRunning $UV...\n") && started() == "/ $UV\n" && !std.sys.Fs.exists(UV_FILE)? && !r.npm
         assert r.out.contains("Delete these 2 item(s) for good? [y/N]") && r.out.contains("  dev_caches     2 deleted, 0 failed, 0 skipped\n")
         assert logged(r)? == ["1970-01-01T00:00:00Z dev_caches /home/ada/.cache/uv cleaned: ", "1970-01-01T00:00:00Z dev_caches $CACHED deleted: "]
         assert std.json.decode<mdoctor.cleanup_log.Entry>(r.log.lines()[0])?.command == UV
@@ -1282,8 +1282,8 @@ test "all images stay while a container mounts one by its name, and the rest goe
             // The name could have been that of another image when the container was made.
             change(CONTAINERS, "|web|${img("1")}", "|web|${img("1")}|old:1")?
             let r = cleaned(line, "", false)?
-            assert r.status == 0 && started() == removed && held(IMAGES).len() == 4 && !r.out.contains("Docker image")
-            assert mdoctor.text.count_with(r.out, "  Docker — container web mounts an image as 'old:1', and Docker doesn't say which image that is") == 1
+            assert r.status == 0 && started() == removed && held(IMAGES).len() == 4 && !r.out.contains("Docker image ")
+            assert mdoctor.text.count_with(r.out, "  Docker images — container web mounts an image as 'old:1', and Docker doesn't say which image that is") == 1
         }
     }
 }
@@ -1301,8 +1301,8 @@ test "all images stay while a container has the image mount of another one, whic
                 if tags == "data:1" { assert image_gone(img("7"), false)?.ok() && !(held(IMAGES).any { i => i[0] == img("7") }) }
                 std.sys.write_text(IMAGES, images)?
                 let r = cleaned(line, "", false)?
-                assert r.status == 0 && held(IMAGES).len() == 5 && !started().contains(" image rm ") && !r.out.contains("Docker image")
-                assert mdoctor.text.count_with(r.out, "  Docker — $why") == 1
+                assert r.status == 0 && held(IMAGES).len() == 5 && !started().contains(" image rm ") && !r.out.contains("Docker image ")
+                assert mdoctor.text.count_with(r.out, "  Docker images — $why") == 1
                 // The rest goes.
                 let forced = line.contains("--force")
                 assert (held(CONTAINERS).any { c => c[3] == "db" }) == (!forced || line.ends_with("dev_caches")) && started().contains(PRUNE) == (forced && !line.ends_with("reclaim"))
@@ -2051,6 +2051,19 @@ test "a path to delete is shown in full, over several lines when it has to be" {
             let out = mdoctor.view.targets(p, "caches", [mdoctor.clean.Target { module: "caches", path: name.clone() }], Map.new(), "/home/ada", false)
             assert squeezed(out.replace("|", "")).contains(squeezed(mdoctor.text.tilde(name, "/home/ada")))
         }
+    }
+}
+
+test "an item of Docker is described in lines that break between words" {
+    let label = "Docker image without a name (888888888888)"
+    let long = "Docker image ${std.text.repeat("x", 90)}:1 (777777777777)"
+    let list = [mdoctor.tools.Command { module: "reclaim", argv: ["docker", "image", "rm", "8"], what: "", folders: [], filled: [], item: .Some(mdoctor.tools.Item { kind: .Image, id: "8", label: name.clone(), shared: name == label }) } for name in [label.clone(), long.clone()]]
+    for width in [20u64, 40, 80] {
+        let out = mdoctor.view.commands(drawn(width), "reclaim", list, Map.new(), "/home/ada")
+        for l in out.lines() { assert mdoctor.layout.width(l) <= width }
+        // A name that is longer than a line is still shown in full.
+        for name in [label.clone(), long.clone()] { assert squeezed(out).contains(squeezed(name)) }
+        if width == 80 { assert out.contains(" $label, which other images ") && out.contains("│             here are built on ") }
     }
 }
 

@@ -21,6 +21,21 @@ pub struct Gap {
     pub why: str
 }
 
+/// What the reason is about, for the reader: all of Docker, or only a part such as "Docker images".
+pub fn Gap.subject(g: Gap) -> str {
+    let names = [k.plural() for k in EVERYTHING if g.kinds.contains(k)]
+    if names.len() == EVERYTHING.len() { "Docker" } else { "Docker ${std.text.join(names, " and ")}" }
+}
+
+priv fn Kind.plural(k: Kind) -> str {
+    match k {
+        .Container => "containers",
+        .Image => "images",
+        .BuildCache => "build cache",
+        .Volume => "volumes",
+    }
+}
+
 /// A container that doesn't run. `kb` is `.None` when Docker gave no size, here and below.
 pub struct Container {
     pub id: str

@@ -323,7 +323,7 @@ priv fn docker_items(module: str, c: Context, mut p: Plan) {
         let own = !c.reclaim || !(g.kinds.any { k => k == .Container || k == .Image })
         if (module == "dev_caches") != own { continue }
         p.gaps.push(g.clone())
-        if c.docker.missing { p.absent = .Some(g.why.clone()) } else { p.leave("Docker", g.why) }
+        if c.docker.missing { p.absent = .Some(g.why.clone()) } else { p.leave(g.subject(), g.why) }
     }
     if module != "dev_caches" { return }
     for v in c.docker.volumes {

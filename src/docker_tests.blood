@@ -122,6 +122,15 @@ priv fn shown(f: Found, module: str, reclaim: bool) -> Vec<str> { ["${if x.1 is 
 /// The reasons in `f`, with the number of kinds that each is about.
 priv fn reasons(f: Found) -> Vec<str> { ["${g.kinds.len()} ${g.why}" for g in f.gaps] }
 
+test "a reason names the part of Docker that it is about" {
+    let cases: Vec<(Vec<Kind>, str)> = [
+        ([.Container, .Image, .BuildCache, .Volume], "Docker"), ([.Container, .Image], "Docker containers and images"), ([.Image], "Docker images"),
+        ([.BuildCache], "Docker build cache"), ([.Volume], "Docker volumes"),
+    ]
+    for (kinds, want) in cases { assert Gap { kinds: kinds.clone(), why: "w" }.subject() == want }
+    assert nothing("w").gaps[0].subject() == "Docker"
+}
+
 test "only what no running container uses is offered, each by its ID" {
     let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(docker())) } { looked(ALL, HOME)?.0 }
     assert f.gaps.is_empty() && !f.missing
@@ -362,7 +371,7 @@ test "an image goes only if Docker says right before that nothing uses it" {
         let users = "$Q_USERS${box("a")} ${box("b")} ${box("c")} ${box("d")}"
         let (free, asked) = provide { std.sys.MemFs, Canned(answers(with_nine(tags))) } { kept(c) }
         assert free is .None && asked == "$Q_EVERY\n$every\n$Q_ALL\n$users\n"
-        // A container of any state that mounts it, by its ID or the start of it.
+        // A container of any state that mounts it, by its full ID, with or without `sha256:`.
         for (who, source) in [("a", image("9")), ("b", box("9")), ("c", box("9")), ("d", image("9"))] {
             let d = Docker { mounts: [(who.clone(), source.clone())], ..with_nine(tags) }
             assert provide { std.sys.MemFs, Canned(answers(d)) } { kept(c) }.0 == .Some("a container uses it now")

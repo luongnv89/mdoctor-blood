@@ -561,6 +561,7 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
             }
         }
         // The user may have taken a while to answer: look again, and delete only what is in both plans.
+        progress(p, "Looking again before anything is deleted…")
         let again = plan_now(chosen, a, h, guard)?
         for s in mdoctor.clean.dropped(targets, again) { plan.skipped.push(s.clone()) }
         targets = mdoctor.clean.in_both(targets, again.targets)

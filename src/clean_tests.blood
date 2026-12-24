@@ -574,7 +574,7 @@ test "a reason about Docker is given once, by the module that it is about" {
     provide { std.sys.MemFs } {
         let cases: Vec<(str, Vec<mdoctor.docker.Gap>, str)> = [
             ("reclaim", [all.clone()], "reclaim Docker: down"), ("dev_caches", [all.clone()], "dev_caches Docker: down"), ("dev_caches reclaim", [all.clone()], "reclaim Docker: down"),
-            ("dev_caches reclaim", [images.clone(), cache.clone()], "dev_caches Docker: no cache;reclaim Docker: no images"), ("dev_caches", [images.clone(), cache.clone()], "dev_caches Docker: no images;dev_caches Docker: no cache"),
+            ("dev_caches reclaim", [images.clone(), cache.clone()], "dev_caches Docker build cache: no cache;reclaim Docker images: no images"), ("dev_caches", [images.clone(), cache.clone()], "dev_caches Docker images: no images;dev_caches Docker build cache: no cache"),
             ("trash", [all.clone()], ""),
         ]
         for (names, gaps, want) in cases {
