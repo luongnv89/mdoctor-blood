@@ -126,6 +126,7 @@ priv fn hint(label: str) -> str {
 
 pub fn storage(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section needs { std.sys.Fs } {
     let s = mdoctor.report.Section.new("storage", "Storage Hogs Analysis")
+    s.wrote("  └─ ")
     let found: Vec<Size> = []
     for d in trees(h) {
         let rows: Vec<Size> = []

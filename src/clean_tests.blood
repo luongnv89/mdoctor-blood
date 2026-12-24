@@ -80,7 +80,7 @@ test "logs: only old files, and crash reports keep their own limit" {
 
 /// The lines of `p` that only list a file, without their heading.
 priv fn listed(p: Plan) -> Vec<str> {
-    let v = [n.text.clone() for n in p.notes]
+    let v = [n.text(LISTED_ONLY) for n in p.notes]
     v.sort()
     v
 }

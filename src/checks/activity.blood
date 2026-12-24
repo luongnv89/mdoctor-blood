@@ -51,11 +51,13 @@ pub fn network(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report
     let dns = a.get(NSLOOKUP)
     if dns.timed_out {
         s.warn("DNS resolution timed out")
+        s.wrote("DNS resolution timed out — ")
         s.advise("DNS resolution timed out — check resolver and network configuration.")
     } else if !dns.started {
         s.info("Skipping DNS timing probe: nslookup not found.")
     } else if !dns.ok() {
         s.warn("DNS resolution failed")
+        s.wrote("DNS resolution failed — ")
         s.advise("DNS resolution failed — check resolver and network configuration.")
     } else if dns.ms > 500 {
         s.warn("DNS resolution: ${dns.ms}ms (slow, >500ms)")
@@ -147,10 +149,10 @@ pub fn performance(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.re
     let mine = own(a.text(PS_ZOMBIES), h.pid)
     let cpu = top_rows(a.text(ps_cpu(h)), 5, mine)
     if !cpu.is_empty() { s.info("Top CPU processes:") }
-    for r in cpu { s.info("  PID ${r.pid}: ${r.value}% — ${r.name}") }
+    for r in cpu { process(mut s, "  PID ${r.pid}: ${r.value}% — ", r.name) }
     let mem = top_rows(a.text(ps_mem(h)), 5, mine)
     if !mem.is_empty() { s.info("Top memory processes:") }
-    for r in mem { s.info("  PID ${r.pid}: ${mdoctor.text.size(mdoctor.text.uint(r.value) ?? 0)} — ${r.name}") }
+    for r in mem { process(mut s, "  PID ${r.pid}: ${mdoctor.text.size(mdoctor.text.uint(r.value) ?? 0)} — ", r.name) }
     zombies(mut s, a.text(PS_ZOMBIES), mine)
     let load = loads(h, a)
     let cores = mdoctor.text.uint(a.text(if h.mac() { "sysctl -n hw.logicalcpu" } else { "nproc" }))
@@ -166,6 +168,12 @@ pub fn performance(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.re
         s.warn("Load average: could not determine")
     }
     s
+}
+
+/// Shows a process: what mdoctor says about it, then its name.
+priv fn process(mut s: mdoctor.report.Section, about: str, name: str) {
+    s.wrote(about)
+    s.info("$about$name")
 }
 
 priv fn pressure_mac(mut s: mdoctor.report.Section, a: mdoctor.probe.Answers) {
@@ -206,12 +214,12 @@ priv fn pressure_linux(mut s: mdoctor.report.Section, a: mdoctor.probe.Answers) 
 }
 
 priv fn zombies(mut s: mdoctor.report.Section, ps: str, skip: Vec<str>) {
-    let dead: Vec<str> = []
+    let dead: Vec<(str, str)> = []
     let parents: Vec<str> = []
     for l in ps.lines() {
         let w = mdoctor.text.words(l)
         if w.len() < 4 || !w[2].starts_with("Z") || skip.contains(w[0]) { continue }
-        dead.push("  PID ${w[0]} → parent ${w[1]} — ${w[3]}")
+        dead.push(("  PID ${w[0]} → parent ${w[1]} — ", w[3].clone()))
         if !parents.contains(w[1]) { parents.push(w[1].clone()) }
     }
     if dead.is_empty() {
@@ -219,6 +227,6 @@ priv fn zombies(mut s: mdoctor.report.Section, ps: str, skip: Vec<str>) {
         return
     }
     s.warn("Zombie processes: ${dead.len()}")
-    for d in dead { s.info(d) }
+    for d in dead { process(mut s, d.0, d.1) }
     s.advise("Found ${dead.len()} zombie process(es). Restart their parent process(es) to clean up: PID ${std.text.join(parents, ", ")}")
 }

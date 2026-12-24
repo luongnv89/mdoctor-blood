@@ -215,7 +215,9 @@ priv fn diagnose_processes(mut d: Diagnosis, h: mdoctor.host.Host, a: mdoctor.pr
     let busy = false
     let unread = false
     for x in rows {
-        let line = "  PID ${x.pid}: ${x.value}% — ${x.name}"
+        let about = "  PID ${x.pid}: ${x.value}% — "
+        let line = "$about${x.name}"
+        d.sections[d.sections.len() - 1].wrote(about)
         let .Some(hundredths) = decimal(x.value) else {
             unread = true
             d.info(line)

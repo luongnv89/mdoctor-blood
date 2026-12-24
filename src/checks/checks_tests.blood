@@ -72,6 +72,24 @@ test "Bluetooth lists connected devices only" {
     assert !s.has(.Info, "Old Mouse")
 }
 
+/// The shares that the meters of `s` show.
+priv fn shares(s: mdoctor.report.Section) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for f in s.findings {
+        if f.percent is .Some(p) { v.push(p) }
+    }
+    v
+}
+
+test "memory and the root disk have a meter" {
+    let a = mdoctor.probe.Answers.new()
+    a.say("cat /proc/meminfo", MEMINFO)
+    a.say("df -Pk /", df_row(84))
+    assert shares(system(debian(), a)) == [50] && shares(disk(debian(), a)) == [84]
+    a.say("cat /proc/meminfo", MEMINFO.replace("16000000", "0").replace("8000000", "0"))
+    assert shares(system(debian(), a)).is_empty()
+}
+
 test "disk thresholds" {
     for c in [(79u64, mdoctor.report.Level.Ok), (80u64, mdoctor.report.Level.Warn), (89u64, mdoctor.report.Level.Warn), (90u64, mdoctor.report.Level.Fail)] {
         let a = mdoctor.probe.Answers.new()

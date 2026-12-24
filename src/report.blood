@@ -21,6 +21,8 @@ pub fn Level.name(l: Level) -> str {
 pub struct Finding {
     pub level: Level
     pub text: str
+    /// The share in use, for a meter.
+    pub percent: Option<u64> = .None
 }
 
 /// One module's findings and the steps it suggests.
@@ -29,10 +31,13 @@ pub struct Section {
     pub title: str
     pub findings: Vec<Finding>
     pub actions: Vec<str>
+    /// How texts begin that mdoctor wrote with characters beyond ASCII. What follows may be a name
+    /// from the machine, which must be shown as it is.
+    pub own: Vec<str>
 }
 
 pub fn Section.new(module: str, title: str) -> Section {
-    Section { module: module.clone(), title: title.clone(), findings: [], actions: [] }
+    Section { module: module.clone(), title: title.clone(), findings: [], actions: [], own: [] }
 }
 
 pub fn Section.ok(mut s: Section, text: str) { s.findings.push(Finding { level: .Ok, text: text.clone() }) }
@@ -42,6 +47,12 @@ pub fn Section.info(mut s: Section, text: str) { s.findings.push(Finding { level
 pub fn Section.warn(mut s: Section, text: str) { s.findings.push(Finding { level: .Warn, text: text.clone() }) }
 
 pub fn Section.fail(mut s: Section, text: str) { s.findings.push(Finding { level: .Fail, text: text.clone() }) }
+
+/// Gives the last finding a meter.
+pub fn Section.meter(mut s: Section, percent: Option<u64>) { s.findings[s.findings.len() - 1].percent = percent }
+
+/// Says that mdoctor wrote the characters beyond ASCII in the texts that begin with `start`.
+pub fn Section.wrote(mut s: Section, start: str) { s.own.push(start.clone()) }
 
 /// Suggests a next step.
 pub fn Section.advise(mut s: Section, text: str) { s.actions.push(text.clone()) }

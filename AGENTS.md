@@ -23,7 +23,8 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 | `src/benchmark.blood` | The speed tests |
 | `src/update.blood` | Replaces the program with the latest release |
 | `src/safety.blood` | Decides whether a path may be deleted, and deletes it |
-| `src/view.blood` | Text and JSON output |
+| `src/view.blood` | Text and JSON output: the plain text for pipes and the styled one for terminals |
+| `src/layout.blood` | Boxes, tables, meters and line breaks of the styled output |
 | `install.sh`, `uninstall.sh` | Install the latest release, and remove it |
 | `.github/workflows/release.yml` | Builds, checks and publishes a release |
 

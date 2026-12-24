@@ -54,6 +54,7 @@ pub fn system(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.
     if total is .Some(all) && used is .Some(u) {
         let free = if u > all { 0 } else { all - u }
         s.info("Memory total: ${mdoctor.text.size(all)}, used: ${mdoctor.text.size(u)}, free: ${mdoctor.text.size(free)}")
+        s.meter(percent(u, all))
     } else {
         s.warn("Memory usage: could not determine")
     }
@@ -104,6 +105,7 @@ pub fn disk(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Se
         return s
     }
     s.info("Root filesystem usage: $used%")
+    s.meter(.Some(used))
     if mdoctor.text.uint(w[1]) is .Some(size) && mdoctor.text.uint(w[3]) is .Some(free) { s.info("${mdoctor.text.size(free)} free of ${mdoctor.text.size(size)}") }
     if used >= 90 {
         s.fail("Disk is almost full (>= 90%).")
@@ -155,6 +157,7 @@ priv fn updates_mac(mut s: mdoctor.report.Section, a: mdoctor.probe.Answers) {
     if spotlight.contains("Indexing disabled") { s.info("Spotlight: indexing disabled") }
     let r = a.get(SOFTWAREUPDATE)
     if r.timed_out {
+        s.wrote("softwareupdate -l timed out — ")
         s.info("softwareupdate -l timed out — update status unknown.")
         return
     }
