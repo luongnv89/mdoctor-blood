@@ -30,7 +30,7 @@ xychart-beta
 
 Left out: storage and network (not like for like) and updates (2 pairs). The bluetooth ranges overlap, so no difference is claimed for it.
 
-In the two-colour bar charts below, the orange bar is drawn on top of the blue one. Both start at zero, so they are not added together, and blood is the shorter bar in every row. Exact values are in the tables.
+In the two-colour bar charts below, the red bar is drawn on top of the blue one. Both start at zero, so they are not added together, and blood is the shorter bar in every row. Exact values are in the tables.
 
 ## Startup (`version`)
 
@@ -39,9 +39,9 @@ In the two-colour bar charts below, the orange bar is drawn on top of the blue o
 | version | 20 | 46.9 ms (44.2 ms–57.3 ms) | 3.3 ms (2.8 ms–3.8 ms) | 14.00 | apart | 39.1 ms / 2.3 ms |
 
 ```mermaid
-%%{init: {"xyChart": {"width": 860, "height": 360}, "themeVariables": {"xyChart": {"plotColorPalette": "#257de0, #f47230"}}}}%%
+%%{init: {"xyChart": {"width": 860, "height": 360}, "themeVariables": {"xyChart": {"plotColorPalette": "#257de0, #dc2430"}}}}%%
 xychart-beta
-    title "Startup, wall time of each pair (blue: bash, orange: blood)"
+    title "Startup, wall time of each pair (blue: bash, red: blood)"
     x-axis "pair" [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     y-axis "milliseconds" 0 --> 60
     line [48.4, 47.1, 55.5, 50.5, 49.9, 46.7, 45.5, 50.9, 54.2, 57.3, 51.7, 49.5, 46.3, 45.4, 46.1, 44.3, 45.4, 45.6, 44.8, 44.2]
@@ -76,9 +76,9 @@ xychart-beta
 \* Not like for like. With 2 pairs (updates) or 1 pair (storage) there is too little data to call a difference real.
 
 ```mermaid
-%%{init: {"xyChart": {"width": 860, "height": 490, "chartOrientation": "horizontal", "xAxis": {"labelPadding": 12}}, "themeVariables": {"xyChart": {"plotColorPalette": "#257de0, #f47230"}}}}%%
+%%{init: {"xyChart": {"width": 860, "height": 490, "chartOrientation": "horizontal", "xAxis": {"labelPadding": 12}}, "themeVariables": {"xyChart": {"plotColorPalette": "#257de0, #dc2430"}}}}%%
 xychart-beta
-    title "Short checks, median wall time (blue: bash, orange: blood)"
+    title "Short checks, median wall time (blue: bash, red: blood)"
     x-axis ["containers", "network *", "security", "bluetooth", "battery", "devtools", "performance", "startup", "hardware", "apps", "git_config", "usb", "system", "shell", "disk"]
     y-axis "milliseconds" 0 --> 540
     bar [506, 383.3, 351.2, 252.4, 240, 229, 225.1, 209.1, 206.5, 160.7, 151.5, 149.3, 125.7, 92.5, 78.7]
@@ -88,9 +88,9 @@ xychart-beta
 \* Not like for like: bash does extra work in network. The bluetooth ranges overlap.
 
 ```mermaid
-%%{init: {"xyChart": {"width": 860, "height": 215, "chartOrientation": "horizontal", "xAxis": {"labelPadding": 12}}, "themeVariables": {"xyChart": {"plotColorPalette": "#257de0, #f47230"}}}}%%
+%%{init: {"xyChart": {"width": 860, "height": 215, "chartOrientation": "horizontal", "xAxis": {"labelPadding": 12}}, "themeVariables": {"xyChart": {"plotColorPalette": "#257de0, #dc2430"}}}}%%
 xychart-beta
-    title "Checks that wait on other tools, median wall time (blue: bash, orange: blood)"
+    title "Checks that wait on other tools, median wall time (blue: bash, red: blood)"
     x-axis ["homebrew", "node", "python"]
     y-axis "seconds" 0 --> 9.4
     bar [8.71, 5.95, 1.39]
@@ -116,9 +116,9 @@ Updates (about 20 s in both) and storage (one pair) are left out.
 \* Not like for like. With 2 pairs, xcode and dev_caches are indicative only. The xcode gap is explained by a timeout.
 
 ```mermaid
-%%{init: {"xyChart": {"width": 860, "height": 256, "chartOrientation": "horizontal", "xAxis": {"labelPadding": 12}}, "themeVariables": {"xyChart": {"plotColorPalette": "#257de0, #f47230"}}}}%%
+%%{init: {"xyChart": {"width": 860, "height": 256, "chartOrientation": "horizontal", "xAxis": {"labelPadding": 12}}, "themeVariables": {"xyChart": {"plotColorPalette": "#257de0, #dc2430"}}}}%%
 xychart-beta
-    title "Clean previews, median wall time (blue: bash, orange: blood)"
+    title "Clean previews, median wall time (blue: bash, red: blood)"
     x-axis ["browser", "logs", "crash_reports", "trash", "ios_backups", "downloads"]
     y-axis "milliseconds" 0 --> 235
     bar [220.3, 179.2, 156.3, 125.2, 114.6, 96.1]
