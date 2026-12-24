@@ -1,9 +1,9 @@
 #!/bin/sh
-# Tests install.sh and uninstall.sh with a made-up release, in a temporary home folder and without
+# Tests install.sh, uninstall.sh and 'mdoctor update' with a made-up release, in a temporary home folder and without
 # the network.
 #
 #   sh tests/install_test.sh             # with a stand-in for the program
-#   sh tests/install_test.sh ./mdoctor   # also installs and removes this real program
+#   sh tests/install_test.sh ./mdoctor   # also installs, updates and removes this real program
 
 set -eu
 
@@ -31,7 +31,11 @@ done
 printf '%s\n' "$1" >>"$RELEASE/requests"
 [ ! -f "$RELEASE/offline" ] || exit 6
 # As if someone pressed Ctrl-C or closed the terminal during a download.
-if [ -f "$RELEASE/signal" ] && [ -n "$out" ] && [ "$out" != /dev/null ]; then kill -s "$(cat "$RELEASE/signal")" "$PPID"; fi
+if [ -f "$RELEASE/signal" ] && [ -n "$out" ] && [ "$out" != /dev/null ]; then
+    kill -s "$(cat "$RELEASE/signal")" "$PPID"
+    # Ctrl-C also ends curl.
+    [ ! -f "$RELEASE/both" ] || exit 130
+fi
 case $1 in
     */releases/latest)
         if [ -f "$RELEASE/tag" ]; then printf '%s/tag/%s' "${1%/latest}" "$(cat "$RELEASE/tag")"; else printf '%s' "${1%/latest}"; fi
@@ -165,23 +169,28 @@ bad_release() {
     refused 1
 }
 
+# Makes the checksum of the release file $2 bad in the way $1 says, and sets $why to the complaint.
+spoil() {
+    list=$RELEASE/files/SHA256SUMS
+    good=$(grep " $2\$" "$list")
+    why="no usable checksum"
+    case $1 in
+        wrong)
+            printf '%064d  %s\n' 0 "$2" >"$list"
+            why="checksum of $2 is wrong"
+            ;;
+        missing) : >"$list" ;;
+        double) printf '%s\n%s\n' "$good" "$good" >"$list" ;;
+        "not hexadecimal") printf '%sx  %s\n' "${good%%  *}" "$2" >"$list" ;;
+        "for another file") printf '%s.old\n' "$good" >"$list" ;;
+    esac
+}
+
 for bad in wrong missing double "not hexadecimal" "for another file"; do
     start "refuses a checksum that is $bad"
     run install.sh
     release 1.3.0
-    list=$RELEASE/files/SHA256SUMS
-    good=$(grep x86_64 "$list")
-    why="no usable checksum"
-    case $bad in
-        wrong)
-            printf '%064d  mdoctor-linux-x86_64\n' 0 >"$list"
-            why="checksum of mdoctor-linux-x86_64 is wrong"
-            ;;
-        missing) : >"$list" ;;
-        double) printf '%s\n%s\n' "$good" "$good" >"$list" ;;
-        "not hexadecimal") printf '%s\n' "${good%  *}x  mdoctor-linux-x86_64" >"$list" ;;
-        "for another file") printf '%s.old\n' "$good" >"$list" ;;
-    esac
+    spoil "$bad" mdoctor-linux-x86_64
     run install.sh
     says "$why"
     bad_release
@@ -339,6 +348,150 @@ if [ -n "$real" ]; then
     run uninstall.sh
     ok
     [ ! -e "$bin/mdoctor" ] || fail "does not remove the program"
+
+    version=$("$real" version | cut -d ' ' -f 2)
+    # The real program looks at the real machine.
+    case "$(/usr/bin/uname -s) $(/usr/bin/uname -m)" in
+        Darwin*) asset=mdoctor-macos-arm64 ;;
+        *x86_64) asset=mdoctor-linux-x86_64 ;;
+        *) asset=mdoctor-linux-arm64 ;;
+    esac
+
+    # Starts test $1 with the real program installed and version $2 released.
+    start_update() {
+        start "$1"
+        mkdir -p "$bin"
+        cp "$real" "$bin/mdoctor"
+        release "$2"
+        before=$(tree)
+    }
+
+    # Runs the installed program with the other arguments, like run.
+    update() {
+        status=0
+        "$bin/mdoctor" update "$@" >"$work/out" 2>&1 </dev/null || status=$?
+    }
+
+    start_update "update --check only says that there is a newer release" 99.0.0
+    update --check
+    ok
+    says "mdoctor 99.0.0 is available. This is $version."
+    same "$before"
+    [ "$(cat "$RELEASE/requests")" = https://github.com/luongnv89/mdoctor-blood/releases/latest ] || fail "asks for more than the version"
+
+    start_update "update installs the latest release" 99.0.0
+    chmod 700 "$bin/mdoctor"
+    update
+    ok
+    says "Updated $bin/mdoctor from mdoctor $version to 99.0.0."
+    prints "$bin/mdoctor" "mdoctor 99.0.0 (Blood)"
+    cmp -s "$RELEASE/files/$asset" "$bin/mdoctor" || fail "installs a different file"
+    [ "$(ls -A "$bin")" = mdoctor ] || fail "leaves something else in the folder"
+    case $(ls -l "$bin/mdoctor") in -rwx------*) ;; *) fail "changes the permissions" ;; esac
+
+    start_update "update through a link replaces the program, not the link" 99.0.0
+    mkdir "$HOME/tools"
+    mv "$bin/mdoctor" "$HOME/tools/blood"
+    ln -s "$HOME/tools/blood" "$bin/mdoctor"
+    update
+    ok
+    [ -L "$bin/mdoctor" ] || fail "replaces the link"
+    prints "$HOME/tools/blood" "mdoctor 99.0.0 (Blood)"
+
+    for latest in "$version" 0.0.0; do
+        start_update "update has nothing to do when the latest release is $latest" "$latest"
+        for option in "" --check; do
+            # shellcheck disable=SC2086 # no argument when it is empty
+            update $option
+            ok
+            if [ "$latest" = "$version" ]; then says "mdoctor $version is up to date."; else says "mdoctor $version is newer than the latest release, 0.0.0."; fi
+        done
+        same "$before"
+        if grep -q /download/ "$RELEASE/requests"; then fail "downloads something"; fi
+    done
+
+    for bad in wrong missing double "not hexadecimal" "for another file"; do
+        start_update "update refuses a checksum that is $bad" 99.0.0
+        spoil "$bad" "$asset"
+        update
+        refused 1
+        says "$why"
+        same "$before"
+    done
+
+    start_update "update refuses a release without a checksum list or a program" 99.0.0
+    rm "$RELEASE/files/$asset"
+    update
+    refused 1
+    says "could not download"
+    rm "$RELEASE/files/SHA256SUMS"
+    update
+    refused 1
+    says "could not download"
+    same "$before"
+
+    start_update "update refuses a program that does not run here or is another version" 99.0.0
+    program 98.0.0 "$RELEASE/files/$asset"
+    sums
+    update
+    refused 1
+    says "says it is 'mdoctor 98.0.0 (Blood)', not 99.0.0"
+    printf '#!/bin/sh\nexit 1\n' >"$RELEASE/files/$asset"
+    sums
+    update
+    refused 1
+    says "does not run on this machine"
+    same "$before"
+
+    start_update "update says when it can't find out the latest release" 99.0.0
+    for option in "" --check; do
+        : >"$RELEASE/offline"
+        # shellcheck disable=SC2086 # no argument when it is empty
+        update $option
+        refused 1
+        says "could not reach https://github.com/"
+        rm "$RELEASE/offline"
+        echo v99.0.0-rc.1 >"$RELEASE/tag"
+        # shellcheck disable=SC2086
+        update $option
+        refused 1
+        says "'v99.0.0-rc.1', which is not a version"
+        rm "$RELEASE/tag"
+        # shellcheck disable=SC2086
+        update $option
+        refused 1
+        says "no release yet"
+        echo v99.0.0 >"$RELEASE/tag"
+    done
+    same "$before"
+
+    # Nothing is unwritable for root.
+    if [ "$(id -u)" != 0 ]; then
+        start_update "update says when it can't write to the folder" 99.0.0
+        chmod 500 "$bin"
+        update
+        chmod 700 "$bin"
+        refused 1
+        says "can't write to $bin"
+        same "$before"
+    fi
+
+    for signal in HUP INT TERM; do
+        start_update "$signal during an update leaves the installed version" 99.0.0
+        echo "$signal" >"$RELEASE/signal"
+        update
+        says "interrupted"
+        same "$before"
+        case $signal in HUP) refused 129 ;; INT) refused 130 ;; TERM) refused 143 ;; esac
+    done
+
+    start_update "Ctrl-C during an update is not reported as a failed download" 99.0.0
+    echo INT >"$RELEASE/signal"
+    : >"$RELEASE/both"
+    update
+    refused 130
+    says "interrupted"
+    same "$before"
 fi
 
 if [ "$failed" != 0 ]; then
