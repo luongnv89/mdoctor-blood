@@ -228,7 +228,7 @@ A command of a tool follows the same rules, in [`src/tools.blood`](src/tools.blo
 - None needs `sudo`. One that does would have to say so, and would fail instead of asking for a password.
 - If it fails, takes more than 10 minutes or removes nothing, that is a failure.
 
-Docker's containers, images, build cache and volumes are in no folder of yours, so other checks take the place of the whitelist. mdoctor offers only what no running container uses, names each thing in a command of its own, keeps Docker from removing more than that, and never forces it. It talks only to a Docker on this machine. [What goes and what stays](docs/safety.md#docker).
+Docker's containers, images, build cache and volumes are in no folder of yours, so other checks take the place of the whitelist. mdoctor offers only what no running container uses, which can include the base of an image in use. It names each thing in a command of its own, keeps Docker from removing more than that, and never forces it. It talks only to a Docker on this machine. [What goes and what stays](docs/safety.md#docker).
 
 The [safety guide](docs/safety.md#caches-that-their-own-tool-cleans) lists the commands, and why npm, pnpm, conda and others have none here.
 

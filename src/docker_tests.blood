@@ -18,7 +18,7 @@ priv const Q_VOLUMES: str = "$PREFIX volume ls --filter dangling=true --format {
 priv const Q_SIZES: str = "$PREFIX system df --verbose --format {{range .Volumes}}{{.Name}}|{{.Size}}{{println}}{{end}}"
 priv const Q_USERS: str = "$PREFIX container inspect --format {{.Id}}|{{.Name}}|{{.Image}}|{{with index .HostConfig \"Mounts\"}}{{range .}}{{if eq (index . \"Type\") \"image\"}}{{index . \"Source\"}},{{end}}{{end}}{{end}}|{{with index . \"Mounts\"}}{{range .}}{{if eq (index . \"Type\") \"image\"}}+{{end}}{{end}}{{end}} "
 priv const Q_EVERY: str = "$PREFIX image ls --all --no-trunc --format {{.ID}}"
-priv const Q_ABOUT: str = "$PREFIX image inspect --format {{.Id}}|{{with index . \"Parent\"}}{{.}}{{end}}|{{range index . \"RepoTags\"}}{{.}},{{end}}|{{range index . \"RepoDigests\"}}{{.}},{{end}}|{{with index . \"RootFS\"}}{{range index . \"Layers\"}}{{.}},{{end}}{{end}} "
+priv const Q_ABOUT: str = "$PREFIX image inspect --format {{.Id}}|{{with index . \"Parent\"}}{{.}}{{end}}|{{range index . \"RepoTags\"}}{{.}},{{end}}|{{range index . \"RepoDigests\"}}{{.}},{{end}} "
 
 priv const Q_ALL: str = "$PREFIX container ls --all --no-trunc --format {{.ID}}"
 
@@ -33,16 +33,10 @@ priv struct Docker {
     containers: Vec<(str, str, str, str)>
     images: Vec<(str, str, str, str)>
     untagged: Vec<str>
-    /// Images that others are only built on, which only the list of all has.
+    /// Images that are only parents of others, which only the list of all has.
     hidden: Vec<str> = []
-    /// An image and the one it is built on.
+    /// An image and the one that Docker names as its parent.
     parents: Vec<(str, str)> = []
-    /// The same, but built by the newer builder: Docker doesn't name the parent. Without a layer of its
-    /// own, an image is in `same` too.
-    bases: Vec<(str, str)> = []
-    same: Vec<str> = []
-    /// Images whose layers Docker doesn't give.
-    bare: Vec<str> = []
     /// A container and what it was told to mount as an image.
     mounts: Vec<(str, str)> = []
     /// A container for each image mount that it got from another one with `--volumes-from`. Docker doesn't
@@ -62,25 +56,6 @@ priv fn docker() -> Docker {
 priv fn made_from(digit: str) -> str { match digit { "a" => "1", "b" | "c" => "2", _ => "3" } }
 
 priv fn parent(d: Docker, digit: str) -> str { std.text.join([image(p.1) for p in d.parents if p.0 == digit], "") }
-
-/// The layers of an image: those of the one it is built on, and one of its own.
-priv fn layers(d: Docker, digit: str) -> str {
-    if d.bare.contains(digit) { return "" }
-    let v: Vec<str> = []
-    let at = digit.clone()
-    while !at.is_empty() && !v.contains(at) {
-        v.push(at.clone())
-        let on = [p.1.clone() for p in d.parents if p.0 == at]
-        for p in d.bases { if p.0 == at { on.push(p.1.clone()) } }
-        at = std.text.join(on, "")
-    }
-    let out = ""
-    for i in 0..v.len() {
-        let one = v[v.len() - 1 - i].clone()
-        if !d.same.contains(one) { out.push("${image(one)},") }
-    }
-    out
-}
 
 /// A mark for each image that the container really mounts.
 priv fn marks(d: Docker, digit: str) -> str { std.text.repeat("+", (d.mounts.filter { m => m.0 == digit }).len() + (d.inherited.filter { c => c == digit }).len()) }
@@ -107,14 +82,14 @@ priv fn answers(d: Docker) -> mdoctor.probe.Answers {
         every.push("${image(i.0)}\n")
         if ids.contains(image(i.0)) { continue }
         ids.push(image(i.0))
-        about.push("${image(i.0)}|${parent(d, i.0)}|${i.2},|${i.3},|${layers(d, i.0)}\n")
+        about.push("${image(i.0)}|${parent(d, i.0)}|${i.2},|${i.3},\n")
     }
     for list in [d.untagged.clone(), d.hidden.clone()] {
         for i in list {
             if ids.contains(image(i)) { continue }
             every.push("${image(i)}\n")
             ids.push(image(i))
-            about.push("${image(i)}|${parent(d, i)}|||${layers(d, i)}\n")
+            about.push("${image(i)}|${parent(d, i)}||\n")
         }
     }
     a.say(Q_EVERY, std.text.join(every, ""))
@@ -295,10 +270,9 @@ test "one odd row makes the whole answer useless" {
         // The container whose image is unknown can use any.
         (users.clone(), "${box("a")}|/web|${image("1")}|${image("3")},|+\n", ""), (users.clone(), "|${image("1")}|", "||"), (users.clone(), image("1"), "app:1"), (users.clone(), box("a"), "--all"),
         (Q_IMAGES.clone(), image("4"), "444444444444"), (Q_UNTAGGED.clone(), "sha256:", ""), (Q_IMAGES.clone(), "|2MB", ""),
-        (about.clone(), "${image("4")}||old:1,|,|${image("4")},\n", ""), (about.clone(), "old:1", "--force"), (about.clone(), "old:1", "old :1"), (about.clone(), "old:1", "old"), (about.clone(), "app@sha256:", "app:sha256:"),
-        (about.clone(), "|${image("4")},\n", "|${image("4")}\n"), (about.clone(), "|${image("4")},\n", "|444444444444,\n"), (about.clone(), "|${image("4")},\n", "|,\n"),
+        (about.clone(), "${image("4")}||old:1,|,\n", ""), (about.clone(), "old:1", "--force"), (about.clone(), "old:1", "old :1"), (about.clone(), "old:1", "old"), (about.clone(), "app@sha256:", "app:sha256:"),
         (Q_COUNT.clone(), "4", "many"), (Q_COUNT.clone(), "4", "-4"), (Q_COUNT.clone(), "4", "4\n4"),
-        // What an image is built on must be among them.
+        // The parent of an image must be among them.
         (about.clone(), "${image("4")}||", "${image("4")}|${image("8")}|"), (about.clone(), "${image("4")}||", "${image("4")}|base:1|"), (Q_EVERY.clone(), image("5"), "555555555555"),
         (users.clone(), "|${image("3")},", "|${image("3")}"), (users.clone(), "|${image("3")},", "|a|b,"),
         // The marks must fit what the container was told to mount.
@@ -494,20 +468,20 @@ priv fn offered(f: Found) -> Vec<str> { ["${i.id[7..8]}${std.text.join([" ${u[0.
 
 priv fn parts(s: str) -> Vec<Vec<str>> { [l.split(" ") for l in s.split(", ") if !l.is_empty()] }
 
-test "an image is in use through a mount and through every image that is built on it" {
+test "an image waits for the containers that use it or an image that has it as a parent" {
     // Each mount is "container source", and each parent "image and the one it is built on".
     for (mounts, parents, want) in [
         ("", "", "2 b c, 4, 5"),
         // Mounted by one that runs, one that is paused and one that is stopped.
         ("a ${image("4")}", "", "2 b c, 5"), ("d ${box("4")}", "", "2 b c, 5"), ("b ${box("5")}", "", "2 b c, 4, 5 b"), ("a ${box("2")}, b ${image("4")}", "", "4 b, 5"),
-        // Built on: 1 is in use, and 2 waits for its containers. 7 and 8 are in neither list.
+        // Parents: 1 is in use, and 2 waits for its containers. 7 and 8 are in neither list.
         ("", "1 4", "2 b c, 5"), ("", "1 7, 7 4", "2 b c, 5"), ("", "2 4", "2 b c, 4 b c, 5"), ("", "2 7, 7 4", "2 b c, 7 b c, 4 b c, 5"),
         ("a ${image("5")}", "5 4", "2 b c"),
-        // What is built on another goes first.
+        // A child goes before its parent.
         ("", "5 4", "5, 2 b c, 4"), ("", "5 7, 7 4, 4 2", "5, 7, 4, 2 b c"), ("", "5 8, 8 7", "5, 8, 2 b c, 4, 7"),
         // 7 goes with nothing else: a container that mounts it keeps it or goes first.
         ("", "5 7", "5, 2 b c, 4, 7"), ("a ${image("7")}", "5 7", "5, 2 b c, 4"), ("d ${box("7")}", "5 7, 7 4", "5, 2 b c"), ("b ${image("7")}", "5 7", "5, 2 b c, 4, 7 b"),
-        // It needs all that are built on it to go.
+        // It needs all its children to go.
         ("", "5 7, 4 7", "4, 5, 2 b c, 7"), ("", "5 7, 1 7", "5, 2 b c, 4"), ("", "5 7, 8 7", "5, 2 b c, 4"), ("", "8 7", "2 b c, 4, 5"),
         // Odd data that goes round in a circle.
         ("", "4 5, 5 4", "4, 5, 2 b c"), ("", "4 4", "2 b c, 4, 5"), ("", "7 8, 8 7", "2 b c, 4, 5"), ("", "7 7", "2 b c, 4, 5"),
@@ -522,41 +496,6 @@ test "an image is in use through a mount and through every image that is built o
         // `dev_caches` has only those that no container uses in any way.
         assert (shown(f, "dev_caches", false).filter { l => l.contains(" image rm ") }).len() == (want.split(", ").filter { i => i.len() == 1 }).len()
     }
-}
-
-test "an image counts as in use when one in use can be built on it, although Docker doesn't say so" {
-    // Each base is "image and the one it is built on". 1 runs, and 2 is that of stopped containers.
-    for (bases, same, want) in [
-        ("1 4", "", "2 b c, 5"), ("1 7, 7 4", "", "2 b c, 5"), ("2 4", "", "2 b c, 4 b c, 5"), ("3 5, 5 4", "", "2 b c"), ("5 4, 4 2", "", "5, 4, 2 b c"),
-        // It adds only settings, so nothing says which of the two came first.
-        ("1 4", "1", "2 b c, 5"), ("4 1", "4", "2 b c, 5"), ("2 4", "2", "2 b c, 4 b c, 5"),
-        // On another one, or used by none.
-        ("5 4", "", "5, 2 b c, 4"), ("4 1", "", "4, 2 b c, 5"),
-    ] {
-        let d = Docker { hidden: ["7"], ..docker() }
-        for l in parts(bases) { d.bases.push((l[0].clone(), l[1].clone())) }
-        if !same.is_empty() { d.same.push(same.clone()) }
-        let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(d)) } { looked(ALL, HOME)?.0 }
-        assert f.gaps.is_empty() && std.text.join(offered(f), ", ") == want
-    }
-    // A mount counts as well.
-    let d = Docker { bases: [("5", "4")], mounts: [("a", image("5"))], ..docker() }
-    assert std.text.join(offered(provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(d)) } { looked(ALL, HOME)?.0 }), ", ") == "2 b c"
-    // Right before the image goes.
-    let c = remover(nine("app:9", ""))
-    for (base, why) in [(("1", "9"), "a container uses it now"), (("2", "9"), "a container uses it now"), (("4", "9"), "another image is built on it")] {
-        let now = Docker { bases: [base.clone()], ..with_nine("app:9") }
-        assert provide { std.sys.MemFs, Canned(answers(now)) } { kept(c) }.0 == .Some(if base.0 == "4" { why.clone() } else { "another image is built on it" })
-        now.same.push(base.0.clone())
-        assert provide { std.sys.MemFs, Canned(answers(now)) } { kept(c) }.0 == (if base.0 == "4" { .None } else { .Some(why.clone()) })
-    }
-}
-
-test "an image whose layers are not known is in use as long as there is a container" {
-    let seen = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(Docker { bare: ["4"], ..docker() })) } { looked(ALL, HOME)?.0 }
-    assert seen.gaps.is_empty() && std.text.join(offered(seen), ", ") == "2 b c, 5"
-    let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(Docker { bare: ["1"], ..docker() })) } { looked(ALL, HOME)?.0 }
-    assert reasons(f) == ["1 container web uses the image 111111111111, and Docker doesn't say which layers that has"] && f.images.is_empty()
 }
 
 test "no image is offered while Docker has a container that it doesn't list" {
@@ -576,7 +515,7 @@ test "an image that is in neither list is offered only without a name" {
     let ids = "${image("1")} ${image("2")} ${image("3")} ${image("4")} ${image("5")} ${image("7")}"
     for (names, want) in [("|", "5, 2 b c, 4, 7"), ("new:1,|", "5, 2 b c, 4"), ("|new@${image("e")},", "5, 2 b c, 4"), ("<none>:<none>,|<none>@<none>,", "5, 2 b c, 4, 7")] {
         let a = answers(Docker { hidden: ["7"], parents: [("5", "7")], ..docker() })
-        a.say("$Q_ABOUT$ids", a.get("$Q_ABOUT$ids").out.replace("${image("7")}||||", "${image("7")}||$names|"))
+        a.say("$Q_ABOUT$ids", a.get("$Q_ABOUT$ids").out.replace("${image("7")}|||", "${image("7")}||$names"))
         let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a.clone()) } { looked(ALL, HOME)?.0 }
         assert f.gaps.is_empty() && std.text.join(offered(f), ", ") == want
     }

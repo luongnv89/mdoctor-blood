@@ -542,6 +542,7 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
     say(mdoctor.view.notes(p, plan.notes))?
     say(mdoctor.view.skipped(p, plan.skipped, h.home))?
     if plan.absent is .Some(why) { say(mdoctor.view.aside(p, "$why, so none of its data is cleaned."))? }
+    say(mdoctor.view.base_images(p, commands))?
     let total: u64 = 0
     for t in targets { total += sizes.lookup(t.path) ?? 0 }
     for x in commands { total += mdoctor.clean.command_size(x, sizes) }

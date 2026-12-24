@@ -454,6 +454,13 @@ pub fn skipped(p: Paint, list: Vec<mdoctor.clean.Skipped>, home: str) -> str {
 /// A sentence below the lists of a cleanup.
 pub fn aside(p: Paint, s: str) -> str { if p.styled { line(p, s) } else { "\n$s\n" } }
 
+/// What it means that images of Docker go, if any of `list` removes one. Docker doesn't say which of them
+/// others are built on.
+pub fn base_images(p: Paint, list: Vec<mdoctor.tools.Command>) -> str {
+    if !(list.any { x => x.item is .Some(item) && item.kind == .Image }) { return "" }
+    aside(p, "A Docker image that goes can be the base of others. These and their containers keep working, but before you can build on it again, you have to pull or build it again.")
+}
+
 /// How much a cleanup would delete.
 pub fn total(p: Paint, items: u64, kb: u64) -> str {
     let count = "$items item(s), about ${mdoctor.text.size(kb)}."
