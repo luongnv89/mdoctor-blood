@@ -89,6 +89,24 @@ test "a refused command is blocked whatever the guard says" {
     }
 }
 
+/// Folders called `locked` can't be listed.
+priv layer std.sys.Fs.Closed: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir.ends_with("/locked") { fail std.sys.io_of(std.os.EACCES, dir) }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "a folder that can't be read counts as one file" {
+    provide { std.sys.MemFs, std.sys.Fs.Closed } {
+        std.sys.Fs.make_dir_all("/c/x/locked/y")?
+        assert removable(["/c"], [], 99) == 1 && removable(["/c/x/locked"], [], 99) == 1
+        std.sys.write_text("/c/a", "x")?
+        assert removable(["/c"], [], 99) == 2
+    }
+}
+
 test "only what a command removes is counted" {
     provide { std.sys.MemFs } {
         for f in ["http/a/b", "http-v2/a", "wheels/x/a-1.whl", "wheels/x/origin.json", "selfcheck/a"] {

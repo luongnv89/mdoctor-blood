@@ -597,9 +597,7 @@ priv fn run_command(guard: mdoctor.safety.Guard, x: mdoctor.tools.Command, sizes
         return (0, signal)
     }
     log.add_command(timestamp(), x.module, x.filled, x.line(), .Cleaned, "")
-    let left = mdoctor.clean.command_size(x, measure([], [x.clone()])?)
-    let had = mdoctor.clean.command_size(x, sizes)
-    (if had > left { had - left } else { 0 }, signal)
+    (mdoctor.clean.freed(x, sizes, measure([], [x.clone()])?), signal)
 }
 
 /// No limit for counting files.

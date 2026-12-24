@@ -806,6 +806,31 @@ test "a tool cleans its own cache: shown first, then run once in /" {
     }
 }
 
+/// The first command that runs changes the cache of Yarn, which comes later: a link appears in it, or
+/// it is emptied.
+priv layer Meddler(link: bool): mdoctor.probe.Solo needs { mdoctor.probe.Solo, std.sys.Fs } {
+    fn run(p: mdoctor.probe.Probe, signals: std.sys.SignalWatcher) -> mdoctor.probe.Reply fails { std.sys.IoError, mdoctor.probe.Interrupted } {
+        if link { std.sys.Fs.symlink("/home/ada/Documents", "/home/ada/.cache/yarn/link")? } else { std.sys.Fs.remove_tree("/home/ada/.cache/yarn/v6")? }
+        mdoctor.probe.Solo.run(p, signals)?
+    }
+}
+
+test "the guard looks again right before each command" {
+    for (link, status, counts, line) in [
+        (true, 1u8, "2 deleted, 1 failed, 0 skipped", "failed: a symbolic link"),
+        (false, 0, "2 deleted, 0 failed, 1 skipped", "skipped: already gone"),
+    ] {
+        provide { Machine, Recorder(.Cleans), Meddler(link), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            install(["uv", "yarn"])?
+            std.sys.Fs.make_dir_all("/home/ada/.cache/yarn/v6")?
+            std.sys.write_text("/home/ada/.cache/yarn/v6/a", "x")?
+            let r = cleaned("clean --force --yes -m dev_caches", "", false)?
+            assert r.status == status && started() == "/ $UV\n" && r.out.contains("  dev_caches     $counts\n")
+            assert logged(r)?.contains("1970-01-01T00:00:00Z dev_caches /home/ada/.cache/yarn $line")
+        }
+    }
+}
+
 test "a declined or unanswered question runs no command" {
     for typed in ["n\n", ""] {
         provide { Machine, Recorder(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {

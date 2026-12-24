@@ -437,3 +437,17 @@ test "a forced run keeps only the commands that both plans hold unchanged" {
         ]
     }
 }
+
+priv fn measured(a: u64, b: u64) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    m.insert("/a", a)
+    m.insert("/b", b)
+    m.insert("/none", 1000)
+    m
+}
+
+test "a command freed the difference of the sizes of all its folders" {
+    let x = mdoctor.tools.Command { module: "m", argv: [], what: "", folders: ["/a", "/b", "/none"], filled: ["/a", "/b"] }
+    assert freed(x, measured(50, 7), measured(8, 4)) == 45 && freed(x, measured(50, 7), Map.new()) == 57
+    assert freed(x, measured(5, 5), measured(5, 5)) == 0 && freed(x, measured(5, 5), measured(9, 5)) == 0
+}

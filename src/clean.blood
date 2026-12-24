@@ -491,6 +491,13 @@ pub fn command_folders(commands: Vec<mdoctor.tools.Command>) -> Vec<Target> {
 /// The size of what `x` cleans in `sizes`.
 pub fn command_size(x: mdoctor.tools.Command, sizes: Map<str, u64>) -> u64 { x.filled.fold(0u64, { n, d => n + (sizes.lookup(d) ?? 0) }) }
 
+/// What `x` freed, from the sizes `before` and `after` it ran. Something new can be there by then.
+pub fn freed(x: mdoctor.tools.Command, before: Map<str, u64>, after: Map<str, u64>) -> u64 {
+    let had = command_size(x, before)
+    let left = command_size(x, after)
+    if had > left { had - left } else { 0 }
+}
+
 /// Commands that measure `targets`, 100 paths at a time.
 pub fn size_probes(targets: Vec<Target>) -> Vec<mdoctor.probe.Probe> {
     let v: Vec<mdoctor.probe.Probe> = []
