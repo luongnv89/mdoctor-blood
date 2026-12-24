@@ -265,7 +265,12 @@ priv fn options(name: str) -> Vec<(str, str)> {
 }
 
 /// The options that every command takes.
-priv fn common_options() -> str { "${entry("--no-color", "Write no colors (or set NO_COLOR)")}${entry("-h, --help", "Show the help for the command")}" }
+priv fn common_options() -> str {
+    let color = entry("--no-color", "Write no colors (or set NO_COLOR or MDOCTOR_NO_COLOR)")
+    let debug = entry("--debug", "Show the commands it runs (or set MDOCTOR_DEBUG=true)")
+    let help = entry("-h, --help", "Show the help for the command")
+    "$color$debug$help\nFORCE_COLOR=1 writes colors also when the output is not a terminal.\n"
+}
 
 /// What there is to know about the command called `name` besides its options. Often empty.
 priv fn details(p: Paint, name: str, mods: Vec<mdoctor.registry.Module>) -> str {
@@ -286,7 +291,7 @@ priv fn details(p: Paint, name: str, mods: Vec<mdoctor.registry.Module>) -> str 
     for m in mdoctor.registry.of_kind(mods, kind) { list.push(rated(p, m.name, m.risk, m.about)) }
     match kind {
         .Check => "\n${p.bold("Checks:")}\n$list",
-        .Clean => "\n${p.bold("Cleanup modules:")}\n$list\nPaths in ~/.config/mdoctor/cleanup_whitelist are never deleted.\nWhat 'clean --force' did is recorded in ${mdoctor.cleanup_log.file("~")}.\n",
+        .Clean => "\n${p.bold("Cleanup settings (environment variables):")}\n${entry("DAYS_OLD_OVERRIDE", "A number: the same as --days")}${entry("MDOCTOR_ASSUME_YES", "true: the same as --yes")}\n${p.bold("Cleanup modules:")}\n$list\nPaths in ~/.config/mdoctor/cleanup_whitelist are never deleted.\nMDOCTOR_CLEANUP_WHITELIST_FILE names another file to use instead.\nWhat 'clean --force' did is recorded in ${mdoctor.cleanup_log.file("~")}.\n",
         .Fix => "\n${p.bold("Fix targets:")}\n$list${entry(mdoctor.fix.ALL, "Print them for ${mdoctor.registry.names(mdoctor.fix.for_all(mods))}")}\nmdoctor only prints the commands.\nThe risk beside a target is that of running them.\n",
     }
 }

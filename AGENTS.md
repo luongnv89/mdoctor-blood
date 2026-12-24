@@ -16,7 +16,7 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 |---|---|
 | `src/main.blood` | Arguments and commands |
 | `src/registry.blood` | Every command and every module, with its risk |
-| `src/probe.blood` | Runs commands in one parallel batch, or one alone to measure it |
+| `src/probe.blood` | Runs commands in one parallel batch, or one alone to measure it, and notes each for `--debug` |
 | `src/checks/` | The health checks; `dispatch.blood` finds them by name |
 | `src/clean.blood` | Plans a cleanup; only reads |
 | `src/cleanup_log.blood` | Records what a forced cleanup did, in a file of limited size |

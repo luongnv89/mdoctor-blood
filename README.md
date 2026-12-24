@@ -96,7 +96,46 @@ If you also use the original, give this one another name with `-o`.
 | `mdoctor help` | Shows the commands with their options, and the risk of each cleanup module and fix target. |
 | `mdoctor help clean` | Shows the help for one command, like `mdoctor clean --help`. |
 
+`--debug` works with every command. It writes a line to stderr for each program mdoctor ran, so `--json` output stays valid:
+
+```console
+$ mdoctor check -m disk --json --debug > report.json
+[DEBUG] duration_ms=2 result=exit:0 command=df -Pk /
+```
+
+`result` is `exit:` with the exit status, `timed-out`, `not-started` or `stopped` (by a signal to mdoctor). Programs that run together are listed when all of them have ended.
+
 A full check pings 1.1.1.1 and github.com, looks up google.com, and asks your package managers for updates. It saves the score in `~/.mdoctor-blood/history.jsonl`.
+
+### Environment variables
+
+These work as in the original. An option wins over its variable, and an empty value is the same as none.
+
+| Variable | Meaning |
+|---|---|
+| `MDOCTOR_ASSUME_YES` | `true` skips the question of `clean --force`, like `--yes`. Without `--force` it changes nothing |
+| `DAYS_OLD_OVERRIDE` | Age limit in whole days for `clean`, like `--days` |
+| `MDOCTOR_CLEANUP_WHITELIST_FILE` | Whitelist to use instead of `~/.config/mdoctor/cleanup_whitelist` |
+| `MDOCTOR_DEBUG` | `true` does the same as `--debug` |
+| `NO_COLOR`, `MDOCTOR_NO_COLOR` | Any value turns colors off, like `--no-color` |
+| `FORCE_COLOR` | Any value but `0`, `false`, `no` and `off` writes colors also to a pipe or with `TERM=dumb`. The two above win over it |
+
+For on and off, `true`, `1`, `yes` and `y` mean on, and `false`, `0`, `no` and `n` mean off, in any case.
+
+A value of the first two that can't be understood stops `clean` with status 2, also in a preview. In `MDOCTOR_DEBUG` it is reported and ignored.
+
+`MDOCTOR_PREFLIGHT_ONLY` stops the original before it deletes. This version has no such step, so `clean --force` is refused while it is on.
+
+[Benchmark](#benchmark) has two variables of its own.
+
+### Exit status
+
+| Status | Meaning |
+|---|---|
+| 0 | Done. Also a preview, a cancelled menu, a "no" to the question whether to delete, and `check`, `diagnose` or `benchmark` whatever they find, also when a benchmark test failed or was skipped |
+| 1 | Something failed: a file could not be read or deleted, the whitelist can't be used, a benchmark could not remove its test files, or an update failed. Also `clean --force` when nobody answered the question or there was no terminal to ask it |
+| 2 | Wrong command line, unknown command or module, wrong answer to the menu, or a variable that `clean` can't understand. Nothing was done |
+| 129, 130, 131, 143 | A HUP, INT (Ctrl-C), QUIT or TERM signal stopped `benchmark` or `update` |
 
 ### Benchmark
 
@@ -165,6 +204,9 @@ A forced run adds one JSON object per line to `~/.mdoctor-blood/cleanup.jsonl`, 
 Other differences:
 
 - **Nothing that deletes through another program.** Cleaning Docker, git worktrees, simulators, Homebrew or system packages is left out, because the path checks can't cover it. So are old `node_modules` and build output.
+- **Exit status 2 for a wrong command line.** The original mostly uses 1.
+- **An answer from a pipe doesn't count.** `echo y | mdoctor clean --force` is refused with status 1. Use `--yes` or `MDOCTOR_ASSUME_YES=true`.
+- **An unclear `MDOCTOR_ASSUME_YES` stops the run.** The original warns and asks.
 - **Scores can differ.** The formula is the same, but a large folder counts once instead of once more for each large folder inside it.
 - **Less is collected.** Public IP address and Wi-Fi signal are not looked up, and no `sudo` is used.
 

@@ -140,7 +140,7 @@ priv struct Printed {
 /// Runs `mdoctor fix target` on a machine in memory that has only `programs`. Starting a process
 /// there fails with `.Denied`.
 priv fn fixed(target: str, os: mdoctor.host.Os, programs: Vec<str>) -> Printed needs { std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/bin")])?), std.sys.Stdio.Capture } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/bin")])?), std.sys.Stdio.Capture, mdoctor.probe.Trace.Off } {
         std.sys.Fs.make_dir_all("/bin")?
         for name in programs { std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/bin/$name"), .Truncate, 0o755)?)? }
         let .Ok(a) = parse(["fix", target.clone()]) else {

@@ -31,7 +31,7 @@ pub fn probes(targets: Vec<str>, h: mdoctor.host.Host) -> Vec<mdoctor.probe.Prob
 }
 
 /// Looks up what the commands for `targets` depend on. Changes nothing.
-pub fn look(targets: Vec<str>, h: mdoctor.host.Host) -> Facts needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+pub fn look(targets: Vec<str>, h: mdoctor.host.Host) -> Facts needs { std.sys.Process, std.sys.Fs, std.sys.Env, mdoctor.probe.Trace } fails { std.sys.IoError } {
     let answers = mdoctor.probe.Answers.new()
     mdoctor.probe.run(probes(targets, h), mut answers)?
     let programs = [p.clone() for p in PROGRAMS if std.sys.which(p, .BinaryOnly) is .Some(_)]

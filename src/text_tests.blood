@@ -24,6 +24,17 @@ test "numbers that are not numbers are refused" {
     assert uint(" 42 ") == .Some(42)
 }
 
+test "digits take no sign, no spaces and nothing too large" {
+    assert digits("0") == .Some(0) && digits("014") == .Some(14)
+    for s in ["", "+5", "-5", " 5", "5 ", "5\n", "1.5", "x", "٣", "99999999999999999999999"] { assert digits(s) is .None }
+}
+
+test "a setting is on, off or not understood" {
+    for s in ["true", "TRUE", "1", "yes", "Yes", "y", "Y", " true\n"] { assert on_off(s) == .Some(true) }
+    for s in ["", "  ", "false", "False", "0", "no", "NO", "n"] { assert on_off(s) == .Some(false) }
+    for s in ["on", "off", "2", "01", "tru", "yes!", "да"] { assert on_off(s) is .None }
+}
+
 test "hundredths" {
     assert centi("4.5") == .Some(450)
     assert centi("412.027") == .Some(41202)

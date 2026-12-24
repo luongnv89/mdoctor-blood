@@ -35,6 +35,9 @@ pub struct Reply {
 /// It ran to the end and exited with zero.
 pub fn Reply.ok(r: Reply) -> bool { r.started && !r.timed_out && r.code == 0 }
 
+/// How the run ended, in one word.
+priv fn Reply.result(r: Reply) -> str { if !r.started { "not-started" } else if r.timed_out { "timed-out" } else { "exit:${r.code}" } }
+
 /// What a command that ran and failed said about it.
 pub fn complaint(p: Probe, r: Reply) -> str {
     let said = mdoctor.text.first_line(r.err)
@@ -59,6 +62,20 @@ pub fn Answers.text(a: Answers, key: str) -> str {
     if r.ok() { r.out.trim() } else { "" }
 }
 
+/// Hears about every command that mdoctor ran, for `--debug`.
+pub service Trace default Trace.Off {
+    fn note(p: Probe, result: str, ms: u64) from {}
+}
+
+pub layer Trace.Off: Trace {
+    fn note(p: Probe, result: str, ms: u64) {}
+}
+
+/// One line for each command. The command stands last because it can hold spaces and quotes.
+pub layer Trace.On: Trace needs { std.sys.Stdio } {
+    fn note(p: Probe, result: str, ms: u64) { std.sys.Stdio.eprintln("[DEBUG] duration_ms=$ms result=$result command=${mdoctor.view.plain(p.key())}") }
+}
+
 priv fn exit_code(e: std.sys.Exit) -> i64 {
     match e {
         .Code(c) => c.to_i64(),
@@ -76,7 +93,8 @@ priv fn to_command(p: Probe) -> std.sys.Command {
 
 /// Runs the probes not answered yet and adds their replies. The same command is run once however
 /// many checks ask for it.
-pub fn run(probes: Vec<Probe>, mut into: Answers) needs { std.sys.Process } fails { std.sys.IoError } {
+pub fn run(probes: Vec<Probe>, mut into: Answers) needs { std.sys.Process, Trace } fails { std.sys.IoError } {
+    let fresh: Vec<Probe> = []
     let keys: Vec<str> = []
     let cmds: Vec<std.sys.Command> = []
     for p in probes {
@@ -84,19 +102,22 @@ pub fn run(probes: Vec<Probe>, mut into: Answers) needs { std.sys.Process } fail
         if p.argv.is_empty() || into.by.contains(key) || keys.contains(key) { continue }
         cmds.push(to_command(p))
         keys.push(key)
+        fresh.push(p.clone())
     }
     if cmds.is_empty() { return }
     let outs = std.sys.run_capture_batch(cmds, WIDTH)?
     for i in 0..outs.len() {
         let started = outs[i].spawn is .None
-        into.put(keys[i], Reply {
+        let r = Reply {
             started
             code: if started { exit_code(outs[i].status) } else { -1 }
             out: std.text.from_utf8_lossy(outs[i].stdout)
             err: std.text.from_utf8_lossy(outs[i].stderr)
             timed_out: outs[i].timed_out
             ms: outs[i].elapsed_ms
-        })
+        }
+        Trace.note(fresh[i], r.result(), r.ms)
+        into.put(keys[i], move r)
     }
 }
 
@@ -116,7 +137,7 @@ pub service Solo default Solo.Live {
     fn run(p: Probe, signals: std.sys.SignalWatcher) -> Reply from {} fails { std.sys.IoError, Interrupted }
 }
 
-pub layer Solo.Live: Solo needs { std.sys.Process, std.sys.Signals, std.sys.Clock } {
+pub layer Solo.Live: Solo needs { std.sys.Process, std.sys.Signals, std.sys.Clock, Trace } {
     fn run(p: Probe, signals: std.sys.SignalWatcher) -> Reply fails { std.sys.IoError, Interrupted } { supervise(p, signals)? }
 }
 
@@ -125,11 +146,14 @@ pub fn stop_on_signal(signals: std.sys.SignalWatcher) needs { std.sys.Signals } 
     if std.sys.Signals.try_recv(signals)? is .Some(signal) { fail Interrupted { signal } }
 }
 
-priv fn supervise(p: Probe, signals: std.sys.SignalWatcher) -> Reply needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError, Interrupted } {
+priv fn supervise(p: Probe, signals: std.sys.SignalWatcher) -> Reply needs { std.sys.Process, std.sys.Signals, std.sys.Clock, Trace } fails { std.sys.IoError, Interrupted } {
     stop_on_signal(signals)?
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, ..std.sys.SpawnOptions.piped() }
     let start = std.sys.Clock.now()
-    let .Ok(child) = try std.sys.spawn_io(to_command(p), options) else { return Reply {} }
+    let .Ok(child) = try std.sys.spawn_io(to_command(p), options) else {
+        Trace.note(p, Reply {}.result(), 0)
+        return Reply {}
+    }
     let timed_out = try {
         while child.wait_within(SIGNAL_CHECK_NS)? is .None { stop_on_signal(signals)? }
         false
@@ -137,14 +161,20 @@ priv fn supervise(p: Probe, signals: std.sys.SignalWatcher) -> Reply needs { std
         std.sys.IoError { kind: .TimedOut, .. } => true,
         e => {
             std.sys.IoChild.abort(move child)
+            Trace.note(p, "stopped", elapsed_ms(start))
             fail e
         },
     }
-    let ms = (std.sys.Clock.now() - start) / 1_000_000
-    if timed_out {
+    let ms = elapsed_ms(start)
+    let r = if timed_out {
         std.sys.IoChild.abort(move child)
-        return Reply { started: true, timed_out, ms }
+        Reply { started: true, timed_out, ms }
+    } else {
+        let out = std.sys.IoChild.close(move child)?
+        Reply { started: true, code: exit_code(out.status), err: out.stderr.clone(), ms }
     }
-    let out = std.sys.IoChild.close(move child)?
-    Reply { started: true, code: exit_code(out.status), err: out.stderr.clone(), ms }
+    Trace.note(p, r.result(), r.ms)
+    r
 }
+
+priv fn elapsed_ms(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1_000_000 }

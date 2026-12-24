@@ -81,7 +81,8 @@ test "help is about the command on the line, wherever --help stands" {
 
 test "options without a command are refused, except those that fit any" {
     for line in ["-i", "--force", "--json", "--yes", "--check", "-m disk", "--days 3"] { assert bad(mdoctor.text.words(line)) }
-    assert parse(["--no-color"]) is .Ok(a) && a.command == "" && a.no_color
+    assert parse(["--no-color"]) is .Ok(a) && a.command == "" && a.no_color && !a.debug
+    for c in mdoctor.registry.commands() { assert parse([c.name.clone(), "--debug"]) is .Ok(d) && d.command == c.name && d.debug }
 }
 
 /// What one run of `mdoctor` wrote.
@@ -98,7 +99,7 @@ priv layer Unstarted: mdoctor.probe.Solo {
 
 /// Runs `line` on an empty machine in memory. Starting a process there fails, which gives status 1.
 priv fn said(line: str) -> Said needs { std.test.Asserts } fails { std.Malformed } {
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Signals.Test, Unstarted } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Signals.Test, Unstarted, mdoctor.probe.Trace.Off } {
         let .Ok(a) = parse(mdoctor.text.words(line)) else {
             assert false
             return Said { status: 255, out: "", err: "" }
@@ -178,7 +179,8 @@ test "the help lists the risk of each cleanup module and fix target of this mach
 
 test "options and notes are in all help and on the page of their command" {
     let notes = [
-        ("check", "--json"), ("clean", "--interactive"), ("clean", "--days N"), ("update", "--check"), ("version", "--no-color"),
+        ("check", "--json"), ("clean", "--interactive"), ("clean", "--days N"), ("update", "--check"), ("version", "--no-color"), ("version", "--debug"), ("list", "FORCE_COLOR=1"),
+        ("clean", "DAYS_OLD_OVERRIDE"), ("clean", "MDOCTOR_ASSUME_YES"), ("clean", "MDOCTOR_CLEANUP_WHITELIST_FILE"),
         ("clean", "~/.config/mdoctor/cleanup_whitelist"), ("clean", "~/.mdoctor-blood/cleanup.jsonl"),
         ("benchmark", "MDOCTOR_BENCH_HOST"), ("benchmark", "(default example.com)"), ("benchmark", "MDOCTOR_BENCH_DIR"), ("benchmark", "256 MB"),
     ]
@@ -273,10 +275,10 @@ priv const LOG: str = "/home/ada/.mdoctor-blood/cleanup.jsonl"
 
 /// The files are in memory. `ps` and `du` are real, but they only read, and the home folder they are
 /// asked about doesn't exist.
-priv bundle Machine = { std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture }
+priv bundle Machine = { std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture, mdoctor.probe.Trace.Off }
 
 /// Runs `line` with `typed` as standard input.
-priv fn cleaned(line: str, typed: str, terminal: bool) -> Ran needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv fn cleaned(line: str, typed: str, terminal: bool) -> Ran needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, mdoctor.probe.Trace } fails { std.sys.IoError, std.Malformed } {
     for f in [TRASHED, CACHED] {
         std.sys.Fs.make_dir_all(std.path.parent(f) ?? "/")?
         std.sys.write_text(f, "x")?
@@ -324,13 +326,189 @@ test "a wrong number stops the run before it looks for files" {
 }
 
 test "choosing modules doesn't confirm the deletion" {
-    for typed in ["1\n", "1\nn\n", "all\n\n"] {
+    for typed in ["1\nn\n", "all\n\n"] {
         let r = provide { Machine } { cleaned("clean -i --force", typed, true)? }
-        assert r.status == 1 && r.trash && r.npm
+        assert r.status == 0 && r.trash && r.npm
         assert r.out.contains("item(s) for good? [y/N]") && r.out.ends_with("Cancelled: nothing was deleted.\n")
     }
     let piped = provide { Machine } { cleaned("clean -i --force", "1\ny\n", false)? }
     assert piped.status == 1 && piped.trash && piped.err.contains("without a terminal")
+}
+
+test "declining is a success, but no answer is not" {
+    for typed in ["n\n", "\n", "no\n", "yess\n", "ye\n", "n"] {
+        let r = provide { Machine } { cleaned("clean --force", typed, true)? }
+        assert r.status == 0 && r.trash && r.npm && !r.err.contains("no answer")
+        assert r.out.ends_with("[y/N] Cancelled: nothing was deleted.\n")
+    }
+    let none = provide { Machine } { cleaned("clean --force", "", true)? }
+    assert none.status == 1 && none.trash && none.npm
+    assert none.err.ends_with("mdoctor: no answer, so nothing was deleted.\n") && !none.out.contains("Cancelled")
+    for typed in ["y\n", "Y\n", "yes\n", "YES\n", " y \n", "y"] {
+        let r = provide { Machine } { cleaned("clean --force", typed, true)? }
+        assert r.status == 0 && !r.trash && !r.npm
+    }
+}
+
+/// Environment variables for one run.
+priv fn vars(pairs: [(str, str)]) -> std.sys.EnvPatch fails { std.Malformed } {
+    let p = std.sys.EnvPatch.new()
+    for (name, value) in pairs { p = std.sys.EnvPatch.set(move p, name, value)? }
+    p
+}
+
+/// One environment variable.
+priv fn one(name: str, value: str) -> std.sys.EnvPatch fails { std.Malformed } { std.sys.EnvPatch.set(std.sys.EnvPatch.new(), name, value)? }
+
+test "MDOCTOR_ASSUME_YES is the same as --yes" {
+    for v in ["true", "1", "YES", " y "] {
+        let r = provide { Machine, std.sys.Env.Overlay(one("MDOCTOR_ASSUME_YES", v)?) } { cleaned("clean --force", "", false)? }
+        assert r.status == 0 && !r.trash && !r.npm && !r.out.contains("[y/N]")
+        // Without --force it is a preview all the same.
+        let preview = provide { Machine, std.sys.Env.Overlay(one("MDOCTOR_ASSUME_YES", v)?) } { cleaned("clean", "", false)? }
+        assert preview.status == 0 && preview.trash && preview.npm
+    }
+    for v in ["", "false", "0", "No"] {
+        let r = provide { Machine, std.sys.Env.Overlay(one("MDOCTOR_ASSUME_YES", v)?) } { cleaned("clean --force", "", false)? }
+        assert r.status == 1 && r.trash && r.npm && r.err.contains("MDOCTOR_ASSUME_YES=true")
+        assert (provide { Machine, std.sys.Env.Overlay(one("MDOCTOR_ASSUME_YES", v)?) } { cleaned("clean --force --yes", "", false)? }).status == 0
+    }
+}
+
+test "a setting for deleting that can't be understood stops every run" {
+    let cases = [
+        ("MDOCTOR_ASSUME_YES", "maybe", "MDOCTOR_ASSUME_YES must be true or false, not 'maybe'"),
+        ("MDOCTOR_ASSUME_YES", "on", "MDOCTOR_ASSUME_YES must be true or false, not 'on'"),
+        ("MDOCTOR_ASSUME_YES", "\x1b[2Jé\"", "MDOCTOR_ASSUME_YES must be true or false, not '?[2Jé\"'"),
+        ("DAYS_OLD_OVERRIDE", "x", "DAYS_OLD_OVERRIDE must be a whole number of days, not 'x'"),
+        ("DAYS_OLD_OVERRIDE", "-1", "DAYS_OLD_OVERRIDE must be a whole number of days, not '-1'"),
+        ("DAYS_OLD_OVERRIDE", "+5", "DAYS_OLD_OVERRIDE must be a whole number of days, not '+5'"),
+        ("DAYS_OLD_OVERRIDE", "7d", "DAYS_OLD_OVERRIDE must be a whole number of days, not '7d'"),
+    ]
+    for line in ["clean", "clean --force", "clean --force --yes --days 3", "clean -i"] {
+        for (name, value, why) in cases {
+            let r = provide { Machine, std.sys.Env.Overlay(one(name, value)?) } { cleaned(line, "", false)? }
+            assert r.status == 2 && r.trash && r.npm && r.out == ""
+            assert r.err == "mdoctor: $why. Nothing was deleted.\n"
+        }
+        // Not UTF-8: that is a wrong value, not a variable that isn't set.
+        for name in ["MDOCTOR_ASSUME_YES", "DAYS_OLD_OVERRIDE", "MDOCTOR_CLEANUP_WHITELIST_FILE"] {
+            let r = provide { Machine, std.sys.Env.Overlay(std.sys.EnvPatch.set_bytes(std.sys.EnvPatch.new(), name, [49, 255])?) } { cleaned(line, "", false)? }
+            assert r.status == 2 && r.trash && r.npm && r.out == "" && r.err.starts_with("mdoctor: $name ")
+        }
+    }
+}
+
+test "MDOCTOR_PREFLIGHT_ONLY never becomes a deletion" {
+    for v in ["true", "1", "maybe"] {
+        let env = vars([("MDOCTOR_PREFLIGHT_ONLY", v.clone()), ("MDOCTOR_ASSUME_YES", "true")])?
+        let r = provide { Machine, std.sys.Env.Overlay(env.clone()) } { cleaned("clean --force", "", false)? }
+        assert r.status == 2 && r.trash && r.npm && r.err.contains("MDOCTOR_PREFLIGHT_ONLY has no effect")
+        assert (provide { Machine, std.sys.Env.Overlay(env.clone()) } { cleaned("clean", "", false)? }).status == 0
+    }
+    for v in ["", "false", "0"] { assert !(provide { Machine, std.sys.Env.Overlay(one("MDOCTOR_PREFLIGHT_ONLY", v)?) } { cleaned("clean --force --yes", "", false)? }).trash }
+}
+
+test "DAYS_OLD_OVERRIDE is the age limit unless --days gives one" {
+    // The report is 40 days old. Without either, the limit is 30 days.
+    let cases = [("", "", true), ("", "50", false), ("", "35", true), ("--days 35", "50", true), ("--days 50", "35", false), ("--days 50", "", false), ("", "0", true)]
+    for (option, value, gone) in cases {
+        provide { Machine, std.sys.Env.Overlay(one("DAYS_OLD_OVERRIDE", value)?) } {
+            let report = "/home/ada/.local/share/apport/a.crash"
+            std.sys.Fs.make_dir_all("/home/ada/.local/share/apport")?
+            std.sys.write_text(report, "x")?
+            let old = std.sys.FileTime.At(std.time.Timestamp { ns: std.sys.Clock.wall().ns - 40 * 86_400_000_000_000 })
+            std.sys.Fs.set_times(report, old, old)?
+            assert cleaned("clean --force --yes -m crash_reports $option", "", false)?.status == 0
+            assert std.sys.Fs.exists(report)? != gone
+        }
+    }
+}
+
+test "MDOCTOR_CLEANUP_WHITELIST_FILE names the whitelist, and empty means the usual one" {
+    for (value, trash, npm) in [("", true, false), ("/home/ada/mine", false, true)] {
+        provide { Machine, std.sys.Env.Overlay(one("MDOCTOR_CLEANUP_WHITELIST_FILE", value)?) } {
+            std.sys.Fs.make_dir_all("/home/ada/.config/mdoctor")?
+            std.sys.write_text("/home/ada/.config/mdoctor/cleanup_whitelist", "$TRASHED\n")?
+            std.sys.write_text("/home/ada/mine", "~/.npm\n")?
+            let r = cleaned("clean --force --yes", "", false)?
+            assert r.status == 0 && r.trash == trash && r.npm == npm
+        }
+    }
+}
+
+/// Everything `main` needs. The files are in memory; the programs it starts are real.
+priv bundle Whole = { Machine, std.sys.Signals.Test, Unstarted }
+
+/// Runs `line` as `main` does.
+priv fn ran(line: str, terminal: bool) -> Said needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Trace } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Stdio.Capture.set_tty(terminal)
+    let .Ok(a) = parse(mdoctor.text.words(line)) else {
+        assert false
+        return Said { status: 255, out: "", err: "" }
+    }
+    let status = traced(a)?
+    Said { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+}
+
+test "colors: off wins over forced, and forced wins over the terminal" {
+    let cases: Vec<(Vec<(str, str)>, bool, bool)> = [
+        ([("TERM", "xterm")], true, true),
+        ([("TERM", "xterm")], false, false),
+        ([("TERM", "dumb")], true, false),
+        ([("FORCE_COLOR", "1")], false, true),
+        ([("FORCE_COLOR", "1"), ("TERM", "dumb")], false, true),
+        ([("FORCE_COLOR", "anything")], false, true),
+        ([("FORCE_COLOR", "")], false, false),
+        ([("FORCE_COLOR", "0")], false, false),
+        ([("FORCE_COLOR", "false")], false, false),
+        ([("FORCE_COLOR", "no")], false, false),
+        ([("FORCE_COLOR", "off")], false, false),
+        // These only don't force it.
+        ([("FORCE_COLOR", "0")], true, true),
+        ([("NO_COLOR", "1")], true, false),
+        ([("MDOCTOR_NO_COLOR", "1")], true, false),
+        ([("MDOCTOR_NO_COLOR", "0")], true, false),
+        ([("MDOCTOR_NO_COLOR", "")], true, true),
+        ([("NO_COLOR", "1"), ("FORCE_COLOR", "1")], true, false),
+        ([("MDOCTOR_NO_COLOR", "1"), ("FORCE_COLOR", "1")], true, false),
+    ]
+    for (pairs, terminal, color) in cases {
+        let r = provide { Whole, std.sys.Env.Overlay(vars(pairs)?) } { ran("help", terminal)? }
+        assert r.out.contains("\x1b[") == color
+        let never = provide { Whole, std.sys.Env.Overlay(vars(pairs)?) } { ran("help --no-color", terminal)? }
+        assert !never.out.contains("\x1b[")
+    }
+}
+
+test "debug lines go to stderr, so JSON stays JSON" {
+    for (line, value) in [("check -m disk --json --debug", ""), ("check -m disk --json", "true"), ("--debug check --json -m disk", "false"), ("check -m disk --json --debug", "wrong")] {
+        let r = provide { Whole, std.sys.Env.Overlay(vars([("MDOCTOR_DEBUG", value.clone()), ("FORCE_COLOR", "1")])?) } { ran(line, false)? }
+        assert r.status == 0 && !r.out.contains("\x1b")
+        assert std.json.Cursor.new(r.out).field("checks")?.index(0)?.field("module")?.as_str()? == "disk"
+        assert !r.err.is_empty()
+        for l in r.err.lines() { assert l.starts_with("[DEBUG] duration_ms=") && l.contains(" result=exit:0 command=df ") }
+    }
+}
+
+test "--debug also shows the commands that run alone" {
+    // No process can start here, so nothing is measured, but each try is shown. In /tmp the disk is not tested.
+    let env = vars([("MDOCTOR_BENCH_DIR", "/tmp"), ("MDOCTOR_BENCH_HOST", "host.test")])?
+    let r = provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.apply(std.sys.EnvMap.empty(), env)), std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Signals.Test, Unstarted, mdoctor.probe.Trace.Off } { ran("benchmark --debug", false)? }
+    assert r.status == 0 && !r.out.contains("[DEBUG]")
+    let shown = [l.clone() for l in r.err.lines()]
+    assert shown.len() == 2
+    assert shown[0] == "[DEBUG] duration_ms=0 result=not-started command=nslookup host.test"
+    assert shown[1].starts_with("[DEBUG] duration_ms=0 result=not-started command=curl ") && shown[1].ends_with(" https://host.test")
+}
+
+test "MDOCTOR_DEBUG that is off or not understood shows no commands" {
+    for value in ["", "false", "0"] {
+        let quiet = provide { Whole, std.sys.Env.Overlay(one("MDOCTOR_DEBUG", value)?) } { ran("check -m disk", false)? }
+        assert quiet.status == 0 && quiet.err == ""
+    }
+    let r = provide { Whole, std.sys.Env.Overlay(one("MDOCTOR_DEBUG", "a\x1b\"é")?) } { ran("check -m disk", false)? }
+    assert r.status == 0 && r.err == "mdoctor: ignoring MDOCTOR_DEBUG: it must be true or false, not 'a?\"é'\n"
 }
 
 test "a forced run deletes the old reports at home and only lists those of the system" {

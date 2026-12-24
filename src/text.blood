@@ -58,6 +58,24 @@ pub fn uint(s: str) -> Option<u64> {
     (try std.num.parse_u64(t)).ok()
 }
 
+/// Like `uint`, but only digits: no sign and no spaces.
+pub fn digits(s: str) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) < 48 || s.byte(i) > 57 { return .None }
+    }
+    uint(s)
+}
+
+/// A setting that is on or off, read as the original does: true, 1, yes or y in any case is on.
+/// Nothing, false, 0, no or n is off. Any other value is none.
+pub fn on_off(s: str) -> Option<bool> {
+    match std.text.ascii_lower_str(s.trim()) {
+        "true" | "1" | "yes" | "y" => .Some(true),
+        "" | "false" | "0" | "no" | "n" => .Some(false),
+        _ => .None,
+    }
+}
+
 /// Case-insensitive (ASCII) containment.
 pub fn has(s: str, needle: str) -> bool {
     std.text.ascii_lower_str(s).contains(std.text.ascii_lower_str(needle))
