@@ -1,6 +1,7 @@
 /// The only code in this program that deletes anything.
 ///
-/// A path is removed when all of these hold, checked again right before the removal:
+/// `Scratch` removes the files the benchmark made itself. Everything else goes through `Guard`: a
+/// path is removed when all of these hold, checked again right before the removal:
 ///
 /// 1. It is absolute, with no `..` and no control characters.
 /// 2. With the links in its parent folders resolved, it is strictly beneath one of `ROOTS`.
@@ -246,3 +247,92 @@ pub fn Guard.remove(g: Guard, path: str, mode: Mode) -> Outcome needs { std.sys.
         },
     }
 }
+
+/// Folders inside `SYSTEM` that users may write to, so a benchmark can use them.
+priv const SCRATCH_ALLOWED: [str; 3] = ["/opt", "/usr/local", "/var/tmp"]
+
+/// Why the benchmark may not write to `path`, for resolved paths. `temp` is where `/tmp` leads.
+pub fn check_scratch(home: str, temp: str, path: str) -> Option<str> {
+    if check_text(home) is .Some(_) || home == "/" { return .Some(Refusal.NoHome.why()) }
+    if check_text(path) is .Some(r) { return .Some(r.why()) }
+    for dir in ["/tmp", "/private/tmp", temp.clone()] {
+        if covers(dir, path) { return .Some("inside /tmp, which is often kept in memory") }
+    }
+    if path == "/" || covers(path, home) { return .Some(Refusal.Protected.why()) }
+    for dir in HOME_FOLDERS {
+        if std.text.eq_ignore_ascii_case(path, "$home/$dir") { return .Some(Refusal.Protected.why()) }
+    }
+    if covers(home, path) { return .None }
+    for dir in SCRATCH_ALLOWED {
+        if covers(dir, path) { return .None }
+    }
+    for dir in SYSTEM {
+        if covers(dir, path) { return .Some(Refusal.Protected.why()) }
+    }
+    .None
+}
+
+/// The existing folder `dir` with its links resolved, or why the benchmark may not write to it.
+pub fn scratch_base(home: str, dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    if check_text(dir) is .Some(r) { return .Err(r.why()) }
+    try {
+        let real = std.sys.Fs.resolve(dir)?
+        if check_scratch(std.sys.Fs.resolve(home) ?? "", std.sys.Fs.resolve("/tmp") ?? "/tmp", real) is .Some(why) { return .Err(why.clone()) }
+        if std.sys.Fs.lstat(real)?.kind is .Dir { .Ok(real) } else { .Err("not a folder") }
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind.message()),
+    }
+}
+
+/// The files a benchmark makes.
+@derive(Copy)
+pub enum ScratchFile {
+    Disk
+    Cpu
+}
+
+/// A private folder that one benchmark made for its files.
+pub struct Scratch {
+    priv dir: str
+    priv made: std.sys.Stat
+}
+
+/// Makes a new folder in `base`, which `scratch_base` has checked. `n` makes its name unique.
+pub fn Scratch.create(base: str, n: u64) -> Scratch needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(base, "mdoctor-bench.$n")
+    std.sys.Fs.create_dir_mode(dir, 448)? // 0700
+    Scratch { made: std.sys.Fs.lstat(dir)?, dir }
+}
+
+pub fn Scratch.path(s: Scratch, file: ScratchFile) -> str {
+    match file {
+        .Disk => "${s.dir}/disk",
+        .Cpu => "${s.dir}/cpu",
+    }
+}
+
+/// Deletes one of the benchmark's files, to free its space before the run ends.
+pub fn Scratch.remove_file(s: Scratch, file: ScratchFile) -> Outcome needs { std.sys.Fs } { remove_made(s, [file], false) }
+
+/// Deletes the benchmark's files and their folder, and nothing else: not a folder that took its
+/// place, and not a file mdoctor didn't make.
+pub fn Scratch.remove(s: Scratch) -> Outcome needs { std.sys.Fs } { remove_made(s, [.Disk, .Cpu], true) }
+
+priv fn remove_made(s: Scratch, files: Vec<ScratchFile>, folder: bool) -> Outcome needs { std.sys.Fs } {
+    try {
+        let now = std.sys.Fs.lstat(s.dir)?
+        if !(now.kind is .Dir) || now.file_id() != s.made.file_id() { return .Failed("another file or folder took its place") }
+        for file in files {
+            let path = s.path(file)
+            if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        }
+        if folder { std.sys.Fs.remove(s.dir)? }
+        .Removed
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Gone,
+        std.sys.IoError { kind, .. } => .Failed(kind.message()),
+    }
+}
+
+/// The folder, to tell the user when it could not be removed.
+pub fn Scratch.folder(s: Scratch) -> str { s.dir.clone() }

@@ -1,0 +1,319 @@
+/// Speed tests for the disk, the network and the processor, with the original's programs and sizes.
+///
+/// A number that might be the speed of memory is never shown as the speed of a disk: the test is
+/// skipped, with the reason.
+namespace mdoctor.benchmark
+
+pub const DISK_MB: u64 = 256
+priv const CPU_MB: u64 = 10
+priv const DEFAULT_HOST: str = "example.com"
+
+/// Seconds a step may take. The first two are the original's.
+priv const DNS_SECS: u64 = 5
+priv const HTTPS_SECS: u64 = 10
+priv const TRY_SECS: u64 = 30
+priv const DATA_SECS: u64 = 300
+
+/// How one test ended.
+@derive(Eq)
+pub enum Outcome {
+    /// The result, and what was measured.
+    Measured { value: str, note: str }
+    Skipped(str)
+    TimedOut(str)
+    Failed(str)
+}
+
+/// The result, or one or two words when there is none.
+pub fn Outcome.short(o: Outcome) -> str {
+    match o {
+        .Measured { value, .. } => value.clone(),
+        .Skipped(_) => "skipped",
+        .TimedOut(_) => "timed out",
+        .Failed(_) => "failed",
+    }
+}
+
+/// One line of the results.
+pub struct Row {
+    pub name: str
+    pub outcome: Outcome
+}
+
+/// Where the files go.
+pub struct Place {
+    /// The folder for the scratch folder, or why there is none.
+    pub base: Result<str, str>
+    /// The type of its file system, or `""` when it is unknown.
+    pub kind: str
+    pub mac: bool
+}
+
+/// The host for the network tests, from `MDOCTOR_BENCH_HOST`. `.Err` says why it can't be used.
+pub fn host(setting: str) -> Result<str, str> {
+    if setting.is_empty() { return .Ok(DEFAULT_HOST) }
+    // `nslookup` would read it as an option.
+    if setting.starts_with("-") { return .Err("MDOCTOR_BENCH_HOST is not a host name: $setting") }
+    .Ok(setting.clone())
+}
+
+/// Finds the folder for the test files: `setting` from `MDOCTOR_BENCH_DIR`, which must exist, or
+/// mdoctor's own cache folder, which is made when it's missing.
+pub fn find_base(h: mdoctor.host.Host, setting: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !setting.is_empty() {
+        return match mdoctor.safety.scratch_base(h.home, setting) {
+            .Ok(dir) => .Ok(dir.clone()),
+            .Err(why) => .Err("MDOCTOR_BENCH_DIR can't be used: $why"),
+        }
+    }
+    if mdoctor.safety.check_text(h.home) is .Some(_) { return .Err("the home directory is unknown") }
+    let caches = "${h.home}/${if h.mac() { "Library/Caches" } else { ".cache" }}"
+    let made: Result<(), str> = try {
+        std.sys.Fs.make_dir_all(caches)?
+        std.sys.Fs.create_dir_mode("$caches/mdoctor", 448)? // 0700
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => .Ok(()),
+        std.sys.IoError { kind, .. } => .Err(kind.message()),
+    }
+    let found = if made is .Err(why) { Result<str, str>.Err(why.clone()) } else { mdoctor.safety.scratch_base(h.home, "$caches/mdoctor") }
+    match found {
+        .Ok(dir) => .Ok(dir.clone()),
+        .Err(why) => .Err("$caches/mdoctor can't be used: $why. Set MDOCTOR_BENCH_DIR to another folder"),
+    }
+}
+
+/// The command that tells the file system type of `dir`.
+pub fn kind_probe(h: mdoctor.host.Host, dir: str) -> mdoctor.probe.Probe {
+    mdoctor.probe.Probe { argv: if h.mac() { ["mount"] } else { ["df", "-PT", dir.clone()] }, secs: 10 }
+}
+
+/// The file system type of `dir` from the output of `kind_probe` and, on Linux, `/proc/mounts`.
+/// `""` when neither tells.
+pub fn kind(h: mdoctor.host.Host, dir: str, out: str, mounts: str) -> str {
+    if h.mac() { return mount_kind(out, dir) }
+    let k = df_kind(out)
+    if k.is_empty() { mounts_kind(mounts, dir) } else { k }
+}
+
+/// The second column of `df -PT`. The first may hold spaces, so look for the three sizes after it.
+priv fn df_kind(out: str) -> str {
+    let lines = out.lines()
+    if lines.len() < 2 { return "" }
+    let w = mdoctor.text.words(lines[1])
+    for i in 1..w.len() {
+        if i + 3 < w.len() && mdoctor.text.uint(w[i + 1]) is .Some(_) && mdoctor.text.uint(w[i + 2]) is .Some(_) && mdoctor.text.uint(w[i + 3]) is .Some(_) { return w[i].clone() }
+    }
+    ""
+}
+
+/// The type of the deepest mount that holds `dir`. Of two on the same folder, the later one counts.
+priv fn mounts_kind(mounts: str, dir: str) -> str {
+    let best: u64 = 0
+    let kind = ""
+    for l in mounts.lines() {
+        let w = mdoctor.text.words(l)
+        if w.len() < 3 { continue }
+        let at = w[1].replace("\\040", " ")
+        if (at == "/" || dir == at || dir.starts_with("$at/")) && at.len() >= best {
+            best = at.len()
+            kind = w[2].clone()
+        }
+    }
+    kind
+}
+
+/// The type in `/dev/disk3s1 on /Volumes/x (apfs, local)` for the deepest folder that is a mount.
+priv fn mount_kind(out: str, dir: str) -> str {
+    let at = dir.clone()
+    while true {
+        if mdoctor.text.after(out, " on $at (") is .Some(rest) { return rest.replace(")", ",").split(",")[0].trim() }
+        if at == "/" { return "" }
+        at = std.path.parent(at) ?? "/"
+    }
+    ""
+}
+
+/// Why files on a file system of type `kind` don't show the speed of a disk.
+pub fn not_a_disk(kind: str) -> Option<str> {
+    match kind {
+        "" => .Some("the file system type of the test folder is unknown, so it could be memory"),
+        "tmpfs" | "ramfs" | "devtmpfs" | "rootfs" => .Some("the test folder is in memory ($kind). Set MDOCTOR_BENCH_DIR to a folder on a disk"),
+        _ => .None,
+    }
+}
+
+/// `mb` in `ms` as `512.3 MB/s`.
+priv fn rate(mb: u64, ms: u64) -> str {
+    let tenths = mb * 10_000 / std.num.max(ms, 1)
+    "${tenths / 10}.${tenths % 10} MB/s"
+}
+
+/// `ms` as `1.234 s`.
+priv fn seconds(ms: u64) -> str {
+    let part = "00${ms % 1000}"
+    "${ms / 1000}.${part[part.len() - 3..]} s"
+}
+
+/// `value` when the command of `p` succeeded, else what went wrong.
+priv fn outcome(p: mdoctor.probe.Probe, r: mdoctor.probe.Reply, value: str, note: str) -> Outcome {
+    if !r.started { return .Skipped("${p.argv[0]} could not be started. Is it installed?") }
+    if r.timed_out { return .TimedOut("no answer from ${p.argv[0]} within ${p.secs} s") }
+    if r.code == 0 { return .Measured { value: value.clone(), note: note.clone() } }
+    .Failed(complaint(p, r))
+}
+
+priv fn complaint(p: mdoctor.probe.Probe, r: mdoctor.probe.Reply) -> str {
+    let said = mdoctor.text.first_line(r.err)
+    if said.is_empty() { "${p.argv[0]} ended with exit status ${r.code}" } else { said }
+}
+
+priv fn dd(args: Vec<str>, secs: u64) -> mdoctor.probe.Probe {
+    let argv: Vec<str> = ["dd", "bs=1048576"]
+    for a in args { argv.push(a.clone()) }
+    mdoctor.probe.Probe { argv, secs }
+}
+
+/// The disk tests: write, then read. `dd` flushes the file itself, so the time covers the disk.
+priv fn disk(place: Place, s: mdoctor.safety.Scratch, signals: std.sys.SignalWatcher) -> (Outcome, Outcome) needs { mdoctor.probe.Solo } fails { std.sys.IoError, mdoctor.probe.Interrupted } {
+    let file = s.path(.Disk)
+    let flush = ""
+    let why = ""
+    // Which flag this `dd` has depends on the system.
+    for way in ["fdatasync", "fsync", "osync"] {
+        let p = mdoctor.probe.Probe { argv: ["dd", "if=/dev/zero", "of=$file", "bs=1", "count=1", "conv=$way"], secs: TRY_SECS }
+        let r = mdoctor.probe.Solo.run(p, signals)?
+        if r.ok() {
+            flush = way
+            break
+        }
+        why = if r.started && !r.timed_out { "dd can't write a file and flush it to the disk: ${complaint(p, r)}" } else { outcome(p, r, "", "").why() }
+    }
+    if flush.is_empty() { return (.Skipped(why.clone()), .Skipped(why)) }
+    let write = dd(["if=/dev/zero", "of=$file", "count=$DISK_MB", "conv=$flush"], DATA_SECS)
+    let w = mdoctor.probe.Solo.run(write, signals)?
+    let written = outcome(write, w, rate(DISK_MB, w.ms), "$DISK_MB MB in ${seconds(w.ms)}")
+    if !w.ok() { return (written, .Skipped("the test file was not written")) }
+    let read = dd(["if=$file", "of=/dev/null"], DATA_SECS)
+    if mdoctor.probe.Solo.run(dd(["if=$file", "of=/dev/null", "count=1", "iflag=direct"], TRY_SECS), signals)?.ok() {
+        read.argv.push("iflag=direct")
+    } else if !place.mac || !mdoctor.probe.Solo.run(mdoctor.probe.cmd("purge", TRY_SECS), signals)?.ok() {
+        return (written, .Skipped("no way to bypass the page cache, so it would measure memory (needs dd iflag=direct${if place.mac { " or purge" } else { "" }})"))
+    }
+    let r = mdoctor.probe.Solo.run(read, signals)?
+    (written, outcome(read, r, rate(DISK_MB, r.ms), "$DISK_MB MB in ${seconds(r.ms)}"))
+}
+
+/// The time to look up `name` and to fetch its front page.
+priv fn network(name: str, signals: std.sys.SignalWatcher) -> (Outcome, Outcome) needs { mdoctor.probe.Solo } fails { std.sys.IoError, mdoctor.probe.Interrupted } {
+    let lookup = mdoctor.probe.Probe { argv: ["nslookup", name.clone()], secs: DNS_SECS }
+    let l = mdoctor.probe.Solo.run(lookup, signals)?
+    let dns = outcome(lookup, l, "${l.ms} ms", name)
+    if dns is .Failed(_) { dns = .Failed("$name did not resolve (nslookup exit status ${l.code})") }
+    // `curl` stops itself first. The longer limit is only for one that hangs.
+    let fetch = mdoctor.probe.Probe { argv: ["curl", "-m", "$HTTPS_SECS", "-sS", "-o", "/dev/null", "https://$name"], secs: HTTPS_SECS + 5 }
+    let f = mdoctor.probe.Solo.run(fetch, signals)?
+    if f.started && f.code == 28 { return (dns, .TimedOut("no answer from $name within $HTTPS_SECS s")) }
+    (dns, outcome(fetch, f, seconds(f.ms), name))
+}
+
+/// The time to compress random data, which can't be made smaller.
+priv fn cpu(s: mdoctor.safety.Scratch, signals: std.sys.SignalWatcher) -> Outcome needs { mdoctor.probe.Solo } fails { std.sys.IoError, mdoctor.probe.Interrupted } {
+    let file = s.path(.Cpu)
+    let fill = dd(["if=/dev/urandom", "of=$file", "count=$CPU_MB"], TRY_SECS)
+    let filled = outcome(fill, mdoctor.probe.Solo.run(fill, signals)?, "", "")
+    if !(filled is .Measured { .. }) { return .Skipped("no test data: ${filled.why()}") }
+    let zip = mdoctor.probe.Probe { argv: ["gzip", "-c", file], secs: DATA_SECS }
+    let r = mdoctor.probe.Solo.run(zip, signals)?
+    outcome(zip, r, seconds(r.ms), "$CPU_MB MB of random data")
+}
+
+/// Why there is no result, or `""`.
+priv fn Outcome.why(o: Outcome) -> str {
+    match o {
+        .Measured { .. } => "",
+        .Skipped(why) | .TimedOut(why) | .Failed(why) => why.clone(),
+    }
+}
+
+priv fn section(title: str, rows: Vec<(str, Outcome)>) -> mdoctor.report.Section {
+    let s = mdoctor.report.Section.new("benchmark", title)
+    for r in rows {
+        match r.1 {
+            .Measured { value, note } => s.ok("${r.0}: $value ($note)"),
+            .Skipped(why) => s.info("${r.0}: skipped, $why"),
+            .TimedOut(why) => s.warn("${r.0}: timed out, $why"),
+            .Failed(why) => s.warn("${r.0}: failed, $why"),
+        }
+    }
+    s
+}
+
+/// Every test, one after another so that they don't slow each other down. `show` gets each section
+/// as soon as it is done.
+priv fn steps(place: Place, target: Result<str, str>, s: Result<mdoctor.safety.Scratch, str>, p: mdoctor.view.Paint, signals: std.sys.SignalWatcher) -> Vec<Row> needs { std.sys.Fs, std.sys.Stdio, mdoctor.probe.Solo } fails { std.sys.IoError, mdoctor.probe.Interrupted } {
+    let (write, read): (Outcome, Outcome) = match s {
+        .Err(why) => (.Skipped(why.clone()), .Skipped(why.clone())),
+        .Ok(files) => match not_a_disk(place.kind) {
+            .Some(why) => (.Skipped(why.clone()), .Skipped(why.clone())),
+            .None => {
+                let speeds = disk(place, files, signals)?
+                // On a full disk the later tests need the space. If this fails, `clear` tries again
+                // and says why.
+                let _ = files.remove_file(.Disk)
+                speeds
+            },
+        },
+    }
+    show(p, section("Disk I/O", [("Write", write.clone()), ("Read", read.clone())]), 1)?
+    let (dns, https): (Outcome, Outcome) = match target {
+        .Err(why) => (.Skipped(why.clone()), .Skipped(why.clone())),
+        .Ok(name) => network(name, signals)?,
+    }
+    show(p, section("Network", [("DNS lookup", dns.clone()), ("HTTPS fetch", https.clone())]), 2)?
+    let zip: Outcome = match s {
+        .Err(why) => .Skipped(why.clone()),
+        .Ok(files) => cpu(files, signals)?,
+    }
+    show(p, section("CPU", [("gzip", zip.clone())]), 3)?
+    [
+        Row { name: "Disk write ($DISK_MB MB)", outcome: write },
+        Row { name: "Disk read ($DISK_MB MB)", outcome: read },
+        Row { name: "DNS lookup", outcome: dns },
+        Row { name: "HTTPS fetch", outcome: https },
+        Row { name: "CPU gzip ($CPU_MB MB)", outcome: zip },
+    ]
+}
+
+priv fn show(p: mdoctor.view.Paint, s: mdoctor.report.Section, n: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(mdoctor.view.section(p, s, n, 3))?
+}
+
+/// Removes the test files. Says so and returns false when that fails.
+priv fn clear(s: Result<mdoctor.safety.Scratch, str>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if s is .Ok(files) && files.remove() is .Failed(why) {
+        std.sys.Stdio.eprintln("mdoctor: could not remove the test files in ${mdoctor.view.plain(files.folder())}: $why")
+        return false
+    }
+    true
+}
+
+/// Runs the tests and shows the results. The test files are removed on every way out, also after a
+/// signal, which `signals` must already watch. Returns false when they could not be removed.
+pub fn run(place: Place, target: Result<str, str>, p: mdoctor.view.Paint, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, mdoctor.probe.Solo } fails { std.sys.IoError, mdoctor.probe.Interrupted } {
+    let s: Result<mdoctor.safety.Scratch, str> = match place.base {
+        .Err(why) => .Err(why.clone()),
+        .Ok(base) => try { .Ok(mdoctor.safety.Scratch.create(base, std.sys.Clock.wall().ns.to_u64())?) } catch {
+            std.sys.IoError { kind, .. } => .Err("no folder could be made in $base: ${kind.message()}"),
+        },
+    }
+    let rows = try { steps(place, target, s, p, signals)? } catch {
+        e => {
+            clear(s)
+            fail e
+        },
+    }
+    let clean = clear(s)
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(mdoctor.view.speeds(p, rows))?
+    clean
+}

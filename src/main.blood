@@ -74,7 +74,7 @@ priv fn unknown_module(name: str, mods: Vec<mdoctor.registry.Module>, kind: mdoc
     2
 }
 
-pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo } {
     match parse(std.os.args()) {
         .Err(why) => {
             std.sys.Stdio.eprintln("mdoctor: $why. Run 'mdoctor help'.")
@@ -89,7 +89,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.St
     }
 }
 
-priv fn run(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+priv fn run(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo } fails { std.sys.IoError } {
     let h = mdoctor.host.detect()
     let mods = mdoctor.registry.modules(h.os)
     let color = !a.no_color && (std.sys.Env.var("NO_COLOR") ?? "").is_empty() && std.sys.Stdio.is_tty(1)
@@ -99,6 +99,7 @@ priv fn run(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std
         "clean" => clean(a, h, mods, p)?,
         "fix" => fix(a, h, mods)?,
         "diagnose" => diagnose(h, p)?,
+        "benchmark" => benchmark(h, p)?,
         "info" => info(h, p)?,
         "list" => {
             say(mdoctor.view.modules(mods))?
@@ -187,6 +188,42 @@ priv fn diagnose(h: mdoctor.host.Host, p: mdoctor.view.Paint) -> u8 needs { std.
     for i in 0..d.sections.len() { say(mdoctor.view.section(p, d.sections[i], i + 1, d.sections.len()))? }
     say(mdoctor.view.diagnosis(p, d))?
     0
+}
+
+priv fn benchmark(h: mdoctor.host.Host, p: mdoctor.view.Paint) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo } fails { std.sys.IoError } {
+    let base = mdoctor.benchmark.find_base(h, std.sys.Env.var("MDOCTOR_BENCH_DIR") ?? "")
+    let kind = ""
+    if base is .Ok(dir) {
+        let probe = mdoctor.benchmark.kind_probe(h, dir)
+        let answers = mdoctor.probe.Answers.new()
+        mdoctor.probe.run([probe.clone()], mut answers)?
+        kind = mdoctor.benchmark.kind(h, dir, answers.text(probe.key()), std.sys.Fs.read_text("/proc/mounts") ?? "")
+    }
+    let place = mdoctor.benchmark.Place { base, kind, mac: h.mac() }
+    let target = mdoctor.benchmark.host(std.sys.Env.var("MDOCTOR_BENCH_HOST") ?? "")
+    progress("Measuring speed. This can take a minute…")
+    // From here on neither a closed pipe nor a signal ends mdoctor by itself, so that it can still
+    // remove the test files.
+    std.sys.Process.ignore_sigpipe()
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    defer std.sys.Signals.close(move signals)?
+    try { if mdoctor.benchmark.run(place, target, p, signals)? { 0 } else { 1 } } catch {
+        mdoctor.probe.Interrupted { signal } => {
+            std.sys.Stdio.eprintln("mdoctor: interrupted")
+            interrupted(signal)
+        },
+        e => fail e,
+    }
+}
+
+/// The exit status shells use for a program that `signal` ended.
+priv fn interrupted(signal: std.sys.Signal) -> u8 {
+    match signal {
+        .Hup => 129,
+        .Int => 130,
+        .Quit => 131,
+        .Term | .Usr1 | .Usr2 => 143,
+    }
 }
 
 priv fn info(h: mdoctor.host.Host, p: mdoctor.view.Paint) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {

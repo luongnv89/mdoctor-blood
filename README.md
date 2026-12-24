@@ -46,13 +46,29 @@ The program is called `mdoctor`, like the original. If you use both, give this o
 | `mdoctor clean --force` | Deletes those items, after asking. `--yes` skips the question. |
 | `mdoctor fix dns` | Prints the commands that fix a problem. Never runs them. |
 | `mdoctor diagnose` | Finds out why a machine is slow: CPU, memory, swap, disk, zombies, open files and connections. Prints remedies, critical ones first. Never runs them. |
+| `mdoctor benchmark` | Measures disk write and read, DNS lookup, HTTPS fetch and gzip speed. Writes a 256 MB file and removes it. |
 | `mdoctor info`, `list`, `history` | System overview, all modules, past scores. |
 
 A full check pings 1.1.1.1 and github.com, looks up google.com, and asks your package managers for updates. It saves the score in `~/.mdoctor-blood/history.jsonl`.
 
+### Benchmark
+
+`mdoctor benchmark` uses `dd`, `nslookup`, `curl` and `gzip`, one after another. Two variables change what it measures:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `MDOCTOR_BENCH_HOST` | Host to look up and to fetch over HTTPS. It can't start with `-` | `example.com` |
+| `MDOCTOR_BENCH_DIR` | Existing, writable folder for the test files | `~/.cache/mdoctor`, on a Mac `~/Library/Caches/mdoctor` |
+
+A disk test that would measure memory is skipped with the reason: the folder is on a file system in memory, or `dd` can't flush the file or read it past the page cache.
+
+The test files are in a private folder of their own. They are removed at the end, and also when you press Ctrl-C or the run gets a HUP, TERM or QUIT signal. Only `kill -9` or a crash can leave a `mdoctor-bench.*` folder behind; you can delete it.
+
+`MDOCTOR_BENCH_DIR` can't be a system folder, your home folder itself, one of its standard folders such as `Documents`, or anything in `/tmp`. Then the disk and gzip tests are skipped; no other folder is used instead.
+
 ## How deleting is kept safe
 
-All deleting goes through one function in [`src/safety.blood`](src/safety.blood). A path is removed only if:
+All deleting is done in [`src/safety.blood`](src/safety.blood). The benchmark removes only the files it made. For everything else there is one function, and it removes a path only if:
 
 - it is strictly inside one of 20 known cache, log or trash folders in your home directory, after links in its parent folders are resolved
 - it is not a protected folder and not a symbolic link
@@ -77,7 +93,8 @@ Deleted items don't go to the Trash and can't be restored. Caches are rebuilt wh
 | `clean` | 14 modules on macOS | 9: trash, caches, logs, downloads (lists only), crash_reports, ios_backups, browser, xcode, dev_caches |
 | `fix` | 9 targets on macOS | 6 |
 | `diagnose` | Yes | The same default limits. A signal that can't be read is shown as unavailable, never as healthy |
-| `benchmark`, `update`, `clean --interactive` | Yes | No |
+| `benchmark` | Yes | The same tests and sizes. `/tmp` is refused also when `MDOCTOR_BENCH_DIR` names it, and a failed `dd` is shown as failed, not as a speed |
+| `update`, `clean --interactive` | Yes | No |
 
 Other differences:
 
@@ -105,6 +122,7 @@ Checks that mostly wait for other programs gain little: `updates` takes about 20
 |---|---|---|---|
 | Tests, build, `check`, `clean` preview | Run | Run | Not run |
 | `clean --force` on real files | **Not run yet** | Run in a container | Not run |
+| `benchmark` | **Not run yet** | Run | Not run |
 
 On macOS, deleting is tested only against an in-memory file system. The Arch reports are tested only with made-up sample output.
 

@@ -33,6 +33,9 @@ test "mistakes on the command line are refused, never guessed" {
     assert bad(["diagnose", "--json"])
     assert bad(["diagnose", "--force"])
     assert bad(["diagnose", "disk"])
+    assert bad(["benchmark", "disk"])
+    assert bad(["benchmark", "--json"])
+    assert bad(["benchmark", "--force"])
 }
 
 test "module names must match exactly" {
@@ -106,4 +109,8 @@ test "every fix has commands" {
         let h = mdoctor.host.Host { os, name: "", home: "/h" }
         for m in mdoctor.registry.of_kind(mdoctor.registry.modules(os), .Fix) { assert !mdoctor.fix.commands(m.name, h).is_empty() }
     }
+}
+
+test "a signal gives the exit status shells use" {
+    assert interrupted(.Hup) == 129 && interrupted(.Int) == 130 && interrupted(.Quit) == 131 && interrupted(.Term) == 143
 }

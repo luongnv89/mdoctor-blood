@@ -93,3 +93,50 @@ pub fn run(probes: Vec<Probe>, mut into: Answers) needs { std.sys.Process } fail
         })
     }
 }
+
+/// A signal asked mdoctor to stop.
+@derive(Copy)
+pub struct Interrupted {
+    pub signal: std.sys.Signal
+}
+
+/// How long a running command goes on after a signal before it is stopped: 20 ms.
+priv const SIGNAL_CHECK_NS: u64 = 20_000_000
+
+/// Runs one command alone, to measure it. Its standard output is dropped. `run` can't be used while
+/// files must be removed after a signal: it would react to the signal only when the command ends.
+pub service Solo default Solo.Live {
+    fn run(p: Probe, signals: std.sys.SignalWatcher) -> Reply from {} fails { std.sys.IoError, Interrupted }
+}
+
+pub layer Solo.Live: Solo needs { std.sys.Process, std.sys.Signals, std.sys.Clock } {
+    fn run(p: Probe, signals: std.sys.SignalWatcher) -> Reply fails { std.sys.IoError, Interrupted } { supervise(p, signals)? }
+}
+
+priv fn stop_on_signal(signals: std.sys.SignalWatcher) needs { std.sys.Signals } fails { std.sys.IoError, Interrupted } {
+    if std.sys.Signals.try_recv(signals)? is .Some(signal) { fail Interrupted { signal } }
+}
+
+priv fn supervise(p: Probe, signals: std.sys.SignalWatcher) -> Reply needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError, Interrupted } {
+    stop_on_signal(signals)?
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, ..std.sys.SpawnOptions.piped() }
+    let start = std.sys.Clock.now()
+    let .Ok(child) = try std.sys.spawn_io(to_command(p), options) else { return Reply {} }
+    let timed_out = try {
+        while child.wait_within(SIGNAL_CHECK_NS)? is .None { stop_on_signal(signals)? }
+        false
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => true,
+        e => {
+            std.sys.IoChild.abort(move child)
+            fail e
+        },
+    }
+    let ms = (std.sys.Clock.now() - start) / 1_000_000
+    if timed_out {
+        std.sys.IoChild.abort(move child)
+        return Reply { started: true, timed_out, ms }
+    }
+    let out = std.sys.IoChild.close(move child)?
+    Reply { started: true, code: exit_code(out.status), err: out.stderr.clone(), ms }
+}
