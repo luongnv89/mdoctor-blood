@@ -48,11 +48,13 @@ pub struct Image {
     pub id: str
     /// The ID of the image that it is built on. Empty when there is none, or Docker doesn't keep it.
     pub parent: str = ""
+    /// The IDs of its layers from the lowest one up, with a comma after each.
+    pub layers: str = ""
     pub tags: Vec<str>
     pub digests: Vec<str>
     pub kb: Option<u64> = .None
     /// The containers that use it, by ID: they were made from it, mount it, or do so with an image that
-    /// is built on it.
+    /// is or can be built on it.
     pub users: Vec<str> = []
     /// It has no name, and others here are built on it. Docker's lists leave it out, and its size is part
     /// of theirs.
@@ -140,6 +142,9 @@ priv fn containers_probe(e: str) -> mdoctor.probe.Probe { query(e, ["container",
 /// Only the IDs. Without the sizes, Docker answers at once.
 priv fn container_ids_probe(e: str) -> mdoctor.probe.Probe { query(e, ["container", "ls", "--all", "--no-trunc"], "{{.ID}}", LIST_SECS) }
 
+/// How many containers there are. Docker's list can leave some out: Docker Desktop hides its own.
+priv fn count_probe(e: str) -> mdoctor.probe.Probe { query(e, ["info"], "{{.Containers}}", LIST_SECS) }
+
 priv const IMAGE_ROW: str = "{{.ID}}|{{.Size}}"
 
 /// Newer versions of Docker leave images without a tag out of this list, so `untagged_probe` asks for
@@ -162,9 +167,9 @@ priv fn users_probe(e: str, containers: Vec<str>) -> mdoctor.probe.Probe { inspe
 /// The ID of every image, also of those that others are only built on.
 priv fn every_image_probe(e: str) -> mdoctor.probe.Probe { query(e, ["image", "ls", "--all", "--no-trunc"], "{{.ID}}", LIST_SECS) }
 
-/// What each image is built on, and its names. Newer versions of Docker leave out what is empty, which
+/// What each image is built on, its names and its layers. Newer versions of Docker leave out what is empty, which
 /// only `index` allows. Older ones can't use `join` together with it.
-priv fn about_probe(e: str, images: Vec<str>) -> mdoctor.probe.Probe { inspect(e, "image", "{{.Id}}|{{with index . \"Parent\"}}{{.}}{{end}}|{{range index . \"RepoTags\"}}{{.}},{{end}}|{{range index . \"RepoDigests\"}}{{.}},{{end}}", images) }
+priv fn about_probe(e: str, images: Vec<str>) -> mdoctor.probe.Probe { inspect(e, "image", "{{.Id}}|{{with index . \"Parent\"}}{{.}}{{end}}|{{range index . \"RepoTags\"}}{{.}},{{end}}|{{range index . \"RepoDigests\"}}{{.}},{{end}}|{{with index . \"RootFS\"}}{{range index . \"Layers\"}}{{.}},{{end}}{{end}}", images) }
 
 priv fn inspect(e: str, what: str, format: str, ids: Vec<str>) -> mdoctor.probe.Probe {
     let p = query(e, [what.clone(), "inspect"], format, LIST_SECS)
@@ -174,7 +179,7 @@ priv fn inspect(e: str, what: str, format: str, ids: Vec<str>) -> mdoctor.probe.
 
 /// The lists that `w` needs.
 priv fn lists(e: str, w: Wanted) -> Vec<mdoctor.probe.Probe> {
-    let v = [containers_probe(e), images_probe(e), untagged_probe(e)]
+    let v = [containers_probe(e), count_probe(e), images_probe(e), untagged_probe(e)]
     if w.dev_caches {
         v.push(cache_probe(e))
         if w.volumes { v.push(volumes_probe(e)) }
@@ -308,6 +313,15 @@ priv struct User {
     mounted: u64
 }
 
+/// `.Err` when Docker has more or fewer containers than the `n` in its list: one that is not in it can use
+/// any image.
+priv fn all_listed(e: str, a: mdoctor.probe.Answers, n: u64) -> Result<(), str> {
+    let f = rows(count_probe(e), a, 1, CONTAINERS)?
+    if f.len() != 1 { return .Err(odd(CONTAINERS)) }
+    let .Some(count) = mdoctor.text.uint(f[0][0]) else { return .Err(odd(CONTAINERS)) }
+    if count == n { .Ok(()) } else { .Err("Docker counts $count container(s), but lists $n") }
+}
+
 /// The images that each container in `list` uses. The list holds IDs.
 priv fn image_users(e: str, list: Vec<str>) -> Result<Vec<User>, str> needs { mdoctor.probe.Batch } {
     if list.is_empty() { return .Ok([]) }
@@ -333,8 +347,11 @@ priv fn every_image(e: str) -> Result<Map<str, Image>, str> needs { mdoctor.prob
     }
     if ids.is_empty() { return .Ok(m) }
     let parents: Vec<str> = []
-    for f in answer(about_probe(e, ids), 4, IMAGES)? {
-        let i = Image { id: f[0].clone(), parent: f[1].clone(), tags: references(f[2]), digests: references(f[3]) }
+    for f in answer(about_probe(e, ids), 5, IMAGES)? {
+        let i = Image { id: f[0].clone(), parent: f[1].clone(), tags: references(f[2]), digests: references(f[3]), layers: f[4].clone() }
+        // There is a comma after each layer, so nothing after the last one.
+        let layers = i.layers.split(",")
+        if (layers.try_pop() ?? "") != "" || (layers.any { l => !image_id(l) }) { return .Err(odd(IMAGES)) }
         if (i.tags.any { t => !usable(t) || tag_repository(t) == t }) || (i.digests.any { d => !usable(d) || digest_repository(d) == d }) { return .Err(odd(IMAGES)) }
         if !i.parent.is_empty() { parents.push(i.parent.clone()) }
         m.insert(f[0].clone(), i)
@@ -356,6 +373,21 @@ priv fn lineage(m: Map<str, Image>, id: str) -> Vec<str> {
     v
 }
 
+/// Whether `upper` has all layers of `lower` and more on top, so it can be built on it. Docker names what
+/// an image was built on only for its older builder.
+priv fn on_top(upper: Image, lower: Image) -> bool { !lower.layers.is_empty() && upper.layers.len() > lower.layers.len() && upper.layers.starts_with(lower.layers) }
+
+/// The image `id` and every image that it is or can be built on. One with the same layers counts, because
+/// a build that changes only settings adds none. So does one without layers, about which nothing is known.
+priv fn below(m: Map<str, Image>, id: str) -> Vec<str> {
+    let v = lineage(m, id)
+    let .Some(i) = m.lookup(id) else { return v }
+    for k in m.keys() {
+        if m.lookup(k) is .Some(other) && i.layers.starts_with(other.layers) && !v.contains(k) { v.push(k.clone()) }
+    }
+    v
+}
+
 /// The ID of the image that a container mounts as `source`, if that is a full ID. Docker takes anything
 /// shorter as a name first, also if it looks like the start of an ID.
 priv fn mounted(source: str) -> Option<str> {
@@ -363,11 +395,11 @@ priv fn mounted(source: str) -> Option<str> {
     if image_id(id) { .Some(id) } else { .None }
 }
 
-/// Adds `users` to the images in `m` that they use, and to those that these are built on. `.Err` when it
+/// Adds `users` to the images in `m` that they use, and to all in `below`. `.Err` when it
 /// can't tell every image that one uses, because then that can be any image:
 /// - It mounts one by a name. Docker keeps only the name, which can belong to another image by now.
 /// - It has more image mounts than it was told to make, so they come from another container.
-/// - An image that it uses is not in `m`.
+/// - An image that it uses is not in `m`, or has no layers, so what it is built on is not known.
 priv fn add_users(users: Vec<User>, mut m: Map<str, Image>) -> Result<(), str> {
     for u in users {
         let who = "container ${mdoctor.view.plain(u.name)}"
@@ -379,8 +411,9 @@ priv fn add_users(users: Vec<User>, mut m: Map<str, Image>) -> Result<(), str> {
         if u.mounted > u.mounts.len() { return .Err("$who has an image mount of another container, and Docker doesn't say which image that is") }
         if u.mounted < u.mounts.len() { return .Err(odd(USERS)) }
         for id in used {
-            if !m.contains(id) { return .Err("$who uses the image ${short(id)}, which is not in Docker's list") }
-            for up in lineage(m, id) {
+            let .Some(image) = m.lookup(id) else { return .Err("$who uses the image ${short(id)}, which is not in Docker's list") }
+            if image.layers.is_empty() { return .Err("$who uses the image ${short(id)}, and Docker doesn't say which layers that has") }
+            for up in below(m, id) {
                 let .Some(i) = m.lookup(up) else { continue }
                 if i.users.contains(u.id) { continue }
                 i.users.push(u.id.clone())
@@ -396,6 +429,7 @@ priv fn add_users(users: Vec<User>, mut m: Map<str, Image>) -> Result<(), str> {
 /// can be images without a name. Docker would remove these on its own with the last one that is built on
 /// them, also when a container mounts one. `NO_PRUNE` prevents that, so they are offered like the others.
 priv fn unused_images(e: str, a: mdoctor.probe.Answers, list: Vec<Row>, users: Vec<User>) -> Result<Vec<Image>, str> needs { mdoctor.probe.Batch } {
+    all_listed(e, a, list.len())?
     let sizes = image_sizes(e, a)?
     if sizes.len() == 0 { return .Ok([]) }
     let m = every_image(e)?
@@ -419,7 +453,7 @@ priv fn unused_images(e: str, a: mdoctor.probe.Answers, list: Vec<Row>, users: V
         i.shared = true
         v.push(i)
     }
-    v.sort_by { x, y => lineage(m, y.id).len().cmp(lineage(m, x.id).len()) }
+    v.sort_by { x, y => if x.layers.len() == y.layers.len() { lineage(m, y.id).len().cmp(lineage(m, x.id).len()) } else { y.layers.len().cmp(x.layers.len()) } }
     .Ok(v)
 }
 
@@ -607,11 +641,14 @@ priv fn still_free(x: mdoctor.tools.Command, id: str) -> Result<(), str> needs {
     // A build can give a name to a new image at any time.
     let again = i.command(x.module, e)
     if again.argv != x.argv || again.place() != x.place() { return .Err(mdoctor.clean.CHANGED.clone()) }
-    if (m.keys().any { k => m.lookup(k) is .Some(other) && other.parent == id }) { return .Err("another image is built on it") }
+    if (m.keys().any { k => m.lookup(k) is .Some(other) && (other.parent == id || on_top(other, i)) }) { return .Err("another image is built on it") }
     // Every container counts, also one that doesn't run. The filter `ancestor` of Docker would not do:
     // it looks only at what a container was made from.
-    let list = [f[0].clone() for f in answer(container_ids_probe(e), 1, CONTAINERS)?]
+    let a = mdoctor.probe.Answers.new()
+    mdoctor.probe.Batch.ask([container_ids_probe(e), count_probe(e)], mut a)
+    let list = [f[0].clone() for f in rows(container_ids_probe(e), a, 1, CONTAINERS)?]
     if (list.any { c => !hex_id(c) }) { return .Err(odd(CONTAINERS)) }
+    all_listed(e, a, list.len())?
     add_users(image_users(e, list)?, mut m)?
     if m.lookup(id) is .Some(now) && !now.users.is_empty() { .Err("a container uses it now") } else { .Ok(()) }
 }

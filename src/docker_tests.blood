@@ -10,6 +10,7 @@ priv const PREFIX: str = "docker --host $E"
 priv const Q_ENDPOINT: str = "docker context inspect --format {{.Endpoints.docker.Host}}"
 priv const Q_VERSION: str = "$PREFIX version --format {{.Server.Version}}"
 priv const Q_CONTAINERS: str = "$PREFIX container ls --all --no-trunc --size --format {{.ID}}|{{.State}}|{{.Size}}|{{.Names}}"
+priv const Q_COUNT: str = "$PREFIX info --format {{.Containers}}"
 priv const Q_IMAGES: str = "$PREFIX image ls --no-trunc --format {{.ID}}|{{.Size}}"
 priv const Q_UNTAGGED: str = "$PREFIX image ls --no-trunc --filter dangling=true --format {{.ID}}|{{.Size}}"
 priv const Q_CACHE: str = "$PREFIX system df --format {{.Type}}|{{.Size}}|{{.Reclaimable}}"
@@ -17,7 +18,7 @@ priv const Q_VOLUMES: str = "$PREFIX volume ls --filter dangling=true --format {
 priv const Q_SIZES: str = "$PREFIX system df --verbose --format {{range .Volumes}}{{.Name}}|{{.Size}}{{println}}{{end}}"
 priv const Q_USERS: str = "$PREFIX container inspect --format {{.Id}}|{{.Name}}|{{.Image}}|{{with index .HostConfig \"Mounts\"}}{{range .}}{{if eq (index . \"Type\") \"image\"}}{{index . \"Source\"}},{{end}}{{end}}{{end}}|{{with index . \"Mounts\"}}{{range .}}{{if eq (index . \"Type\") \"image\"}}+{{end}}{{end}}{{end}} "
 priv const Q_EVERY: str = "$PREFIX image ls --all --no-trunc --format {{.ID}}"
-priv const Q_ABOUT: str = "$PREFIX image inspect --format {{.Id}}|{{with index . \"Parent\"}}{{.}}{{end}}|{{range index . \"RepoTags\"}}{{.}},{{end}}|{{range index . \"RepoDigests\"}}{{.}},{{end}} "
+priv const Q_ABOUT: str = "$PREFIX image inspect --format {{.Id}}|{{with index . \"Parent\"}}{{.}}{{end}}|{{range index . \"RepoTags\"}}{{.}},{{end}}|{{range index . \"RepoDigests\"}}{{.}},{{end}}|{{with index . \"RootFS\"}}{{range index . \"Layers\"}}{{.}},{{end}}{{end}} "
 
 priv const Q_ALL: str = "$PREFIX container ls --all --no-trunc --format {{.ID}}"
 
@@ -36,6 +37,12 @@ priv struct Docker {
     hidden: Vec<str> = []
     /// An image and the one it is built on.
     parents: Vec<(str, str)> = []
+    /// The same, but built by the newer builder: Docker doesn't name the parent. Without a layer of its
+    /// own, an image is in `same` too.
+    bases: Vec<(str, str)> = []
+    same: Vec<str> = []
+    /// Images whose layers Docker doesn't give.
+    bare: Vec<str> = []
     /// A container and what it was told to mount as an image.
     mounts: Vec<(str, str)> = []
     /// A container for each image mount that it got from another one with `--volumes-from`. Docker doesn't
@@ -56,6 +63,25 @@ priv fn made_from(digit: str) -> str { match digit { "a" => "1", "b" | "c" => "2
 
 priv fn parent(d: Docker, digit: str) -> str { std.text.join([image(p.1) for p in d.parents if p.0 == digit], "") }
 
+/// The layers of an image: those of the one it is built on, and one of its own.
+priv fn layers(d: Docker, digit: str) -> str {
+    if d.bare.contains(digit) { return "" }
+    let v: Vec<str> = []
+    let at = digit.clone()
+    while !at.is_empty() && !v.contains(at) {
+        v.push(at.clone())
+        let on = [p.1.clone() for p in d.parents if p.0 == at]
+        for p in d.bases { if p.0 == at { on.push(p.1.clone()) } }
+        at = std.text.join(on, "")
+    }
+    let out = ""
+    for i in 0..v.len() {
+        let one = v[v.len() - 1 - i].clone()
+        if !d.same.contains(one) { out.push("${image(one)},") }
+    }
+    out
+}
+
 /// A mark for each image that the container really mounts.
 priv fn marks(d: Docker, digit: str) -> str { std.text.repeat("+", (d.mounts.filter { m => m.0 == digit }).len() + (d.inherited.filter { c => c == digit }).len()) }
 
@@ -65,6 +91,7 @@ priv fn answers(d: Docker) -> mdoctor.probe.Answers {
     a.say(Q_ENDPOINT, "$E\n")
     a.say(Q_VERSION, "29.2.1\n")
     a.say(Q_CONTAINERS, std.text.join(["${box(c.0)}|${c.1}|${c.2}|${c.3}\n" for c in d.containers], ""))
+    a.say(Q_COUNT, "${d.containers.len()}\n")
     a.say(Q_IMAGES, std.text.join(["${image(i.0)}|${i.1}\n" for i in d.images], ""))
     a.say(Q_UNTAGGED, std.text.join(["${image(i)}|7MB\n" for i in d.untagged], ""))
     a.say(Q_CACHE, "Images|1.5GB|1GB (66%)\nContainers|2MB|2MB (100%)\nLocal Volumes|3MB|3MB (100%)\nBuild Cache|5.76GB|5.12GB\n")
@@ -80,14 +107,14 @@ priv fn answers(d: Docker) -> mdoctor.probe.Answers {
         every.push("${image(i.0)}\n")
         if ids.contains(image(i.0)) { continue }
         ids.push(image(i.0))
-        about.push("${image(i.0)}|${parent(d, i.0)}|${i.2},|${i.3},\n")
+        about.push("${image(i.0)}|${parent(d, i.0)}|${i.2},|${i.3},|${layers(d, i.0)}\n")
     }
     for list in [d.untagged.clone(), d.hidden.clone()] {
         for i in list {
             if ids.contains(image(i)) { continue }
             every.push("${image(i)}\n")
             ids.push(image(i))
-            about.push("${image(i)}|${parent(d, i)}||\n")
+            about.push("${image(i)}|${parent(d, i)}|||${layers(d, i)}\n")
         }
     }
     a.say(Q_EVERY, std.text.join(every, ""))
@@ -178,11 +205,11 @@ test "every state but exited and created counts as in use, with its image" {
 test "Docker is asked in rounds, and only for what the modules need" {
     let known = answers(docker())
     let (_, both) = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(known.clone()) } { looked(ALL, HOME)? }
-    assert both.lines()[0..8].to_vec() == [Q_ENDPOINT.clone(), Q_VERSION.clone(), Q_CONTAINERS.clone(), Q_IMAGES.clone(), Q_UNTAGGED.clone(), Q_CACHE.clone(), Q_VOLUMES.clone(), "$Q_USERS${box("a")} ${box("b")} ${box("c")} ${box("d")}"]
-    assert both.lines().len() == 11 && both.contains("\n$Q_EVERY\n$Q_ABOUT${image("1")} ") && both.ends_with("\n$Q_SIZES\n")
+    assert both.lines()[0..9].to_vec() == [Q_ENDPOINT.clone(), Q_VERSION.clone(), Q_CONTAINERS.clone(), Q_COUNT.clone(), Q_IMAGES.clone(), Q_UNTAGGED.clone(), Q_CACHE.clone(), Q_VOLUMES.clone(), "$Q_USERS${box("a")} ${box("b")} ${box("c")} ${box("d")}"]
+    assert both.lines().len() == 12 && both.contains("\n$Q_EVERY\n$Q_ABOUT${image("1")} ") && both.ends_with("\n$Q_SIZES\n")
     // `system df` takes seconds, and `reclaim` has no use for it.
     let (_, one) = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(known.clone()) } { looked(Wanted { dev_caches: false, ..ALL }, HOME)? }
-    assert one.lines().len() == 8 && !one.contains(" df ") && !one.contains("volume")
+    assert one.lines().len() == 9 && !one.contains(" df ") && !one.contains("volume")
     for p in [endpoint_probe(), version_probe(E)] { assert p.secs == 10 && p.cwd == "/" }
     for p in lists(E, ALL) { assert p.secs == 60 && p.cwd == "/" }
     // The format has spaces, and is one word.
@@ -241,7 +268,7 @@ test "without a full answer, what it is about is left alone and the rest is offe
     // The question, what it is about, and how many containers, images and volumes are still offered.
     for (query, what, kinds, containers, images, volumes) in [
         (Q_CONTAINERS.clone(), "its containers", 2u64, 0u64, 0u64, 2u64), (users.clone(), "the images that its containers use", 2, 0, 0, 2),
-        (Q_IMAGES.clone(), "its images", 1, 2, 0, 2), (Q_UNTAGGED.clone(), "its images", 1, 2, 0, 2), (Q_EVERY.clone(), "its images", 1, 2, 0, 2), (about.clone(), "its images", 1, 2, 0, 2),
+        (Q_COUNT.clone(), "its containers", 1, 2, 0, 2), (Q_IMAGES.clone(), "its images", 1, 2, 0, 2), (Q_UNTAGGED.clone(), "its images", 1, 2, 0, 2), (Q_EVERY.clone(), "its images", 1, 2, 0, 2), (about.clone(), "its images", 1, 2, 0, 2),
         (Q_CACHE.clone(), "its build cache", 1, 2, 3, 2), (Q_VOLUMES.clone(), "its volumes", 1, 2, 3, 0), (Q_SIZES.clone(), "its volumes", 1, 2, 3, 0),
     ] {
         for (r, why) in [
@@ -268,7 +295,9 @@ test "one odd row makes the whole answer useless" {
         // The container whose image is unknown can use any.
         (users.clone(), "${box("a")}|/web|${image("1")}|${image("3")},|+\n", ""), (users.clone(), "|${image("1")}|", "||"), (users.clone(), image("1"), "app:1"), (users.clone(), box("a"), "--all"),
         (Q_IMAGES.clone(), image("4"), "444444444444"), (Q_UNTAGGED.clone(), "sha256:", ""), (Q_IMAGES.clone(), "|2MB", ""),
-        (about.clone(), "${image("4")}||old:1,|,\n", ""), (about.clone(), "old:1", "--force"), (about.clone(), "old:1", "old :1"), (about.clone(), "old:1", "old"), (about.clone(), "app@sha256:", "app:sha256:"),
+        (about.clone(), "${image("4")}||old:1,|,|${image("4")},\n", ""), (about.clone(), "old:1", "--force"), (about.clone(), "old:1", "old :1"), (about.clone(), "old:1", "old"), (about.clone(), "app@sha256:", "app:sha256:"),
+        (about.clone(), "|${image("4")},\n", "|${image("4")}\n"), (about.clone(), "|${image("4")},\n", "|444444444444,\n"), (about.clone(), "|${image("4")},\n", "|,\n"),
+        (Q_COUNT.clone(), "4", "many"), (Q_COUNT.clone(), "4", "-4"), (Q_COUNT.clone(), "4", "4\n4"),
         // What an image is built on must be among them.
         (about.clone(), "${image("4")}||", "${image("4")}|${image("8")}|"), (about.clone(), "${image("4")}||", "${image("4")}|base:1|"), (Q_EVERY.clone(), image("5"), "555555555555"),
         (users.clone(), "|${image("3")},", "|${image("3")}"), (users.clone(), "|${image("3")},", "|a|b,"),
@@ -370,7 +399,7 @@ test "an image goes only if Docker says right before that nothing uses it" {
         let every = "$Q_ABOUT${image("1")} ${image("2")} ${image("3")} ${image("4")} ${image("9")} ${image("5")}"
         let users = "$Q_USERS${box("a")} ${box("b")} ${box("c")} ${box("d")}"
         let (free, asked) = provide { std.sys.MemFs, Canned(answers(with_nine(tags))) } { kept(c) }
-        assert free is .None && asked == "$Q_EVERY\n$every\n$Q_ALL\n$users\n"
+        assert free is .None && asked == "$Q_EVERY\n$every\n$Q_ALL\n$Q_COUNT\n$users\n"
         // A container of any state that mounts it, by its full ID, with or without `sha256:`.
         for (who, source) in [("a", image("9")), ("b", box("9")), ("c", box("9")), ("d", image("9"))] {
             let d = Docker { mounts: [(who.clone(), source.clone())], ..with_nine(tags) }
@@ -388,10 +417,11 @@ test "an image goes only if Docker says right before that nothing uses it" {
         // Without a container there is nothing to look up.
         let none = answers(with_nine(tags))
         none.say(Q_ALL, "")
+        none.say(Q_COUNT, "0\n")
         assert provide { std.sys.MemFs, Canned(none.clone()) } { kept(c) }.0 is .None
         // Any other answer keeps the image.
         let known = answers(with_nine(tags))
-        for (query, what) in [(Q_EVERY.clone(), "its images"), (every.clone(), "its images"), (Q_ALL.clone(), "its containers"), (users.clone(), "the images that its containers use")] {
+        for (query, what) in [(Q_EVERY.clone(), "its images"), (every.clone(), "its images"), (Q_ALL.clone(), "its containers"), (Q_COUNT.clone(), "its containers"), (users.clone(), "the images that its containers use")] {
             for (r, why) in [
                 (mdoctor.probe.Reply {}, "'docker' could not be started"),
                 (mdoctor.probe.Reply { started: true, timed_out: true }, "Docker did not answer about $what within 60 seconds"),
@@ -494,11 +524,59 @@ test "an image is in use through a mount and through every image that is built o
     }
 }
 
+test "an image counts as in use when one in use can be built on it, although Docker doesn't say so" {
+    // Each base is "image and the one it is built on". 1 runs, and 2 is that of stopped containers.
+    for (bases, same, want) in [
+        ("1 4", "", "2 b c, 5"), ("1 7, 7 4", "", "2 b c, 5"), ("2 4", "", "2 b c, 4 b c, 5"), ("3 5, 5 4", "", "2 b c"), ("5 4, 4 2", "", "5, 4, 2 b c"),
+        // It adds only settings, so nothing says which of the two came first.
+        ("1 4", "1", "2 b c, 5"), ("4 1", "4", "2 b c, 5"), ("2 4", "2", "2 b c, 4 b c, 5"),
+        // On another one, or used by none.
+        ("5 4", "", "5, 2 b c, 4"), ("4 1", "", "4, 2 b c, 5"),
+    ] {
+        let d = Docker { hidden: ["7"], ..docker() }
+        for l in parts(bases) { d.bases.push((l[0].clone(), l[1].clone())) }
+        if !same.is_empty() { d.same.push(same.clone()) }
+        let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(d)) } { looked(ALL, HOME)?.0 }
+        assert f.gaps.is_empty() && std.text.join(offered(f), ", ") == want
+    }
+    // A mount counts as well.
+    let d = Docker { bases: [("5", "4")], mounts: [("a", image("5"))], ..docker() }
+    assert std.text.join(offered(provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(d)) } { looked(ALL, HOME)?.0 }), ", ") == "2 b c"
+    // Right before the image goes.
+    let c = remover(nine("app:9", ""))
+    for (base, why) in [(("1", "9"), "a container uses it now"), (("2", "9"), "a container uses it now"), (("4", "9"), "another image is built on it")] {
+        let now = Docker { bases: [base.clone()], ..with_nine("app:9") }
+        assert provide { std.sys.MemFs, Canned(answers(now)) } { kept(c) }.0 == .Some(if base.0 == "4" { why.clone() } else { "another image is built on it" })
+        now.same.push(base.0.clone())
+        assert provide { std.sys.MemFs, Canned(answers(now)) } { kept(c) }.0 == (if base.0 == "4" { .None } else { .Some(why.clone()) })
+    }
+}
+
+test "an image whose layers are not known is in use as long as there is a container" {
+    let seen = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(Docker { bare: ["4"], ..docker() })) } { looked(ALL, HOME)?.0 }
+    assert seen.gaps.is_empty() && std.text.join(offered(seen), ", ") == "2 b c, 5"
+    let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(Docker { bare: ["1"], ..docker() })) } { looked(ALL, HOME)?.0 }
+    assert reasons(f) == ["1 container web uses the image 111111111111, and Docker doesn't say which layers that has"] && f.images.is_empty()
+}
+
+test "no image is offered while Docker has a container that it doesn't list" {
+    for (count, why) in [("5", "Docker counts 5 container(s), but lists 4"), ("0", "Docker counts 0 container(s), but lists 4")] {
+        let a = answers(with_nine("app:9"))
+        a.say(Q_COUNT, "$count\n")
+        let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a.clone()) } { looked(ALL, HOME)?.0 }
+        assert reasons(f) == ["1 $why"] && f.images.is_empty() && f.containers.len() == 2
+        assert provide { std.sys.MemFs, Canned(a.clone()) } { kept(remover(nine("app:9", ""))) }.0 == .Some(why.clone())
+    }
+    let none = answers(Docker { containers: [], ..docker() })
+    none.say(Q_COUNT, "2\n")
+    assert reasons(provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(none.clone()) } { looked(ALL, HOME)?.0 }) == ["1 Docker counts 2 container(s), but lists 0"]
+}
+
 test "an image that is in neither list is offered only without a name" {
     let ids = "${image("1")} ${image("2")} ${image("3")} ${image("4")} ${image("5")} ${image("7")}"
     for (names, want) in [("|", "5, 2 b c, 4, 7"), ("new:1,|", "5, 2 b c, 4"), ("|new@${image("e")},", "5, 2 b c, 4"), ("<none>:<none>,|<none>@<none>,", "5, 2 b c, 4, 7")] {
         let a = answers(Docker { hidden: ["7"], parents: [("5", "7")], ..docker() })
-        a.say("$Q_ABOUT$ids", a.get("$Q_ABOUT$ids").out.replace("${image("7")}|||", "${image("7")}||$names"))
+        a.say("$Q_ABOUT$ids", a.get("$Q_ABOUT$ids").out.replace("${image("7")}||||", "${image("7")}||$names|"))
         let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a.clone()) } { looked(ALL, HOME)?.0 }
         assert f.gaps.is_empty() && std.text.join(offered(f), ", ") == want
     }

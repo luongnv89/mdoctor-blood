@@ -933,7 +933,8 @@ test "a narrow terminal still shows the whole command" {
 }
 
 /// Where the fake Docker keeps what it holds, one thing per line. A container is "ID|state|size|name|image
-/// ID|images that it was told to mount|IDs of images whose mounts it got with `--volumes-from`", an image "ID|size|tags|the image it is built on", a volume
+/// ID|images that it was told to mount|IDs of images whose mounts it got with `--volumes-from`", an image "ID|size|tags|the image it is built on|the
+/// same for one whose builder doesn't tell Docker", a volume
 /// "name|driver|size", and the build cache only its size. The last fields of the first two can be missing.
 priv const CONTAINERS: str = "/docker/containers"
 priv const IMAGES: str = "/docker/images"
@@ -941,6 +942,8 @@ priv const VOLUMES: str = "/docker/volumes"
 priv const CACHE: str = "/docker/cache"
 /// What a Docker that is down says. It runs when the file isn't there.
 priv const DOWN: str = "/docker/down"
+/// Containers that its list leaves out.
+priv const HIDDEN: str = "/docker/hidden"
 /// The questions that Docker got.
 priv const ASKED: str = "/asked"
 
@@ -974,7 +977,13 @@ priv fn named(name: str) -> Option<str> needs { std.sys.Fs } {
 /// What a container really mounts as an image. The real Docker says only how many that are.
 priv fn mounts(c: Vec<str>) -> Vec<str> { [m.clone() for m in "${field(c, 5)},${field(c, 6)}".split(",") if !m.is_empty()] }
 
-/// Whether another image is built on the image `id`.
+/// The layers of the image `id`: those of the one it is built on, and one of its own.
+priv fn layers(id: str) -> str needs { std.sys.Fs } {
+    let i = held(IMAGES).find { i => i[0] == id }
+    if i is .Some(found) { "${layers("${field(found, 3)}${field(found, 4)}")}$id," } else { "" }
+}
+
+/// Whether another image is built on the image `id`, as far as Docker knows.
 priv fn has_child(id: str) -> bool needs { std.sys.Fs } { held(IMAGES).any { i => field(i, 3) == id } }
 
 priv fn ok(lines: Vec<str>) -> mdoctor.probe.Reply { mdoctor.probe.Reply { started: true, code: 0, out: std.text.join(["$l\n" for l in lines], "") } }
@@ -986,6 +995,7 @@ priv fn told(p: mdoctor.probe.Probe) -> mdoctor.probe.Reply needs { std.sys.Fs }
     if q.starts_with("docker context inspect ") { return ok(["unix:///run/docker.sock"]) }
     if q.contains(" version ") { return ok(["29.2.1"]) }
     if q.ends_with(" container ls --all --no-trunc --format {{.ID}}") { return ok([c[0].clone() for c in held(CONTAINERS)]) }
+    if q.contains(" info ") { return ok(["${held(CONTAINERS).len() + held(HIDDEN).len()}"]) }
     if q.contains(" container ls ") { return ok(["${c[0]}|${c[1]}|${c[2]} (virtual 9GB)|${c[3]}" for c in held(CONTAINERS)]) }
     if q.contains(" container inspect ") { return ok(["${c[0]}|/${c[3]}|${c[4]}|${if field(c, 5).is_empty() { "" } else { "${field(c, 5)}," }}|${std.text.repeat("+", mounts(c).len())}" for c in held(CONTAINERS)]) }
     if q.contains(" image ls --all ") { return ok([i[0].clone() for i in held(IMAGES)]) }
@@ -1000,7 +1010,7 @@ priv fn told(p: mdoctor.probe.Probe) -> mdoctor.probe.Reply needs { std.sys.Fs }
         for name in p.argv.slice(7, p.argv.len()) {
             let .Some(id) = named(name) else { return denied("No such image: $name") }
             for i in held(IMAGES) {
-                if i[0] == id { out.push(if p.argv[6] == "{{.Id}}" { id.clone() } else { "$id|${field(i, 3)}|${i[2]},|" }) }
+                if i[0] == id { out.push(if p.argv[6] == "{{.Id}}" { id.clone() } else { "$id|${field(i, 3)}|${i[2]},||${layers(id)}" }) }
             }
         }
         return ok(out)
@@ -1053,7 +1063,7 @@ priv fn image_gone(name: str, prune: bool) -> mdoctor.probe.Reply needs { std.sy
     if tags.len() == 1 && (made || mounted) { return denied("conflict: a container is using its referenced image") }
     tags.retain { t => t != name }
     // It loses the last name too, and stays, when another one is built on it.
-    if !tags.is_empty() || has_child(id) { hold(IMAGES, [if i[0] == id { [id.clone(), i[1].clone(), std.text.join(tags, ","), field(i, 3)] } else { i.clone() } for i in held(IMAGES)])? } else { drop_image(id, prune)? }
+    if !tags.is_empty() || has_child(id) { hold(IMAGES, [if i[0] == id { [id.clone(), i[1].clone(), std.text.join(tags, ","), field(i, 3), field(i, 4)] } else { i.clone() } for i in held(IMAGES)])? } else { drop_image(id, prune)? }
     ok([])
 }
 
@@ -1369,6 +1379,42 @@ test "an image that others are built on goes after them, or stays with them" {
                 }
             }
         }
+    }
+}
+
+test "the base of an image that a container uses stays, although Docker doesn't name it" {
+    // By its ID, the fake Docker would remove it, as the real one does.
+    let base = "${img("6")}|1GB|base:1\n"
+    provide { std.sys.MemFs } {
+        docker()?
+        std.sys.write_text(IMAGES, "$base${img("1")}|5GB|web:1||${img("6")}\n")?
+        assert image_gone(img("6"), false)?.ok() && held(IMAGES).len() == 1
+    }
+    for (child, stuck, goes) in [("${img("1")}|5GB|web:1", "", false), ("${img("2")}|256MB|db:1", "", true), ("${img("2")}|256MB|db:1", "container rm", false), ("${img("5")}|N/A|", "", true), ("${img("5")}|N/A|", "image rm --no-prune ${img("5")}", false)] {
+        provide { Machine, Recorder(.Cleans), Answering, Engine(stuck), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            docker()?
+            let text = std.sys.Fs.read_text(IMAGES)?
+            std.sys.write_text(IMAGES, "$base${text.replace("$child\n", "$child||${img("6")}\n")}")?
+            let r = cleaned("clean --force --yes -m reclaim", "", false)?
+            assert r.status == (if stuck.is_empty() { 0 } else { 1 }) && (held(IMAGES).any { i => i[0] == img("6") }) == !goes
+            assert r.out.contains("Docker image base:1") == (goes || !stuck.is_empty())
+            if goes { assert (started().find(child[0..71]) ?? 9999) < (started().find(img("6")) ?? 0) }
+        }
+    }
+}
+
+test "all images stay while Docker's list leaves a container out" {
+    provide { Machine, Recorder(.Cleans), Answering, Engine(""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        docker()?
+        std.sys.write_text(HIDDEN, "${box("e")}\n")?
+        let r = cleaned("clean --force --yes -m reclaim", "", false)?
+        assert r.status == 0 && held(IMAGES).len() == 4 && held(CONTAINERS).len() == 1 && r.out.contains("  Docker images — Docker counts 4 container(s), but lists 3\n")
+    }
+    // It starts while the commands run.
+    provide { Machine, Recorder(.Cleans), Answering, Engine(""), Afterwards(HIDDEN, "", "${box("e")}\n"), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        docker()?
+        let r = cleaned("clean --force --yes -m reclaim", "", false)?
+        assert r.status == 0 && held(IMAGES).len() == 4 && logged(r)?.contains("1970-01-01T00:00:00Z reclaim Docker image db:1 (222222222222) skipped: Docker counts 2 container(s), but lists 1")
     }
 }
 
