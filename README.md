@@ -83,6 +83,20 @@ Other differences:
 - **Scores can differ.** The formula is the same, but a large folder counts once instead of once more for each large folder inside it.
 - **Less is collected.** Public IP address and Wi-Fi signal are not looked up, and no `sudo` is used.
 
+### Speed
+
+One benchmark on one Mac, over the modules both versions have (medians):
+
+| | Original (Bash) | This version |
+|---|---|---|
+| `version` (startup) | 47 ms | 3 ms |
+| `check -m disk` | 79 ms | 6 ms |
+| `check -m security` | 351 ms | 108 ms |
+| `check -m homebrew` | 8.71 s | 7.55 s |
+| `clean -m logs` (preview) | 179 ms | 50 ms |
+
+Checks that mostly wait for other programs gain little: `updates` takes about 20 s in both. For some modules, such as `storage`, the two versions do different work, so their times can't be compared directly. [All results, method and caveats](docs/benchmark.md).
+
 ## Status
 
 | | macOS (Apple Silicon) | Ubuntu 24.04 (arm64) | Arch |
