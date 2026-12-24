@@ -258,7 +258,7 @@ Other differences:
 - **`history 2` compares its first line too.** The original writes `-` there, also when there was an earlier run.
 - **`FORCE_COLOR` draws no boxes in a pipe.** The original draws them there too. This version only adds colors to the plain text.
 - **Scores can differ.** The formula is the same, but a large folder counts once instead of once more for each large folder inside it, and the applications over 1 GB are one warning that names them all.
-- **Less is collected.** Public IP address and Wi-Fi signal are not looked up, and no `sudo` is used.
+- **Less is collected.** Public IP address and Wi-Fi signal are not looked up, and no `sudo` is used. So firewall rules that only root can read are not counted.
 
 ### Speed
 

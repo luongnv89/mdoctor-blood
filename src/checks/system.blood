@@ -5,9 +5,12 @@ priv const MDUTIL: str = "mdutil -s /"
 priv const SOFTWAREUPDATE: str = "softwareupdate -l"
 priv const FIREWALL: str = "/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate"
 priv const AUTO_LOGIN: str = "defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser"
+/// Tells without root whether the SSH server is loaded. `systemsetup -getremotelogin` needs root.
+priv const REMOTE_LOGIN: str = "launchctl print system/com.openssh.sshd"
 priv const LSOF: str = "lsof -nP -iTCP -sTCP:LISTEN"
 priv const LOGIN_ITEMS: str = "osascript -e tell application \"System Events\" to get the name of every login item"
 priv const UNITS: str = "systemctl list-unit-files --state=enabled --type=service --no-pager --no-legend"
+priv const USER_UNITS: str = "systemctl --user list-unit-files --state=enabled --type=service --no-pager --no-legend"
 priv const FAILED_UNITS: str = "systemctl --failed --no-pager --no-legend --plain"
 
 pub fn system_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
@@ -189,10 +192,13 @@ pub fn security_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
     if h.mac() {
         return [
             mdoctor.probe.cmd(FIREWALL, 10), mdoctor.probe.cmd("fdesetup status", 10), mdoctor.probe.cmd("csrutil status", 10), mdoctor.probe.cmd("spctl --status", 10),
-            mdoctor.probe.cmd("launchctl list", 10), mdoctor.probe.cmd(AUTO_LOGIN, 10), mdoctor.probe.cmd(LSOF, 15),
+            mdoctor.probe.cmd("launchctl list", 10), mdoctor.probe.cmd(AUTO_LOGIN, 10), mdoctor.probe.cmd(REMOTE_LOGIN, 10), mdoctor.probe.cmd(LSOF, 15),
         ]
     }
-    let v = [mdoctor.probe.cmd("ufw status", 10), mdoctor.probe.cmd("lsblk -no TYPE", 10), mdoctor.probe.cmd("systemctl is-active ssh sshd", 10), mdoctor.probe.cmd("ss -tln", 15)]
+    let v = [
+        mdoctor.probe.cmd("ufw status", 10), mdoctor.probe.cmd("/usr/sbin/ufw status", 10), mdoctor.probe.cmd("iptables --version", 10),
+        mdoctor.probe.cmd("/usr/sbin/iptables --version", 10), mdoctor.probe.cmd("lsblk -no TYPE", 10), mdoctor.probe.cmd("systemctl is-active ssh sshd", 10), mdoctor.probe.cmd("ss -tln", 15),
+    ]
     if h.os == mdoctor.host.Os.Debian { v.push(mdoctor.probe.cmd("dpkg -l", 30)) }
     v
 }
@@ -246,6 +252,14 @@ priv fn security_mac(mut s: mdoctor.report.Section, a: mdoctor.probe.Answers) {
     let jobs = a.text("launchctl list")
     if jobs.contains("com.apple.screensharing") { s.info("Screen Sharing: active") }
     if jobs.contains("com.apple.RemoteDesktop") { s.info("Remote Management: active") }
+    let ssh = a.get(REMOTE_LOGIN)
+    if ssh.ok() {
+        s.info("Remote Login (SSH): on")
+    } else if !ssh.timed_out && "${ssh.out}${ssh.err}".contains("Could not find service") {
+        s.ok("Remote Login (SSH): off")
+    } else {
+        s.info("Remote Login (SSH): could not determine")
+    }
     let auto = a.text(AUTO_LOGIN)
     if !auto.is_empty() {
         s.warn("Automatic login enabled for user: $auto")
@@ -253,10 +267,19 @@ priv fn security_mac(mut s: mdoctor.report.Section, a: mdoctor.probe.Answers) {
     }
 }
 
+/// The reply to `line` when its program is in `PATH`, else the reply of the one in `/usr/sbin`. On
+/// Debian that folder is not in the `PATH` of a normal user.
+priv fn sbin(a: mdoctor.probe.Answers, line: str) -> mdoctor.probe.Reply {
+    let r = a.get(line)
+    if r.started { r } else { a.get("/usr/sbin/$line") }
+}
+
 priv fn security_linux(mut s: mdoctor.report.Section, h: mdoctor.host.Host, a: mdoctor.probe.Answers) {
-    let ufw = a.get("ufw status")
-    if !ufw.started {
-        s.info("Firewall (ufw): not installed")
+    let ufw = sbin(a, "ufw status")
+    if !ufw.started && sbin(a, "iptables --version").started {
+        s.info("Firewall: ufw is not installed; iptables is present, but its rules need root to verify")
+    } else if !ufw.started {
+        s.info("No firewall tool found (ufw or iptables)")
     } else if ufw.out.contains("Status: active") {
         s.ok("Firewall (ufw): active")
     } else if ufw.out.contains("Status: inactive") {
@@ -289,7 +312,7 @@ pub fn startup_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
             secs: 10
         }]
     }
-    [mdoctor.probe.cmd(UNITS, 10), mdoctor.probe.cmd(FAILED_UNITS, 10)]
+    [mdoctor.probe.cmd(UNITS, 10), mdoctor.probe.cmd(USER_UNITS, 10), mdoctor.probe.cmd(FAILED_UNITS, 10)]
 }
 
 pub fn startup(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Section needs { std.sys.Fs } {
@@ -331,6 +354,10 @@ priv fn startup_linux(mut s: mdoctor.report.Section, a: mdoctor.probe.Answers) {
     }
     if units.ok() { s.info("Enabled systemd services: ${mdoctor.text.count_lines(units.out)}") } else {
         s.info("Enabled systemd services: could not determine (systemd unreachable)")
+    }
+    let user = a.get(USER_UNITS)
+    if user.ok() { s.info("Enabled user-level systemd services: ${mdoctor.text.count_lines(user.out)}") } else {
+        s.info("Enabled user-level systemd services: could not determine (user systemd unreachable)")
     }
     let failed = a.get(FAILED_UNITS)
     if !failed.ok() {
