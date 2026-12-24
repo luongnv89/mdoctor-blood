@@ -61,7 +61,7 @@ The new program is downloaded with `curl` into a private folder beside the insta
 curl -fsSL https://raw.githubusercontent.com/luongnv89/mdoctor-blood/main/uninstall.sh | sh
 ```
 
-Add the same `--name` and `--dir` if you chose them. This removes the program and nothing else. Your scores and the cleanup log in `~/.mdoctor-blood` and your whitelist in `~/.config/mdoctor`, which the original also uses, are kept.
+Add the same `--name` and `--dir` if you chose them. This removes the program and nothing else. Your scores, the [reports](#report) and the cleanup log in `~/.mdoctor-blood` and your whitelist in `~/.config/mdoctor`, which the original also uses, are kept.
 
 ### Build from source
 
@@ -83,7 +83,7 @@ If you also use the original, give this one another name with `-o`.
 | Command | What it does |
 |---|---|
 | `mdoctor` | Lists the commands with their risk. |
-| `mdoctor check` | Runs every health check and gives a score. Reads only. |
+| `mdoctor check` | Runs every health check, gives a score and saves a [report](#report). Changes nothing else. |
 | `mdoctor check -m disk` | Runs one check. |
 | `mdoctor check --json` | Writes JSON with the same fields as the original. |
 | `mdoctor clean` | Lists what a cleanup would delete. Deletes nothing. |
@@ -109,7 +109,16 @@ $ mdoctor check -m disk --json --debug > report.json
 
 `result` is `exit:` with the exit status, `timed-out`, `not-started` or `stopped` (by a signal to mdoctor). Programs that run together are listed when all of them have ended.
 
-A full check pings 1.1.1.1 and github.com, looks up google.com, and asks your package managers for updates. It saves the score in `~/.mdoctor-blood/history.jsonl`.
+A full check pings 1.1.1.1 and github.com, looks up google.com, and asks your package managers for updates. It saves the score in `~/.mdoctor-blood/history.jsonl` and a [report](#report).
+
+### Report
+
+A full check, also with `--json`, saves a Markdown report as `~/.mdoctor-blood/report.md`. `check -m` saves none. The report has the score, the next steps and every finding. When a package manager reports something, such as problems found by `brew doctor` or a list of outdated packages, its complete output is in the report too, so you don't have to run it again.
+
+- The report before it is kept as `report.1.md`. There are never more than two.
+- Tool output can hold private details, such as your user name, folders and installed packages, so only you can read the files. Read a report before you share it.
+- Without `--json`, the last line of the output says where the report is.
+- If the report can't be saved, mdoctor says why on stderr. The exit status doesn't change.
 
 ### Output on a terminal and in a pipe
 
