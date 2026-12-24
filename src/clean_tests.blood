@@ -239,6 +239,26 @@ test "a forced run keeps only what both plans hold" {
     assert both.len() == 1 && both[0].path == "/b"
 }
 
+test "each skipped path has the module that skipped it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Users/ada/Library/Caches/com.apple.Safari/x")?
+        let p = Plan.new()
+        for m in ["caches", "browser"] { plan(m, ctx(.MacOs, ["COMM", "Safari"]), mut p) }
+        assert [s.module.clone() for s in p.skipped] == ["caches", "browser"]
+    }
+}
+
+test "a target that the later plan drops keeps that plan's reason, if there is one" {
+    let a: Vec<Target> = []
+    for x in ["/a/b", "/a/b/c", "/a/bc", "/x"] { a.push(Target { module: "m", path: x.clone() }) }
+    let b = Plan.new()
+    b.targets.push(Target { module: "m", path: "/x" })
+    b.skipped.push(Skipped { module: "m", path: "/a/b", why: "Safari is running" })
+    b.skipped.push(Skipped { module: "other", path: "/a/bc", why: "not this one" })
+    let left = dropped(a, b)
+    assert ["${s.module} ${s.path}: ${s.why}" for s in left] == ["m /a/b: Safari is running", "m /a/b/c: Safari is running", "m /a/bc: changed since the preview"]
+}
+
 test "sizes come from du" {
     let t: Vec<Target> = [Target { module: "m", path: "/a b" }]
     let a = mdoctor.probe.Answers.new()

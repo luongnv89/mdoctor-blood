@@ -135,10 +135,13 @@ priv struct Ran {
     /// Whether the file in the Trash (module 1) and the one in the npm cache (module 7) are still there.
     trash: bool
     npm: bool
+    /// The cleanup log, empty when there is none.
+    log: str
 }
 
 priv const TRASHED: str = "/home/ada/.local/share/Trash/files/old"
 priv const CACHED: str = "/home/ada/.npm/entry"
+priv const LOG: str = "/home/ada/.mdoctor-blood/cleanup.jsonl"
 
 /// The files are in memory. `ps` and `du` are real, but they only read, and the home folder they are
 /// asked about doesn't exist.
@@ -154,11 +157,11 @@ priv fn cleaned(line: str, typed: str, terminal: bool) -> Ran needs { std.test.A
     std.sys.Stdio.Capture.feed_text(typed)
     let .Ok(a) = parse(mdoctor.text.words(line)) else {
         assert false
-        return Ran { status: 255, out: "", err: "", trash: false, npm: false }
+        return Ran { status: 255, out: "", err: "", trash: false, npm: false, log: "" }
     }
     let h = mdoctor.host.Host { os: .Debian, name: "", home: "/home/ada" }
     let status = clean(a, h, mdoctor.registry.modules(.Debian), mdoctor.view.Paint { on: false })?
-    Ran { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()?, trash: std.sys.Fs.exists(TRASHED)?, npm: std.sys.Fs.exists(CACHED)? }
+    Ran { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()?, trash: std.sys.Fs.exists(TRASHED)?, npm: std.sys.Fs.exists(CACHED)?, log: std.sys.Fs.read_text(LOG) ?? "" }
 }
 
 test "only the chosen modules are cleaned" {
@@ -219,6 +222,153 @@ test "a forced run deletes the old reports at home and only lists those of the s
         assert !r.out.contains("Large files in Downloads")
         for f in system { assert std.sys.Fs.exists(f)? }
     }
+}
+
+/// Files that can't be deleted: `stuck` is denied, and `frozen` is on a read-only file system. When
+/// mdoctor comes to `stuck`, another program has just deleted `vanishing`.
+priv layer std.sys.Fs.Stubborn: std.sys.Fs needs { std.sys.Fs } {
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if path.ends_with("/stuck") {
+            std.sys.Fs.remove_tree("$TRASH/vanishing")?
+            fail std.sys.io_of(std.os.EACCES, path)
+        }
+        if path.ends_with("/frozen") { fail std.sys.io_of(std.os.EROFS, path) }
+        std.sys.Fs.remove_tree(path)?
+    }
+    ..
+}
+
+/// A log that can't be opened.
+priv layer std.sys.Fs.NoLog: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.EACCES, path.display_safe())
+    }
+    ..
+}
+
+/// While the user reads the question, another program takes `old` out of the Trash.
+priv layer std.sys.Stdio.Slow: std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.remove_tree(TRASHED)?
+        std.sys.Stdio.read_in(mut into)?
+    }
+    ..
+}
+
+priv const TRASH: str = "/home/ada/.local/share/Trash/files"
+
+/// Puts `names` in the Trash, beside `old`.
+priv fn trash(names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(TRASH)?
+    for n in names { std.sys.write_text("$TRASH/$n", "x")? }
+}
+
+/// The entries of `r`'s log as "time module path outcome: reason", sorted.
+priv fn logged(r: Ran) -> Vec<str> fails { std.json.Bad } {
+    let v: Vec<str> = []
+    for l in r.log.lines() {
+        let e = std.json.decode<mdoctor.cleanup_log.Entry>(l)?
+        v.push("${e.timestamp} ${e.module} ${e.path} ${e.outcome}: ${e.reason}")
+    }
+    v.sort()
+    v
+}
+
+test "a forced run logs the time, each path and its outcome" {
+    let r = provide { Machine, std.sys.Fs.Stubborn } {
+        trash(["stuck", "vanishing", "quote \" é", "line\nbreak"])?
+        std.sys.Fs.symlink("/home/ada/Documents", "$TRASH/link")?
+        cleaned("clean --force --yes -m trash", "", false)?
+    }
+    let at = "1970-01-01T00:00:00Z trash $TRASH"
+    assert r.status == 1 && !r.trash && r.npm
+    assert logged(r)? == [
+        "$at/line\nbreak skipped: contains control characters",
+        "$at/link skipped: a symbolic link",
+        "$at/old deleted: ",
+        "$at/quote \" é deleted: ",
+        "$at/stuck failed: Permission denied",
+        "$at/vanishing skipped: already gone",
+    ]
+    assert r.out.contains("/line?break — contains control characters\n")
+}
+
+test "only a confirmed forced run writes a log" {
+    let preview = provide { Machine } { cleaned("clean", "", true)? }
+    assert preview.trash && preview.log.is_empty() && !preview.out.contains("== Result ==")
+    let refused = provide { Machine } { cleaned("clean --force", "n\n", true)? }
+    assert refused.trash && refused.log.is_empty() && !refused.out.contains("== Result ==")
+}
+
+test "the summary counts what was deleted, failed and skipped in each module" {
+    let r = provide { Machine, std.sys.Fs.Stubborn } {
+        trash(["stuck", "frozen", "vanishing"])?
+        std.sys.Fs.make_dir_all("/home/ada/.npm")?
+        std.sys.Fs.symlink("/home/ada/Documents", "/home/ada/.npm/link")?
+        cleaned("clean -i --force --yes", "1,3,7\n", false)?
+    }
+    // logs, module 3, had nothing to do.
+    assert r.out.ends_with("\n== Result ==\n  trash          1 deleted, 2 failed, 1 skipped\n  dev_caches     1 deleted, 0 failed, 1 skipped\n\nDeleted 2 item(s), about 0 KB.\nLog: ~/.mdoctor-blood/cleanup.jsonl\n")
+}
+
+test "each failure is shown with its reason and a next step" {
+    let r = provide { Machine, std.sys.Fs.Stubborn } {
+        trash(["stuck", "frozen"])?
+        cleaned("clean --force --yes -m trash", "", false)?
+    }
+    assert r.status == 1
+    assert r.out.contains("  not deleted: ~/.local/share/Trash/files/stuck — Permission denied\n    Next step: Look at the owner and the permissions")
+    assert r.out.contains("  not deleted: ~/.local/share/Trash/files/frozen — Read-only file system\n    Next step: The file system is read-only.")
+}
+
+test "a log that can't be written is reported once and changes nothing else" {
+    for name in ["other", "stuck"] {
+        let good = provide { Machine, std.sys.Fs.Stubborn } {
+            trash([name.clone(), "more"])?
+            let r = cleaned("clean --force --yes -m trash", "", false)?
+            assert std.sys.Fs.exists("$TRASH/$name")? == (name == "stuck") && !std.sys.Fs.exists("$TRASH/more")?
+            r
+        }
+        let bad = provide { Machine, std.sys.Fs.Stubborn, std.sys.Fs.NoLog } {
+            trash([name.clone(), "more"])?
+            let r = cleaned("clean --force --yes -m trash", "", false)?
+            assert std.sys.Fs.exists("$TRASH/$name")? == (name == "stuck") && !std.sys.Fs.exists("$TRASH/more")?
+            r
+        }
+        assert good.err.is_empty() && good.log.lines().len() == 3
+        assert bad.log.is_empty()
+        assert bad.err == "mdoctor: could not write the cleanup log $LOG: Permission denied. The cleanup goes on without it.\n"
+        assert bad.status == good.status && !bad.trash && bad.npm && good.npm
+        assert "${bad.out}Log: ~/.mdoctor-blood/cleanup.jsonl\n" == good.out
+    }
+}
+
+test "what changed since the preview is skipped with a reason" {
+    let r = provide { Machine, std.sys.Stdio.Slow } {
+        trash(["other"])?
+        cleaned("clean --force -m trash", "y\n", true)?
+    }
+    assert r.status == 0
+    assert logged(r)? == ["1970-01-01T00:00:00Z trash $TRASHED skipped: changed since the preview", "1970-01-01T00:00:00Z trash $TRASH/other deleted: "]
+    assert r.out.contains("  trash          1 deleted, 0 failed, 1 skipped\n")
+}
+
+test "a forced run with nothing to delete asks nothing, but records what it left alone" {
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/home/ada/.gradle/caches")?
+        std.sys.Fs.symlink("/home/ada/Documents", "/home/ada/.gradle/caches/link")?
+        std.sys.Fs.make_dir_all("/home/ada/.config/mdoctor")?
+        std.sys.write_text("/home/ada/.config/mdoctor/cleanup_whitelist", "~/.npm\n")?
+        let r = cleaned("clean --force -m dev_caches", "", false)?
+        assert r.status == 0 && r.npm && r.err.is_empty()
+        assert logged(r)? == [
+            "1970-01-01T00:00:00Z dev_caches /home/ada/.gradle/caches/link skipped: a symbolic link",
+            "1970-01-01T00:00:00Z dev_caches $CACHED skipped: protected by your whitelist",
+        ]
+        assert r.out.contains("  dev_caches     0 deleted, 0 failed, 2 skipped\n\nDeleted 0 item(s)")
+    }
+    let none = provide { Machine } { cleaned("clean --force -m crash_reports", "", false)? }
+    assert none.status == 0 && none.log.is_empty() && none.out.ends_with("Total: 0 item(s), about 0 KB.\n")
 }
 
 test "the score matches the original's formula" {
