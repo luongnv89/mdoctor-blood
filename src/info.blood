@@ -62,12 +62,20 @@ priv fn field(s: str, key: str) -> str {
     ""
 }
 
-/// The installed tools, each with its version or with a note why there is none.
-pub fn tools(a: mdoctor.probe.Answers) -> Vec<(str, str)> {
-    [(t.split(" ")[0].clone(), version(t, a.get(t))) for t in TOOLS if a.get(t).started]
+/// The tools that have a program in `PATH`. One that is there may still fail to start, such as a
+/// script whose interpreter is gone.
+pub fn installed() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let names = [t.split(" ")[0].clone() for t in TOOLS]
+    [n.clone() for n in names if std.sys.which(n, .BinaryOnly) is .Some(_)]
+}
+
+/// The tools that ran or are in `found`, each with its version or with a note why there is none.
+pub fn tools(a: mdoctor.probe.Answers, found: Vec<str>) -> Vec<(str, str)> {
+    [(t.split(" ")[0].clone(), version(t, a.get(t))) for t in TOOLS if a.get(t).started || found.contains(t.split(" ")[0])]
 }
 
 priv fn version(command: str, r: mdoctor.probe.Reply) -> str {
+    if !r.started { return "installed (version check did not start)" }
     if r.timed_out { return "installed (version check timed out)" }
     if r.code != 0 {
         if command == "java -version" && "${r.err}${r.out}".contains(NO_JAVA) { return "placeholder only (no Java runtime installed)" }
@@ -77,7 +85,7 @@ priv fn version(command: str, r: mdoctor.probe.Reply) -> str {
     let text = if command == "java -version" { r.err } else { r.out }
     for l in text.lines() {
         let found = l.trim()
-        if found.is_empty() || found.starts_with("Picked up ") { continue }
+        if found.is_empty() || found.starts_with("Picked up ") || found.starts_with("NOTE: Picked up ") { continue }
         // The rest of the line is the folder of pip, which can be in the user's home.
         if command == "pip3 --version" && found.starts_with("pip ") { return mdoctor.text.words(found)[1].clone() }
         return found

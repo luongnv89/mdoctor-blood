@@ -21,7 +21,7 @@ priv fn cpu(cpuinfo: str, lscpu: str, nproc: str) -> str {
 priv fn only(command: str, move r: mdoctor.probe.Reply) -> str {
     let a = mdoctor.probe.Answers.new()
     a.put(command, move r)
-    std.text.join(["${t.0}: ${t.1}" for t in tools(a)], "\n")
+    std.text.join(["${t.0}: ${t.1}" for t in tools(a, [])], "\n")
 }
 
 test "the user, the shell and the CPU of a Mac" {
@@ -51,12 +51,12 @@ test "a fact without an answer is unknown, never empty" {
 
 test "installed tools are listed with their version, the others are left out" {
     let a = mdoctor.probe.Answers.new()
-    assert tools(a).is_empty()
+    assert tools(a, []).is_empty()
     a.say("pip3 --version", "pip 25.3 from /home/ada/lib/python3.13/site-packages/pip (python 3.13)\n")
     a.say("code --version", "1.99.0\n0123abcd\narm64\n")
-    a.put("java -version", mdoctor.probe.Reply { started: true, code: 0, err: "Picked up JAVA_TOOL_OPTIONS: -Xmx1g\nopenjdk version \"21.0.1\" 2023-10-17\nOpenJDK Runtime Environment\n" })
+    a.put("java -version", mdoctor.probe.Reply { started: true, code: 0, err: "NOTE: Picked up JDK_JAVA_OPTIONS: -Xms1g\nPicked up JAVA_TOOL_OPTIONS: -Xmx1g\nopenjdk version \"21.0.1\" 2023-10-17\nOpenJDK Runtime Environment\n" })
     a.say("git --version", "git version 2.43.0\n")
-    assert tools(a) == [("git", "git version 2.43.0"), ("pip3", "25.3"), ("code", "1.99.0"), ("java", "openjdk version \"21.0.1\" 2023-10-17")]
+    assert tools(a, []) == [("git", "git version 2.43.0"), ("pip3", "25.3"), ("code", "1.99.0"), ("java", "openjdk version \"21.0.1\" 2023-10-17")]
 }
 
 test "a tool whose version can't be read is listed with a note" {
@@ -64,6 +64,14 @@ test "a tool whose version can't be read is listed with a note" {
         assert only(command, mdoctor.probe.Reply { started: true, code: 3, out: "no such thing\n", err: "broken\n" }) == "$name: installed (version check failed, exit 3)"
         assert only(command, mdoctor.probe.Reply { started: true, timed_out: true }) == "$name: installed (version check timed out)"
         assert only(command, mdoctor.probe.Reply { started: true, code: 0, out: "\n", err: "\n" }) == "$name: installed (version unknown)"
+    }
+}
+
+test "a tool that is there but can't be started is listed with a note" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("PATH", "/bin")])?) } {
+        std.sys.Fs.make_dir_all("/bin")?
+        for name in ["pip3", "other"] { std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/bin/$name"), .Truncate, 0o755)?)? }
+        assert tools(mdoctor.probe.Answers.new(), installed()) == [("pip3", "installed (version check did not start)")]
     }
 }
 

@@ -393,7 +393,7 @@ priv fn info(h: mdoctor.host.Host, p: mdoctor.view.Paint) -> u8 needs { std.sys.
     for n in names {
         if mdoctor.checks.report(n, h, answers) is .Some(s) { sections.push(s.clone()) }
     }
-    say(mdoctor.view.info(p, std.sys.Env.hostname() ?? "unknown", sections, mdoctor.info.tools(answers)))?
+    say(mdoctor.view.info(p, std.sys.Env.hostname() ?? "unknown", sections, mdoctor.info.tools(answers, mdoctor.info.installed())))?
     0
 }
 
