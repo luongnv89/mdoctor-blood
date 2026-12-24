@@ -225,6 +225,72 @@ test "every target of every module passes the guard's policy" {
     }
 }
 
+test "a folder has a cleaner exactly when a module of this machine has a target in it" {
+    provide { std.sys.MemFs } {
+        let holding = [
+            ".Trash", ".local/share/Trash/files", ".local/share/Trash/info", ".npm", ".yarn/cache", ".local/share/pnpm/store", "miniconda3/pkgs", "anaconda3/pkgs",
+            ".m2/repository", ".gradle/caches", "go/pkg/mod/cache", ".cargo/registry/cache", ".cache/uv", ".cache/huggingface", ".ollama", ".config",
+            "Library/Caches/com.example.app", "Library/Caches/Homebrew", "Library/Caches/Homebrew/downloads", "Library/pnpm/store", "Library/Developer/Xcode/DerivedData", "Library/Developer/Xcode/Archives",
+            "Library/Developer/Xcode/UserData", "Library/Developer/CoreSimulator/Caches", "Library/Developer/CoreSimulator/Devices",
+            "Library/Application Support/MobileSync/Backup", "Library/Application Support/App",
+        ]
+        // The folders above are asked for, and those around them that the storage check measures.
+        let asked: Vec<str> = [
+            ".yarn", ".local/share/Trash", ".local/share/pnpm", ".m2", ".gradle", "go", ".cargo", ".cache", "Library/Caches", "Library/Developer/Xcode",
+            "Library/Developer/CoreSimulator", "Library/Application Support/MobileSync",
+        ]
+        for d in holding {
+            put("$HOME/$d/entry/file", 400)?
+            age("$HOME/$d/entry", 400)?
+            asked.push(d.clone())
+        }
+        for os in [mdoctor.host.Os.MacOs, mdoctor.host.Os.Debian, mdoctor.host.Os.Arch] {
+            let c = ctx(os, [])
+            let modules = [m.name.clone() for m in mdoctor.registry.of_kind(mdoctor.registry.modules(os), .Clean)]
+            let named: u64 = 0
+            for d in asked {
+                let path = "$HOME/$d"
+                let found = cleaner(path, c.host)
+                if found is .Some(x) {
+                    named += 1
+                    assert modules.contains(x.module)
+                    let p = Plan.new()
+                    plan(x.module, c, mut p)
+                    for place in x.places {
+                        assert place.dir == path || place.dir.starts_with("$path/")
+                        // The place, something in it, or the folder it is in goes.
+                        assert paths(p).any { t => t == place.dir || t.starts_with("${place.dir}/") || place.dir.starts_with("$t/") }
+                    }
+                }
+                let all = Plan.new()
+                for m in modules { plan(m, c, mut all) }
+                assert found is .Some(_) == (paths(all).any { t => t == path || t.starts_with("$path/") || path.starts_with("$t/") })
+            }
+            assert named > 10
+        }
+    }
+}
+
+test "a cleaner says which part of a folder goes, and from which age on" {
+    provide { std.sys.MemFs } {
+        let mac = ctx(.MacOs, []).host
+        let linux = ctx(.Debian, []).host
+        for d in [".gradle/caches/x", ".gradle/wrapper", "Library/Application Support/MobileSync/Backup/x", ".Trash/x", ".npm"] { std.sys.Fs.make_dir_all("$HOME/$d")? }
+        let .Some(part) = cleaner("$HOME/.gradle", linux) else { assert false }
+        assert part.module == "dev_caches" && [p.dir.clone() for p in part.places] == ["$HOME/.gradle/caches"] && part.places[0].days is .None
+        let .Some(old) = cleaner("$HOME/Library/Application Support/MobileSync", mac) else { assert false }
+        assert old.module == "ios_backups" && old.places[0].days == .Some(90)
+        let .Some(trash) = cleaner("$HOME/.Trash", mac) else { assert false }
+        assert trash.module == "trash" && trash.places[0].dir == "$HOME/.Trash"
+        // Other systems, folders beside a place, and places with nothing in them have none.
+        assert cleaner("$HOME/.Trash", linux) is .None
+        assert cleaner("$HOME/Library/Application Support/MobileSync", linux) is .None
+        assert cleaner("$HOME/.gradle/wrapper", mac) is .None
+        assert cleaner("$HOME/.npm", mac) is .None
+        assert cleaner("$HOME/.npmrc", mac) is .None
+    }
+}
+
 test "dedupe drops repeats and what is inside another target" {
     let p = Plan.new()
     for x in ["/a/b", "/a/b", "/a/b/c/d", "/a/bc"] { p.targets.push(Target { module: "m", path: x.clone() }) }

@@ -228,19 +228,253 @@ test "storage reports a folder once and lists what is in it" {
         a.say("du -sk /Users/ada/.cache/x", "10\t/Users/ada/.cache/x\n")
         a.say_timeout("du -sk /Users/ada/.cache/huge")
         a.say("du -sk /Users/ada/.ollama", "204800\t/Users/ada/.ollama\n")
-        let find = storage_probes(mac()).fold("", { acc, p => if p.argv[0] == "find" { p.key() } else { acc.clone() } })
-        a.say(find, "/Users/ada/code/app/node_modules\n")
+        a.say(find_projects("/Users/ada/code").key(), "/Users/ada/code/app/node_modules\n")
         let next = storage_follow_up(mac(), a)
         assert next.len() == 1
         a.say(next[0].key(), "1048576\t/Users/ada/code/app/node_modules\n")
         let s = storage(mac(), a)
         assert s.has(.Warn, "~/.cache: 2.00 GB")
         assert s.has(.Info, "uv: 2.00 GB")
-        assert s.has(.Info, "too large to measure in time: huge")
+        assert s.has(.Info, "too large to measure in time: ~/.cache/huge")
         assert s.has(.Info, "~/.ollama: 200.00 MB")
         assert s.has(.Warn, "node_modules (1 found")
         assert s.count(.Warn) == 2
-        assert s.actions.len() == 1
+        assert s.actions.len() == 2
+    }
+}
+
+/// Makes the folders `dirs` in memory and lets `du` give each the size beside it.
+priv fn sized(mut a: mdoctor.probe.Answers, dirs: Vec<(str, u64)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for d in dirs {
+        std.sys.Fs.make_dir_all(d.0)?
+        a.say(du_total([d.0.clone()]).key(), "${d.1}\t${d.0}\n")
+    }
+}
+
+/// How many steps contain `part`.
+priv fn steps(s: mdoctor.report.Section, part: str) -> u64 {
+    [x.clone() for x in s.actions if x.contains(part)].len()
+}
+
+const GB: u64 = 1_048_576
+
+test "storage shows what Docker uses, outside the total, with a step for what can go" {
+    provide { std.sys.MemFs } {
+        for h in [mac(), debian()] {
+            let a = mdoctor.probe.Answers.new()
+            sized(mut a, [("${h.home}/.cache/uv", 2048)])?
+            a.say(DOCKER_DF, "Images|12.5GB|7.484GB (76%)\nContainers|1.2GB|999.9MB (83%)\nLocal Volumes|3GB|2.5GB (83%)\nBuild Cache|20.48GB|20.48GB\n")
+            let s = storage(h, a)
+            assert s.has(.Info, "Docker disk usage (not in the total)")
+            assert s.has(.Info, "Images: 12.5GB (reclaimable 7.484GB (76%))")
+            assert s.has(.Info, "Containers: 1.2GB (reclaimable 999.9MB (83%))")
+            assert s.has(.Info, "Local Volumes: 3GB (reclaimable 2.5GB (83%))")
+            assert s.has(.Info, "Build Cache: 20.48GB (reclaimable 20.48GB)")
+            assert s.has(.Info, "Total size scanned: 2.00 MB")
+            // Less than 1 GB of the containers can go.
+            assert s.actions.len() == 3
+            assert s.actions[0].contains("docker builder prune")
+            assert s.actions[1].starts_with("Docker Images, 7.484GB (76%) reclaimable: 'docker image prune -a'")
+            assert s.actions[2].contains("can hold data that exists nowhere else")
+            assert steps(s, "volume prune") == 0
+        }
+    }
+}
+
+test "storage says nothing about Docker when it is missing or not running" {
+    provide { std.sys.MemFs } {
+        let missing = mdoctor.probe.Answers.new()
+        let down = mdoctor.probe.Answers.new()
+        down.say_code(DOCKER_DF, 1, "")
+        for a in [missing, down] {
+            let s = storage(debian(), a)
+            assert s.findings.len() == 1 && s.has(.Ok, "No major storage hogs found.")
+        }
+        let slow = mdoctor.probe.Answers.new()
+        slow.say_timeout(DOCKER_DF)
+        assert storage(debian(), slow).has(.Info, "Docker did not say in time")
+    }
+}
+
+test "the sizes that Docker writes are in powers of 1000" {
+    assert docker_kb("1.024GB (76%)") == .Some(996_093)
+    assert docker_kb("1TB") == .Some(976_562_500)
+    assert docker_kb("512MB (1%)") == .Some(500_000)
+    assert docker_kb("1024kB") == .Some(1000)
+    assert docker_kb("0B (0%)") == .Some(0)
+    for bad in ["", "?", "GB", "many"] { assert docker_kb(bad) is .None }
+}
+
+test "storage measures cloud storage, ~/.local, conda environments, build output and agent scratch files" {
+    provide { std.sys.MemFs } {
+        for h in [mac(), debian()] {
+            let home = h.home.clone()
+            let a = mdoctor.probe.Answers.new()
+            sized(mut a, [
+                ("$home/.local/lib/python3", 0), ("$home/.local/lib", 3 * GB), ("$home/.local/share/blender", 4 * GB), ("$home/miniconda3/envs/ml", 5 * GB),
+                ("$home/anaconda3/envs/old", 6 * GB), ("/tmp/claude-501", 7 * GB), ("$home/Library/CloudStorage/ExampleDrive", 8 * GB),
+            ])?
+            a.say("id -u", "501\n")
+            // Only a folder with the project's file beside it is build output.
+            let built: Vec<str> = []
+            let listed = ""
+            for b in BUILD_OUTPUT {
+                let project = "$home/src/${b.0}-${b.1}"
+                std.sys.Fs.make_dir_all("$project/${b.0}")?
+                std.sys.write_text("$project/${b.1}", "")?
+                built.push("$project/${b.0}")
+                listed.push("$project/${b.0}\n")
+                std.sys.Fs.make_dir_all("$home/src/other/${b.0}")?
+                listed.push("$home/src/other/${b.0}\n")
+            }
+            a.say(find_projects("$home/src").key(), listed)
+            let next = [p.key() for p in storage_follow_up(h, a)]
+            assert next == [du_total(built).key(), "du -sk /tmp/claude-501"]
+            a.say(next[0], std.text.join(["$GB\t$b\n" for b in built], ""))
+            let s = storage(h, a)
+            assert s.has(.Warn, "~/.local: 7.00 GB")
+            assert s.has(.Info, "└─ share/blender: 4.00 GB") && s.has(.Info, "└─ lib: 3.00 GB")
+            assert s.has(.Warn, "~/miniconda3/envs: 5.00 GB") && steps(s, "conda env remove") == 2
+            assert s.has(.Warn, "~/anaconda3/envs: 6.00 GB")
+            assert s.has(.Warn, "Build output (12 found in project folders): 12.00 GB")
+            assert s.has(.Info, "└─ src/target-Cargo.toml/target: 1.00 GB")
+            assert s.has(.Warn, "Agent scratch files in /tmp/claude-501: 7.00 GB")
+            assert s.has(.Warn, "~/Library/CloudStorage: 8.00 GB") == h.mac()
+            assert steps(s, "deleted in the cloud too") == (if h.mac() { 1 } else { 0 })
+            assert !s.has(.Info, "Not in the total")
+        }
+    }
+}
+
+test "the total holds each measured folder once" {
+    provide { std.sys.MemFs } {
+        for h in [mac(), debian()] {
+            let home = h.home.clone()
+            let a = mdoctor.probe.Answers.new()
+            for d in [
+                ".cache/uv", ".local/share/pnpm/store", ".local/state/x", ".npm", "go/pkg", ".config/app", "Library/Caches/pip", "Library/Developer/Xcode/DerivedData",
+                "Library/Developer/CoreSimulator/Devices", "Library/Application Support/App", "Library/CloudStorage/ExampleDrive", "miniconda3/envs/ml", "anaconda3/envs/old",
+            ] { std.sys.Fs.make_dir_all("$home/$d")? }
+            for d in ["/Applications/Example.app/Contents", "/tmp/claude-501"] { std.sys.Fs.make_dir_all(d)? }
+            // A build folder with dependencies in it, and one that is not build output with some in it.
+            for d in ["web/.next/node_modules", "web/.next/build/node_modules", "web/node_modules", "docs/build/venv"] { std.sys.Fs.make_dir_all("$home/code/$d")? }
+            std.sys.write_text("$home/code/web/next.config.js", "")?
+            a.say("id -u", "501\n")
+            let lines = ["$home/code/$d\n" for d in ["web/.next", "web/.next/node_modules", "web/.next/build", "web/.next/build/node_modules", "web/node_modules", "docs/build", "docs/build/venv"]]
+            a.say(find_projects("$home/code").key(), std.text.join(lines, ""))
+            let all = storage_probes(h)
+            all.append_move(storage_follow_up(h, a))
+            let paths: Vec<str> = []
+            for p in all {
+                if p.argv[0] != "du" { continue }
+                for i in 2..p.argv.len() { paths.push(p.argv[i].clone()) }
+                a.say(p.key(), std.text.join(["1024\t${p.argv[i]}\n" for i in 2..p.argv.len()], ""))
+            }
+            for x in paths {
+                assert (paths.filter { y => y == x || y.starts_with("$x/") }).len() == 1
+            }
+            for d in ["web/.next", "web/node_modules", "docs/build/venv"] { assert paths.contains("$home/code/$d") }
+            assert storage(h, a).has(.Info, "Total size scanned: ${paths.len()}.00 MB")
+        }
+    }
+}
+
+/// `list` follows a link, as on a real disk.
+priv layer std.sys.Fs.CacheLink: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        std.sys.Fs.list(if dir == "/home/ada/.cache" { "/home/ada/.local/share/cache" } else { dir.clone() })?
+    }
+    ..
+}
+
+test "a link to a folder that is measured anyway doesn't count" {
+    provide { std.sys.MemFs, std.sys.Fs.CacheLink } {
+        let a = mdoctor.probe.Answers.new()
+        sized(mut a, [("/home/ada/.local/share/cache/uv", 0), ("/home/ada/.local/share/cache", 1024)])?
+        std.sys.Fs.symlink("/home/ada/.local/share/cache", "/home/ada/.cache")?
+        assert [p.key() for p in storage_probes(debian()) if p.argv[0] == "du"] == ["du -sk /home/ada/.local/share/cache"]
+        assert storage(debian(), a).has(.Info, "Total size scanned: 1.00 MB")
+    }
+}
+
+test "applications from 1 GB on are one warning and one step that name each of them" {
+    provide { std.sys.MemFs } {
+        let a = mdoctor.probe.Answers.new()
+        let dirs: Vec<(str, u64)> = [("/Applications/Tiny.app", APP_KB - 1), ("/Applications/Half.app", APP_KB), ("/Applications/Almost.app", GB - 1)]
+        for n in 1u64..8 { dirs.push(("/Applications/Édition $n.app", n * GB)) }
+        sized(mut a, dirs)?
+        let s = storage(mac(), a)
+        assert s.count(.Warn) == 1 && s.actions.len() == 1
+        assert s.has(.Warn, "Applications over 1 GB: Édition 7.app (7.00 GB), Édition 6.app (6.00 GB)")
+        for n in 1u64..8 {
+            assert s.has(.Warn, "Édition $n.app ($n.00 GB)")
+            assert s.actions[0].contains("Édition $n.app ($n.00 GB)")
+        }
+        assert s.actions[0].starts_with("Uninstall the large applications you no longer use")
+        assert s.has(.Info, "└─ Half.app: 512.00 MB") && s.has(.Info, "└─ Almost.app: 1023.99 MB")
+        assert !s.has(.Info, "Tiny.app") && !s.has(.Warn, "Almost.app")
+        let small = mdoctor.probe.Answers.new()
+        for d in dirs { small.say(du_total([d.0.clone()]).key(), "$APP_KB\t${d.0}\n") }
+        let t = storage(mac(), small)
+        assert t.count(.Warn) == 0 && t.actions.is_empty() && t.has(.Info, "Tiny.app: 512.00 MB")
+    }
+}
+
+test "a step names a cleanup module only for what that module cleans" {
+    provide { std.sys.MemFs } {
+        let a = mdoctor.probe.Answers.new()
+        let home = "/Users/ada"
+        sized(mut a, [
+            ("$home/Library/Caches/com.example.app", 2 * GB), ("$home/Library/Caches/Homebrew", 3 * GB), ("$home/.cache/uv/x", 0), ("$home/.cache/uv", 4 * GB),
+            ("$home/.cache/huggingface", 5 * GB), ("$home/.gradle/caches/x", 0), ("$home/.gradle", 6 * GB), ("$home/.ollama", 7 * GB),
+            ("$home/Library/Developer/Xcode/Archives/x", 0), ("$home/Library/Developer/Xcode/Archives", 8 * GB), ("$home/Library/Developer/CoreSimulator/Devices", 9 * GB),
+        ])?
+        let s = storage(mac(), a)
+        assert s.actions == [
+            "~/Library/Developer/CoreSimulator/Devices (9.00 GB): 'xcrun simctl delete unavailable' deletes the simulators that your Xcode can't run, with the data in them",
+            "~/Library/Developer/Xcode/Archives (8.00 GB): preview what can go with 'mdoctor clean -m xcode'; it only cleans what is older than 30 days",
+            "~/.ollama (7.00 GB): see your models with 'ollama list' and delete one with 'ollama rm NAME'",
+            "~/.gradle (6.00 GB): preview what can go with 'mdoctor clean -m dev_caches'; it only cleans what is in ~/.gradle/caches",
+            "~/.cache/huggingface (5.00 GB): a tool keeps its downloads here; delete it if you no longer use the tool",
+            "~/.cache/uv (4.00 GB): preview what can go with 'mdoctor clean -m dev_caches'",
+            "~/Library/Caches/Homebrew (3.00 GB): run 'brew cleanup --prune=all' to delete the downloads of Homebrew",
+            "The rest of ~/Library/Caches (2.00 GB): preview what can go with 'mdoctor clean -m caches'",
+        ]
+        // On Linux, `caches` cleans all of ~/.cache, and nothing cleans ~/.Trash.
+        let b = mdoctor.probe.Answers.new()
+        sized(mut b, [("/home/ada/.cache/uv", 2 * GB), ("/home/ada/.cache/huggingface", 2 * GB), ("/home/ada/.Trash/x", 0), ("/home/ada/.Trash", 2 * GB), ("/home/ada/.local/share/steam", GB)])?
+        assert storage(debian(), b).actions == [
+            "~/.cache (4.00 GB): preview what can go with 'mdoctor clean -m caches'",
+            "~/.Trash (2.00 GB): review it and remove what you no longer need",
+            "~/.local/share/steam (1.00 GB): an app keeps its data here, so delete what you no longer need in the app itself",
+        ]
+    }
+}
+
+test "every folder without a size is named" {
+    provide { std.sys.MemFs } {
+        let a = mdoctor.probe.Answers.new()
+        for d in ["/Users/ada/.cache/huge", "/Users/ada/.slow", "/Applications/Huge.app"] {
+            std.sys.Fs.make_dir_all(d)?
+            a.say_timeout(du_total([d.clone()]).key())
+        }
+        std.sys.Fs.make_dir_all("/Users/ada/.gone")?
+        std.sys.Fs.make_dir_all("/Users/ada/code/a")?
+        // `find` was stopped in the middle of a line.
+        a.put(find_projects("/Users/ada/code").key(), mdoctor.probe.Reply { started: true, timed_out: true, out: "/Users/ada/code/a/node_modules\n/Users/ada/code/b/node_modules\n/Users/ada/code/venv" })
+        let next = storage_follow_up(mac(), a)
+        assert [p.key() for p in next] == ["du -sk /Users/ada/code/a/node_modules /Users/ada/code/b/node_modules"]
+        // `du` was stopped after the first folder.
+        a.put(next[0].key(), mdoctor.probe.Reply { started: true, timed_out: true, out: "2048\t/Users/ada/code/a/node_modules\n" })
+        let s = storage(mac(), a)
+        let late = [f.text.clone() for f in s.findings if f.text.starts_with("Not in the total, too large to measure in time: ")]
+        assert late.len() == 1
+        for d in ["~/.cache/huge", "~/.slow", "/Applications/Huge.app", "~/code/b/node_modules"] { assert late[0].contains(d) }
+        assert !late[0].contains("~/code/a/") && !late[0].contains("~/.gone")
+        assert s.has(.Info, "Not in the total, could not be measured: ~/.gone")
+        assert s.has(.Info, "Not searched to the end in time, so dependencies and build output can be missing: ~/code")
+        assert s.has(.Info, "Total size scanned: 2.00 MB")
+        assert s.count(.Ok) == 0
     }
 }
 

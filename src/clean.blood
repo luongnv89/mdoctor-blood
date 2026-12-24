@@ -115,6 +115,68 @@ priv fn dev_dirs(h: mdoctor.host.Host) -> Vec<str> {
     v
 }
 
+/// Where Homebrew keeps its downloads, in the folder of the caches.
+priv const BREW_CACHE: str = "Homebrew"
+
+/// A folder whose contents a module deletes.
+pub struct Place {
+    pub dir: str
+    /// Only the folders in it that are older than this many days. `.None`: everything.
+    pub days: Option<u64> = .None
+}
+
+/// The folders that `module` empties. `plan` and `cleaner` both use this list, so a report can't
+/// name a module that doesn't clean a folder. The modules that pick single files, such as `logs`,
+/// have none.
+priv fn places(module: str, h: mdoctor.host.Host) -> Vec<Place> {
+    let all: Vec<Place> = match module {
+        "trash" => if h.mac() { [Place { dir: ".Trash" }] } else { [Place { dir: ".local/share/Trash/files" }, Place { dir: ".local/share/Trash/info" }] },
+        "caches" => [Place { dir: if h.mac() { "Library/Caches" } else { ".cache" } }],
+        "ios_backups" => [Place { dir: "Library/Application Support/MobileSync/Backup", days: .Some(90) }],
+        "xcode" => [
+            Place { dir: "Library/Developer/Xcode/DerivedData" },
+            Place { dir: "Library/Developer/Xcode/Archives", days: .Some(30) },
+            Place { dir: "Library/Developer/CoreSimulator/Caches" },
+        ],
+        "dev_caches" => [Place { dir: d.clone() } for d in dev_dirs(h)],
+        _ => [],
+    }
+    [Place { dir: "${h.home}/${p.dir}", days: p.days } for p in all]
+}
+
+/// The module that cleans a folder, and what it cleans there.
+pub struct Cleaner {
+    pub module: str
+    /// The folder itself, or only the folders in it that the module empties.
+    pub places: Vec<Place>
+}
+
+/// The module that `mdoctor clean` has on this machine for the folder `path`. `.None` when there is
+/// none, or when what it empties there has nothing in it.
+pub fn cleaner(path: str, h: mdoctor.host.Host) -> Option<Cleaner> needs { std.sys.Fs } {
+    if h.home.is_empty() { return .None }
+    // `caches` leaves it to 'brew cleanup'.
+    for p in places("caches", h) {
+        if "$path/".starts_with("${p.dir}/$BREW_CACHE/") { return .None }
+    }
+    for m in mdoctor.registry.of_kind(mdoctor.registry.modules(h.os), .Clean) {
+        let inside: Vec<Place> = []
+        for p in places(m.name, h) {
+            let around = path == p.dir || path.starts_with("${p.dir}/")
+            if (!around && !p.dir.starts_with("$path/")) || !holds_target(p) { continue }
+            if around { return .Some(Cleaner { module: m.name.clone(), places: [Place { dir: path.clone(), days: p.days }] }) }
+            inside.push(p.clone())
+        }
+        if !inside.is_empty() { return .Some(Cleaner { module: m.name.clone(), places: inside }) }
+    }
+    .None
+}
+
+/// Whether there is something in `p` that a module may delete, now or when it is old enough.
+priv fn holds_target(p: Place) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.list(p.dir) ?? []).any { e => p.days is .None || e.kind is .Dir }
+}
+
 /// What is in `dir`. A folder that isn't there is empty; one that can't be read becomes a skip.
 priv fn entries(dir: str, mut p: Plan) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
     try { std.sys.Fs.list(dir)? } catch {
@@ -170,11 +232,13 @@ pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
     let mac = c.host.mac()
     let before = p.skipped.len()
     match module {
-        "trash" => if mac { children(module, "$home/.Trash", mut p) } else {
-            children(module, "$home/.local/share/Trash/files", mut p)
-            children(module, "$home/.local/share/Trash/info", mut p)
+        "trash" | "ios_backups" | "xcode" | "dev_caches" => for d in places(module, c.host) {
+            match d.days {
+                .None => children(module, d.dir, mut p),
+                .Some(limit) => old_dirs(module, d.dir, c.days ?? limit, c, mut p),
+            }
         },
-        "caches" => caches(c, mut p),
+        "caches" => for d in places(module, c.host) { caches(d.dir, c, mut p) },
         "logs" => {
             let dir = if mac { "$home/Library/Logs" } else { "$home/.local/share/mdoctor" }
             for f in files_under(dir, "$dir/DiagnosticReports", mut p) {
@@ -183,18 +247,11 @@ pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
         },
         "crash_reports" => crash_reports(c, mut p),
         "downloads" => downloads(c, mut p),
-        "ios_backups" => old_dirs(module, "$home/Library/Application Support/MobileSync/Backup", c.days ?? 90, c, mut p),
         "browser" => for b in browsers(c.host) {
             if in_use(c, b) is .Some(name) {
                 if std.sys.Fs.exists(b.dir) ?? false { p.leave(b.dir, name) }
             } else { children(module, b.dir, mut p) }
         },
-        "xcode" => {
-            children(module, "$home/Library/Developer/Xcode/DerivedData", mut p)
-            old_dirs(module, "$home/Library/Developer/Xcode/Archives", c.days ?? 30, c, mut p)
-            children(module, "$home/Library/Developer/CoreSimulator/Caches", mut p)
-        },
-        "dev_caches" => for d in dev_dirs(c.host) { children(module, "$home/$d", mut p) },
         _ => (),
     }
     for i in before..p.skipped.len() { p.skipped[i].module = module.clone() }
@@ -209,16 +266,14 @@ priv fn in_use(c: Context, b: Browser) -> Option<str> {
     .None
 }
 
-priv fn caches(c: Context, mut p: Plan) needs { std.sys.Fs } {
-    let home = c.host.home.clone()
-    let dir = if c.host.mac() { "$home/Library/Caches" } else { "$home/.cache" }
+priv fn caches(dir: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
     if c.running is .None {
         p.leave(dir, "can't tell which apps are running")
         return
     }
     for e in entries(dir, mut p) {
         let path = "$dir/${e.name}"
-        if e.name == "Homebrew" && c.has_brew {
+        if e.name == BREW_CACHE && c.has_brew {
             p.leave(path, "left to 'brew cleanup'")
             continue
         }
@@ -320,7 +375,8 @@ pub fn Plan.dedupe(mut p: Plan) {
     p.targets = keep
 }
 
-priv fn has_parent_in(all: Set<str>, path: str) -> bool {
+/// Whether `all` holds a folder that `path` is in.
+pub fn has_parent_in(all: Set<str>, path: str) -> bool {
     let at = std.text.rfind(path, "/") ?? 0
     while at > 0 {
         if all.contains(path[0..at]) { return true }
