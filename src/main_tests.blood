@@ -232,6 +232,15 @@ test "JSON has the original's fields and survives odd text" {
     assert first.field("message")?.as_str()? == "quote \" slash \\ tab \t é"
 }
 
+test "JSON gives a check its own category, not that of a fix with the same name" {
+    for (os, name) in [(mdoctor.host.Os.Debian, "apt"), (mdoctor.host.Os.Arch, "pacman")] {
+        let s = mdoctor.report.Section.new(name, "Packages")
+        s.ok("fine")
+        let text = mdoctor.view.json([s.clone()], mdoctor.registry.modules(os), mdoctor.report.score([s.clone()]), "2026-01-02T03:04:05Z", "host")
+        assert std.json.Cursor.new(text).field("checks")?.index(0)?.field("category")?.as_str()? == "Software"
+    }
+}
+
 test "text from other programs can't control the terminal" {
     assert mdoctor.view.plain("a\x1b[31mb\nc é") == "a?[31mb?c é"
 }

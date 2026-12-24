@@ -138,7 +138,7 @@ pub fn json(sections: Vec<mdoctor.report.Section>, mods: Vec<mdoctor.registry.Mo
         for a in s.actions { r.actions.push(a.clone()) }
         let category = ""
         for m in mods {
-            if m.name == s.module { category = m.category.clone() }
+            if m.kind == .Check && m.name == s.module { category = m.category.clone() }
         }
         for f in s.findings {
             r.checks.push(JsonCheck { module: s.module.clone(), category: category.clone(), risk: "SAFE", status: f.level.name(), message: f.text.clone() })
