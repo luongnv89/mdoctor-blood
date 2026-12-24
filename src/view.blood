@@ -218,50 +218,109 @@ pub fn results(p: Paint, counts: Vec<mdoctor.cleanup_log.Count>) -> str {
     out
 }
 
-pub fn help(mods: Vec<mdoctor.registry.Module>) -> str {
-    let checks = mdoctor.registry.names(mdoctor.registry.of_kind(mods, .Check))
-    let cleans = mdoctor.registry.names(mdoctor.registry.of_kind(mods, .Clean))
-    let fixes = mdoctor.registry.names(mdoctor.registry.of_kind(mods, .Fix))
-    let all = mdoctor.registry.names(mdoctor.fix.for_all(mods))
-    """
-    mdoctor ${mdoctor.VERSION} (Blood) — check and clean up your machine
+/// The risk in brackets, filled up with spaces to `width`.
+priv fn risk(p: Paint, r: mdoctor.registry.Risk, width: u64) -> str {
+    // Padded first: the codes of a color would count as characters.
+    let cell = ""
+    std.text.push_pad_end(mut cell, "[${r.name()}]", width, std.text.Char(' '))
+    match r {
+        .Safe => p.green(cell),
+        .Low => p.dim(cell),
+        .Med => p.yellow(cell),
+        .High => p.red(cell),
+    }
+}
 
-    Usage: mdoctor <command> [options]
+/// One line of a list in the help: a command or module with its risk.
+priv fn rated(p: Paint, name: str, r: mdoctor.registry.Risk, about: str) -> str {
+    let out = "  "
+    std.text.push_pad_end(mut out, name, 15, std.text.Char(' '))
+    out.push("${risk(p, r, 7)}$about\n")
+    out
+}
 
-    Commands:
-      check             Run every health check (reads only)
-        -m, --module M    Run one check
-        --json            Write JSON
-      clean             Show what a cleanup would delete (deletes nothing)
-        -m, --module M    Plan one module
-        -i, --interactive Choose the modules from a numbered list
-        --days N          Age limit for logs, crash reports, archives and backups
-        --verbose         List every item
-        --force           Delete, after asking
-        --yes             With --force: don't ask
-      fix TARGET        Print the commands that fix a problem (never runs them)
-        all               Print them for $all
-      diagnose          Find out why the machine is slow (reads only)
-      benchmark         Measure disk, network and CPU speed (writes a 256 MB file, then removes it)
-      update            Install the latest release, after verifying it
-        --check           Only say whether there is a newer one
-      info              Show a short system overview
-      list              List every module with its risk
-      history [N]       Show the last N scores (default 10)
-      version, help
+/// One line of a list in the help without a risk. The text starts in the same column as in `rated`.
+priv fn entry(name: str, about: str) -> str {
+    let out = "  "
+    std.text.push_pad_end(mut out, name, 22, std.text.Char(' '))
+    out.push("$about\n")
+    out
+}
 
-    Options: --no-color (or set NO_COLOR)
+/// The options that belong to the command called `name`.
+priv fn options(name: str) -> Vec<(str, str)> {
+    match name {
+        "check" => [("-m, --module M", "Run one check"), ("--json", "Write JSON")],
+        "clean" => [
+            ("-m, --module M", "Plan one module"),
+            ("-i, --interactive", "Choose the modules from a numbered list"),
+            ("--days N", "Age limit for logs, crash reports, archives and backups"),
+            ("--verbose", "List every item"),
+            ("--force", "Delete, after asking"),
+            ("--yes", "With --force: don't ask"),
+        ],
+        "update" => [("--check", "Only say whether there is a newer one")],
+        _ => [],
+    }
+}
 
-    Benchmark settings:
-      MDOCTOR_BENCH_HOST  Host to look up and fetch (default example.com)
-      MDOCTOR_BENCH_DIR   Existing folder for the test files, never in /tmp (default: mdoctor's cache folder)
+/// The options that every command takes.
+priv fn common_options() -> str { "${entry("--no-color", "Write no colors (or set NO_COLOR)")}${entry("-h, --help", "Show the help for the command")}" }
 
-    Checks:   $checks
-    Cleanup:  $cleans
-    Fixes:    $fixes
+/// What there is to know about the command called `name` besides its options. Often empty.
+priv fn details(p: Paint, name: str, mods: Vec<mdoctor.registry.Module>) -> str {
+    let list = ""
+    let kind: mdoctor.registry.Kind = match name {
+        "check" => .Check,
+        "clean" => .Clean,
+        "fix" => .Fix,
+        "benchmark" => {
+            // The host that an empty setting stands for.
+            let fallback = if mdoctor.benchmark.host("") is .Ok(known) { known.clone() } else { "" }
+            let host = entry("MDOCTOR_BENCH_HOST", "Host to look up and fetch (default $fallback)")
+            let dir = entry("MDOCTOR_BENCH_DIR", "Existing folder for the test files, never in /tmp (default: mdoctor's cache folder)")
+            return "\n${p.bold("Benchmark settings (environment variables):")}\n$host$dir\nThe disk test writes a 256 MB file, then removes it.\n"
+        },
+        _ => return "",
+    }
+    for m in mdoctor.registry.of_kind(mods, kind) { list.push(rated(p, m.name, m.risk, m.about)) }
+    match kind {
+        .Check => "\n${p.bold("Checks:")}\n$list",
+        .Clean => "\n${p.bold("Cleanup modules:")}\n$list\nPaths in ~/.config/mdoctor/cleanup_whitelist are never deleted.\nWhat 'clean --force' did is recorded in ${mdoctor.cleanup_log.file("~")}.\n",
+        .Fix => "\n${p.bold("Fix targets:")}\n$list${entry(mdoctor.fix.ALL, "Print them for ${mdoctor.registry.names(mdoctor.fix.for_all(mods))}")}\nmdoctor only prints the commands.\nThe risk beside a target is that of running them.\n",
+    }
+}
 
-    Paths in ~/.config/mdoctor/cleanup_whitelist are never deleted.
-    What 'clean --force' did is recorded in ~/.mdoctor-blood/cleanup.jsonl.
+priv fn title(p: Paint) -> str { "${p.bold("mdoctor ${mdoctor.VERSION} (Blood)")} — check and clean up your machine\n" }
 
-    """
+priv fn usage(c: mdoctor.registry.Command) -> str { "${c.name} ${c.operand}".trim() }
+
+/// What `mdoctor` without a command shows.
+pub fn start(p: Paint) -> str {
+    let out = "${title(p)}\n"
+    for c in mdoctor.registry.commands() { out.push(rated(p, usage(c), c.risk, c.about)) }
+    out.push("\nStart with 'mdoctor check': it only reads.\nFor the options of a command, run 'mdoctor help COMMAND'.\nFor all help, run 'mdoctor help'.\n")
+    out
+}
+
+/// All help: every command with its options, and the risk of what they can do.
+pub fn help(p: Paint, mods: Vec<mdoctor.registry.Module>) -> str {
+    let out = "${title(p)}\nUsage: mdoctor <command> [options]\n\n${p.bold("Commands:")}\n"
+    let more = ""
+    for c in mdoctor.registry.commands() {
+        out.push(rated(p, usage(c), c.risk, c.about))
+        for o in options(c.name) { out.push(entry("  ${o.0}", o.1)) }
+        // All checks have the same risk, so their names are enough here.
+        more.push(if c.name == "check" { "\n${p.bold("Checks:")} ${mdoctor.registry.names(mdoctor.registry.of_kind(mods, .Check))}\n" } else { details(p, c.name, mods) })
+    }
+    out.push("\n${p.bold("Options for every command:")}\n${common_options()}$more")
+    out
+}
+
+/// The help for one command.
+pub fn command(p: Paint, c: mdoctor.registry.Command, mods: Vec<mdoctor.registry.Module>) -> str {
+    let out = "${p.bold("mdoctor ${c.name}")} — ${c.about}\n\nUsage: mdoctor ${usage(c)} [options]\nRisk:  ${risk(p, c.risk, 0)}\n\n${p.bold("Options:")}\n"
+    for o in options(c.name) { out.push(entry(o.0, o.1)) }
+    out.push("${common_options()}${details(p, c.name, mods)}")
+    out
 }

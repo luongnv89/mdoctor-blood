@@ -1,4 +1,4 @@
-/// Every module, once: its name, category, risk and description.
+/// Every command and every module, once: its name, risk and description.
 namespace mdoctor.registry
 
 @derive(Copy, Eq)
@@ -8,7 +8,7 @@ pub enum Kind {
     Fix
 }
 
-/// How much a module can change.
+/// How much a command or module can change.
 @derive(Copy, Eq)
 pub enum Risk {
     /// Reads only.
@@ -101,6 +101,40 @@ pub fn modules(os: mdoctor.host.Os) -> Vec<Module> {
     if os == mdoctor.host.Os.Debian { add(mut m, .Fix, "apt", "System", .Low, "Update, repair, upgrade packages") }
     if os == mdoctor.host.Os.Arch { add(mut m, .Fix, "pacman", "System", .Low, "Refresh the keyring, upgrade packages") }
     m
+}
+
+/// A word that `mdoctor` takes as its first argument.
+pub struct Command {
+    pub name: str
+    /// What may follow the name, such as `[N]`. Often empty.
+    pub operand: str
+    pub risk: Risk
+    pub about: str
+}
+
+/// The commands, in the order the help shows them.
+pub fn commands() -> Vec<Command> {
+    [
+        Command { name: "check", operand: "", risk: .Safe, about: "Run every health check (reads only)" },
+        Command { name: "clean", operand: "", risk: .High, about: "Show what a cleanup would delete; --force deletes it" },
+        Command { name: "fix", operand: "TARGET", risk: .Safe, about: "Print the commands that fix a problem (never runs them)" },
+        Command { name: "diagnose", operand: "", risk: .Safe, about: "Find out why the machine is slow (reads only)" },
+        Command { name: "benchmark", operand: "", risk: .Low, about: "Measure disk, network and CPU speed" },
+        Command { name: "update", operand: "", risk: .Med, about: "Install the latest release, after verifying it" },
+        Command { name: "info", operand: "", risk: .Safe, about: "Show a short system overview" },
+        Command { name: "list", operand: "", risk: .Safe, about: "List every module with its risk" },
+        Command { name: "history", operand: "[N]", risk: .Safe, about: "Show the last N scores (default 10)" },
+        Command { name: "version", operand: "", risk: .Safe, about: "Show the version" },
+        Command { name: "help", operand: "[COMMAND]", risk: .Safe, about: "Show all help, or the help for one command" },
+    ]
+}
+
+/// The command called `name`.
+pub fn command(name: str) -> Option<Command> {
+    for c in commands() {
+        if c.name == name { return .Some(c.clone()) }
+    }
+    .None
 }
 
 /// The modules of one kind.

@@ -174,7 +174,7 @@ test "fix all prints every target under its name" {
     let heads = [l.clone() for l in text.lines() if l.contains(" — ")]
     assert std.text.join(heads, "\n") == std.text.join(["${m.name} — ${m.about}" for m in mods], "\n")
     assert text.contains("\n  networksetup -setairportpower en1 off\n") && text.contains("\n  Homebrew is not installed.\n") && !text.contains("tmutil")
-    assert mdoctor.view.help(mdoctor.registry.modules(.MacOs)).contains("Print them for ${mdoctor.registry.names(mods)}\n")
+    assert mdoctor.view.help(mdoctor.view.Paint { on: false }, mdoctor.registry.modules(.MacOs)).contains("Print them for ${mdoctor.registry.names(mods)}\n")
 }
 
 test "fix starts no process, except to find the Wi-Fi interface of a Mac" {

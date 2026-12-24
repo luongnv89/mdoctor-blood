@@ -17,7 +17,7 @@ test "the command line" {
         assert false
         return
     }
-    assert c.command == "help"
+    assert c.command == "" && c.operand == ""
     let .Ok(d) = parse(["update", "--check"]) else {
         assert false
         return
@@ -65,6 +65,134 @@ test "--help and --version win over the options of the command they replace" {
     for line in ["clean --force --version", "check --json -v"] { assert parse(mdoctor.text.words(line)) is .Ok(a) && a.command == "version" }
     // Only the options do: the words "help" and "version" are commands like any other.
     for line in ["clean --forse --help", "clean --days x --help", "help --force", "version --json", "--force"] { assert bad(mdoctor.text.words(line)) }
+}
+
+test "help is about the command on the line, wherever --help stands" {
+    let cases = [
+        ("help", ""), ("--help", ""), ("-h", ""), ("help --help", ""), ("help help", "help"), ("help help --help", "help"),
+        ("help clean", "clean"), ("clean --help", "clean"), ("clean --force --help", "clean"), ("--help clean --force", "clean"), ("-m caches -h clean", "clean"),
+        ("fix dns --help", "fix"), ("--help fix dns", "fix"), ("history 5 -h", "history"), ("help check --help", "check"), ("--help help check", "check"),
+        ("nope --help", "nope"), ("help nope", "nope"), ("check --version --help", "check"),
+    ]
+    for (line, about) in cases { assert parse(mdoctor.text.words(line)) is .Ok(a) && a.command == "help" && a.operand == about }
+    for line in ["--help --version", "help check --version", "clean --help -v"] { assert parse(mdoctor.text.words(line)) is .Ok(a) && a.command == "version" }
+    for line in ["help check extra", "help check extra --help", "help check --json", "help -m disk"] { assert bad(mdoctor.text.words(line)) }
+}
+
+test "options without a command are refused, except those that fit any" {
+    for line in ["-i", "--force", "--json", "--yes", "--check", "-m disk", "--days 3"] { assert bad(mdoctor.text.words(line)) }
+    assert parse(["--no-color"]) is .Ok(a) && a.command == "" && a.no_color
+}
+
+/// What one run of `mdoctor` wrote.
+priv struct Said {
+    status: u8
+    out: str
+    err: str
+}
+
+/// Programs that can't be started.
+priv layer Unstarted: mdoctor.probe.Solo {
+    fn run(p: mdoctor.probe.Probe, signals: std.sys.SignalWatcher) -> mdoctor.probe.Reply fails { std.sys.IoError, mdoctor.probe.Interrupted } { mdoctor.probe.Reply { started: false } }
+}
+
+/// Runs `line` on an empty machine in memory. Starting a process there fails, which gives status 1.
+priv fn said(line: str) -> Said needs { std.test.Asserts } fails { std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Signals.Test, Unstarted } {
+        let .Ok(a) = parse(mdoctor.text.words(line)) else {
+            assert false
+            return Said { status: 255, out: "", err: "" }
+        }
+        let status = try { run(a)? } catch { std.sys.IoError { .. } => 1 }
+        Said { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+test "every command in the table runs, and has the same page both ways" {
+    for c in mdoctor.registry.commands() {
+        assert !said(c.name)?.err.contains("unknown command")
+        let page = said("help ${c.name}")?
+        assert page.status == 0 && page.err == ""
+        assert said("${c.name} --help")?.out == page.out
+        // The page of `help` is all help.
+        let head = if c.name == "help" { "Usage: mdoctor <command> [options]\n" } else { "Usage: mdoctor ${"${c.name} ${c.operand}".trim()} [options]\n" }
+        assert page.out.contains(head) && page.out.contains(c.about) && page.out.contains("[${c.risk.name()}]")
+    }
+    assert said("--help")?.out == said("help")?.out
+}
+
+test "the start page shows each command with its risk and suggests a check" {
+    let r = said("")?
+    assert r.status == 0 && r.err == ""
+    let rows = [mdoctor.text.words(l) for l in r.out.lines() if l.starts_with("  ")]
+    let want = ["check [SAFE]", "clean [HIGH]", "fix TARGET [SAFE]", "diagnose [SAFE]", "benchmark [LOW]", "update [MED]", "info [SAFE]", "list [SAFE]", "history [N] [SAFE]", "version [SAFE]", "help [COMMAND] [SAFE]"]
+    assert rows.len() == want.len()
+    for i in 0..rows.len() { assert std.text.join(rows[i], " ").starts_with("${want[i]} ") }
+    assert r.out.contains("\nStart with 'mdoctor check'")
+    for l in r.out.lines() { assert l.len() <= 80 }
+    assert said("--no-color")?.out == r.out
+}
+
+test "help for an unknown command names the valid ones" {
+    for line in ["help nope", "nope --help", "nope"] {
+        let r = said(line)?
+        assert r.status == 2 && r.out == ""
+        assert r.err == "mdoctor: unknown command 'nope'. Choose from: check, clean, fix, diagnose, benchmark, update, info, list, history, version, help\n"
+    }
+}
+
+test "an unknown command is named as it was typed" {
+    for name in ["d'où", "\"check\"", "vérifier", "日本", "a\x1b[31mb"] {
+        for line in ["help $name", "$name --help", name.clone()] {
+            let r = said(line)?
+            assert r.status == 2 && r.out == ""
+            assert r.err == "mdoctor: unknown command '$name'. Choose from: check, clean, fix, diagnose, benchmark, update, info, list, history, version, help\n"
+        }
+    }
+}
+
+/// The page of the command called `name`, or all help when it's empty.
+priv fn page(name: str, os: mdoctor.host.Os, color: bool) -> str {
+    let p = mdoctor.view.Paint { on: color }
+    let mods = mdoctor.registry.modules(os)
+    if mdoctor.registry.command(name) is .Some(c) { mdoctor.view.command(p, c, mods) } else { mdoctor.view.help(p, mods) }
+}
+
+test "the help lists the risk of each cleanup module and fix target of this machine" {
+    for os in [mdoctor.host.Os.MacOs, mdoctor.host.Os.Debian, mdoctor.host.Os.Arch, mdoctor.host.Os.OtherLinux] {
+        for (name, kind) in [("clean", mdoctor.registry.Kind.Clean), ("fix", mdoctor.registry.Kind.Fix)] {
+            for text in [page("", os, false), page(name, os, false)] {
+                let rows = [std.text.join(mdoctor.text.words(l), " ") for l in text.lines()]
+                for m in mdoctor.registry.of_kind(mdoctor.registry.modules(os), kind) { assert rows.contains("${m.name} [${m.risk.name()}] ${m.about}") }
+            }
+        }
+    }
+    for name in ["", "clean"] {
+        assert page(name, .MacOs, false).contains("\n  trash          [MED]  Empty Trash\n") && page(name, .MacOs, false).contains("\n  ios_backups    [HIGH] Old iOS device backups\n")
+        assert !page(name, .Debian, false).contains("ios_backups")
+    }
+    for name in ["", "fix"] { assert page(name, .Debian, false).contains("\n  dns            [LOW]  Flush DNS cache\n") && page(name, .Debian, false).contains("The risk beside a target is that of running them.") }
+    // On two lines: together they are wider than 80 columns.
+    for name in ["", "fix"] { assert page(name, .Debian, false).contains("\nmdoctor only prints the commands.\nThe risk beside a target is that of running them.\n") }
+}
+
+test "options and notes are in all help and on the page of their command" {
+    let notes = [
+        ("check", "--json"), ("clean", "--interactive"), ("clean", "--days N"), ("update", "--check"), ("version", "--no-color"),
+        ("clean", "~/.config/mdoctor/cleanup_whitelist"), ("clean", "~/.mdoctor-blood/cleanup.jsonl"),
+        ("benchmark", "MDOCTOR_BENCH_HOST"), ("benchmark", "(default example.com)"), ("benchmark", "MDOCTOR_BENCH_DIR"), ("benchmark", "256 MB"),
+    ]
+    for (name, text) in notes { assert page("", .Debian, false).contains(text) && page(name, .Debian, false).contains(text) }
+    assert !page("check", .Debian, false).contains("--force") && !page("info", .Debian, false).contains("cleanup_whitelist")
+}
+
+test "colors don't move the columns of the help" {
+    for name in ["", "clean", "fix"] {
+        let text = page(name, .MacOs, true)
+        assert text.contains("\x1b[31m[HIGH] \x1b[0m") || name == "fix"
+        for n in ["0", "1", "2", "31", "32", "33"] { text = text.replace("\x1b[${n}m", "") }
+        assert text == page(name, .MacOs, false)
+    }
 }
 
 test "the original's update channels are refused with the reason" {

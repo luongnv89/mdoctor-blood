@@ -80,6 +80,7 @@ If you also use the original, give this one another name with `-o`.
 
 | Command | What it does |
 |---|---|
+| `mdoctor` | Lists the commands with their risk. |
 | `mdoctor check` | Runs every health check and gives a score. Reads only. |
 | `mdoctor check -m disk` | Runs one check. |
 | `mdoctor check --json` | Writes JSON with the same fields as the original. |
@@ -92,6 +93,8 @@ If you also use the original, give this one another name with `-o`.
 | `mdoctor benchmark` | Measures disk write and read, DNS lookup, HTTPS fetch and gzip speed. Writes a 256 MB file and removes it. |
 | `mdoctor update` | Installs the latest release after verifying it. `--check` only says whether there is a newer one. |
 | `mdoctor info`, `list`, `history` | System overview, all modules, past scores. |
+| `mdoctor help` | Shows the commands with their options, and the risk of each cleanup module and fix target. |
+| `mdoctor help clean` | Shows the help for one command, like `mdoctor clean --help`. |
 
 A full check pings 1.1.1.1 and github.com, looks up google.com, and asks your package managers for updates. It saves the score in `~/.mdoctor-blood/history.jsonl`.
 
