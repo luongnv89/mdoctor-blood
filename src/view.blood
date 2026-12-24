@@ -88,6 +88,17 @@ pub fn diagnosis(p: Paint, d: mdoctor.checks.Diagnosis) -> str {
     out
 }
 
+/// The results of a benchmark, one line for each test.
+pub fn speeds(p: Paint, rows: Vec<mdoctor.benchmark.Row>) -> str {
+    let out = "\n${p.bold("== Results ==")}\n"
+    for r in rows {
+        out.push("  ")
+        std.text.push_pad_end(mut out, r.name, 20, std.text.Char(' '))
+        out.push("${plain(r.outcome.short())}\n")
+    }
+    out
+}
+
 @derive(std.Json)
 priv struct JsonCheck {
     module: str
@@ -189,12 +200,17 @@ pub fn help(mods: Vec<mdoctor.registry.Module>) -> str {
         --yes             With --force: don't ask
       fix TARGET        Print the commands that fix a problem (never runs them)
       diagnose          Find out why the machine is slow (reads only)
+      benchmark         Measure disk, network and CPU speed (writes a 256 MB file, then removes it)
       info              Show a short system overview
       list              List every module with its risk
       history [N]       Show the last N scores (default 10)
       version, help
 
     Options: --no-color (or set NO_COLOR)
+
+    Benchmark settings:
+      MDOCTOR_BENCH_HOST  Host to look up and fetch (default example.com)
+      MDOCTOR_BENCH_DIR   Existing folder for the test files, never in /tmp (default: mdoctor's cache folder)
 
     Checks:   $checks
     Cleanup:  $cleans

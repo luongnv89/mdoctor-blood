@@ -32,3 +32,42 @@ test "real commands: output, exit status, a missing program, a timeout" {
     assert !a.get("mdoctor-no-such-program").started
     assert a.get("sleep 5").timed_out && !a.get("sleep 5").ok()
 }
+
+/// The reply to `argv` from a real run that no signal disturbs.
+priv fn solo(argv: Vec<str>, secs: u64) -> Reply needs { Solo, std.sys.Signals } fails { std.sys.IoError, Interrupted } {
+    let signals = std.sys.Signals.open([.Int])?
+    defer std.sys.Signals.close(move signals)?
+    Solo.run(Probe { argv: argv.clone(), secs }, signals)?
+}
+
+test "one command alone: exit status, errors, a missing program, a timeout" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Test, Solo.Live } {
+        let r = solo(["sh", "-c", "echo dropped; echo oops >&2; exit 3"], 5)?
+        assert r.started && r.code == 3 && r.out == "" && r.err == "oops\n"
+        assert solo(["true"], 5)?.ok()
+        assert !solo(["mdoctor-no-such-program"], 5)?.started
+        let slow = solo(["sleep", "30"], 1)?
+        assert slow.timed_out && !slow.ok() && slow.ms >= 1000 && slow.ms < 20_000
+    }
+}
+
+test "more output than a pipe holds does not block a command" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Test, Solo.Live } {
+        assert solo(["dd", "if=/dev/zero", "bs=1048576", "count=4"], 20)?.ok()
+    }
+}
+
+test "a signal stops the command that is running" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live, Solo.Live } {
+        let signals = std.sys.Signals.open([.Usr1])?
+        defer std.sys.Signals.close(move signals)?
+        let start = std.sys.Clock.now()
+        // The command itself sends the signal, so it is certain to be running.
+        let r = try { Result<Reply, std.sys.Signal>.Ok(Solo.run(Probe { argv: ["sh", "-c", "kill -USR1 $$PPID; sleep 30"], secs: 40 }, signals)?) } catch {
+            Interrupted { signal } => .Err(signal),
+            e => fail e,
+        }
+        assert r is .Err(.Usr1)
+        assert std.sys.Clock.now() - start < 20_000_000_000
+    }
+}

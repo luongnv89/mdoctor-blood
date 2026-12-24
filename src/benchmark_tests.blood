@@ -1,0 +1,238 @@
+namespace mdoctor.benchmark
+
+priv const DIR: str = "/home/ada/.cache/mdoctor"
+/// The clock of the tests stands still, so this is the folder of every run.
+priv const MADE: str = "/home/ada/.cache/mdoctor/mdoctor-bench.0"
+
+priv const PROBE: str = "dd if=/dev/zero of=/home/ada/.cache/mdoctor/mdoctor-bench.0/disk bs=1 count=1 conv="
+priv const WRITE: str = "dd bs=1048576 if=/dev/zero of=/home/ada/.cache/mdoctor/mdoctor-bench.0/disk count=256 conv="
+priv const TRY_DIRECT: str = "dd bs=1048576 if=/home/ada/.cache/mdoctor/mdoctor-bench.0/disk of=/dev/null count=1 iflag=direct"
+priv const READ: str = "dd bs=1048576 if=/home/ada/.cache/mdoctor/mdoctor-bench.0/disk of=/dev/null"
+priv const LOOKUP: str = "nslookup example.com"
+priv const FETCH: str = "curl -m 10 -sS -o /dev/null https://example.com"
+priv const FILL: str = "dd bs=1048576 if=/dev/urandom of=/home/ada/.cache/mdoctor/mdoctor-bench.0/cpu count=10"
+priv const ZIP: str = "gzip -c /home/ada/.cache/mdoctor/mdoctor-bench.0/cpu"
+
+/// Answers commands with made-up replies and makes the files that `dd` would. The command `stop`
+/// is interrupted.
+priv layer Canned(move replies: mdoctor.probe.Answers, move stop: str): mdoctor.probe.Solo needs { std.sys.Fs } {
+    fn run(p: mdoctor.probe.Probe, signals: std.sys.SignalWatcher) -> mdoctor.probe.Reply fails { std.sys.IoError, mdoctor.probe.Interrupted } { canned(replies, stop, p)? }
+}
+
+priv fn canned(replies: mdoctor.probe.Answers, stop: str, p: mdoctor.probe.Probe) -> mdoctor.probe.Reply needs { std.sys.Fs } fails { std.sys.IoError, mdoctor.probe.Interrupted } {
+    for a in p.argv {
+        if a.starts_with("of=/home/") { std.sys.write_text(a[3..], "x")? }
+    }
+    if p.key() == stop { fail mdoctor.probe.Interrupted { signal: .Term } }
+    replies.get(p.key())
+}
+
+priv fn took(mut a: mdoctor.probe.Answers, key: str, ms: u64) { a.put(key, mdoctor.probe.Reply { started: true, code: 0, ms }) }
+
+priv fn failed(mut a: mdoctor.probe.Answers, key: str, code: i64, err: str) { a.put(key, mdoctor.probe.Reply { started: true, code, err: err.clone() }) }
+
+/// A Linux machine where every test works.
+priv fn good() -> mdoctor.probe.Answers {
+    let a = mdoctor.probe.Answers.new()
+    took(mut a, "${PROBE}fdatasync", 1)
+    took(mut a, "${WRITE}fdatasync", 500)
+    took(mut a, TRY_DIRECT, 1)
+    took(mut a, "$READ iflag=direct", 250)
+    took(mut a, LOOKUP, 12)
+    took(mut a, FETCH, 1045)
+    took(mut a, FILL, 40)
+    took(mut a, ZIP, 207)
+    a
+}
+
+priv fn linux() -> mdoctor.host.Host { mdoctor.host.Host { os: .Debian, name: "", home: "/home/ada" } }
+
+priv fn mac() -> mdoctor.host.Host { mdoctor.host.Host { os: .MacOs, name: "", home: "/home/ada" } }
+
+priv bundle Fakes = { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Signals.Test }
+
+/// Everything one run writes to the terminal. Checks that no file is left.
+priv fn output(kind: str, on_mac: bool, target: Result<str, str>, interrupted: bool) -> str needs { std.test.Asserts, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Signals, mdoctor.probe.Solo } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(DIR)?
+    let signals = std.sys.Signals.open([.Term])?
+    defer std.sys.Signals.close(move signals)?
+    let place = Place { base: .Ok(DIR), kind: kind.clone(), mac: on_mac }
+    let stopped = try {
+        assert run(place, target, mdoctor.view.Paint { on: false }, signals)?
+        false
+    } catch {
+        mdoctor.probe.Interrupted { .. } => true,
+        e => fail e,
+    }
+    assert stopped == interrupted
+    assert !std.sys.Fs.exists(MADE)?
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+test "all five results" {
+    let out = provide { Fakes, Canned(good(), "") } { output("ext4", false, .Ok("example.com"), false)? }
+    for line in [
+        "[ok] Write: 512.0 MB/s (256 MB in 0.500 s)",
+        "[ok] Read: 1024.0 MB/s (256 MB in 0.250 s)",
+        "[ok] DNS lookup: 12 ms (example.com)",
+        "[ok] HTTPS fetch: 1.045 s (example.com)",
+        "[ok] gzip: 0.207 s (10 MB of random data)",
+        "Disk write (256 MB) 512.0 MB/s\n",
+        "Disk read (256 MB)  1024.0 MB/s\n",
+        "DNS lookup          12 ms\n",
+        "HTTPS fetch         1.045 s\n",
+        "CPU gzip (10 MB)    0.207 s\n",
+    ] { assert out.contains(line) }
+}
+
+test "memory is never measured as a disk" {
+    for kind in ["tmpfs", "ramfs", "devtmpfs", ""] {
+        let out = provide { Fakes, Canned(good(), "") } { output(kind, false, .Ok("example.com"), false)? }
+        assert out.contains("Write: skipped, ") && out.contains("Read: skipped, ") && !out.contains("MB/s")
+        assert out.contains(if kind.is_empty() { "is unknown" } else { "in memory ($kind)" })
+        // The other tests don't depend on the disk.
+        assert out.contains("gzip: 0.207 s")
+    }
+    for kind in ["ext4", "apfs", "btrfs"] { assert not_a_disk(kind) is .None }
+}
+
+test "without a flush there is no disk result, without a cache bypass no read result" {
+    let a = good()
+    for way in ["fdatasync", "fsync", "osync"] { failed(mut a, "$PROBE$way", 1, "dd: unknown conversion $way\nmore") }
+    let out = provide { Fakes, Canned(a.clone(), "") } { output("ext4", false, .Ok("example.com"), false)? }
+    assert out.contains("Write: skipped, dd can't write a file and flush it to the disk: dd: unknown conversion osync\n") && !out.contains("MB/s")
+    let b = good()
+    failed(mut b, TRY_DIRECT, 1, "dd: unknown iflag direct")
+    let half = provide { Fakes, Canned(b.clone(), "") } { output("ext4", false, .Ok("example.com"), false)? }
+    assert half.contains("Write: 512.0 MB/s") && half.contains("Read: skipped, no way to bypass the page cache") && !half.contains("Read: 1024")
+    assert half.contains("Disk read (256 MB)  skipped\n")
+}
+
+test "the disk test uses the flags the system has" {
+    let a = good()
+    failed(mut a, "${PROBE}fdatasync", 1, "dd: unknown conversion fdatasync")
+    failed(mut a, TRY_DIRECT, 1, "dd: unknown iflag direct")
+    took(mut a, "${PROBE}fsync", 1)
+    took(mut a, "${WRITE}fsync", 1000)
+    took(mut a, READ, 2000)
+    // `purge` works for root only.
+    let refused = provide { Fakes, Canned(a.clone(), "") } { output("apfs", true, .Ok("example.com"), false)? }
+    assert refused.contains("Write: 256.0 MB/s") && refused.contains("Read: skipped, ") && refused.contains("or purge")
+    took(mut a, "purge", 10)
+    assert provide { Fakes, Canned(a.clone(), "") } { output("apfs", true, .Ok("example.com"), false)? }.contains("Read: 128.0 MB/s")
+}
+
+test "a full disk gives no speed" {
+    let a = good()
+    failed(mut a, "${WRITE}fdatasync", 1, "dd: error writing 'x': No space left on device\n3+0 records in")
+    let out = provide { Fakes, Canned(a.clone(), "") } { output("ext4", false, .Ok("example.com"), false)? }
+    assert out.contains("[warn] Write: failed, dd: error writing 'x': No space left on device\n") && !out.contains("MB/s")
+    assert out.contains("Read: skipped, the test file was not written") && out.contains("gzip: 0.207 s")
+}
+
+test "network and program problems are told apart" {
+    let a = good()
+    failed(mut a, LOOKUP, 1, "")
+    failed(mut a, FETCH, 6, "curl: (6) Could not resolve host: example.com")
+    let out = provide { Fakes, Canned(a.clone(), "") } { output("ext4", false, .Ok("example.com"), false)? }
+    assert out.contains("DNS lookup: failed, example.com did not resolve (nslookup exit status 1)")
+    assert out.contains("HTTPS fetch: failed, curl: (6) Could not resolve host: example.com")
+    a.say_timeout(LOOKUP)
+    failed(mut a, FETCH, 28, "curl: (28) timed out")
+    a.put(ZIP, mdoctor.probe.Reply {})
+    let late = provide { Fakes, Canned(a.clone(), "") } { output("ext4", false, .Ok("example.com"), false)? }
+    assert late.contains("DNS lookup: timed out, no answer from nslookup within 5 s")
+    assert late.contains("HTTPS fetch: timed out, no answer from example.com within 10 s")
+    assert late.contains("gzip: skipped, gzip could not be started") && late.contains("DNS lookup          timed out\n")
+}
+
+test "an interrupted run removes its files and stops" {
+    for stop in ["${PROBE}fdatasync", "${WRITE}fdatasync", "$READ iflag=direct", LOOKUP, FETCH, FILL, ZIP] {
+        assert !provide { Fakes, Canned(good(), stop.clone()) } { output("ext4", false, .Ok("example.com"), true)? }.contains("Results")
+    }
+    assert !provide { Fakes, Canned(good(), "${WRITE}fdatasync") } { output("ext4", false, .Ok("example.com"), true)? }.contains("Network")
+}
+
+test "a run that can't write its results removes its files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.BrokenPipe, std.sys.Signals.Test, Canned(good(), "") } {
+        let signals = std.sys.Signals.open([.Term])?
+        defer std.sys.Signals.close(move signals)?
+        std.sys.Fs.make_dir_all(DIR)?
+        assert run(Place { base: .Ok(DIR), kind: "ext4", mac: false }, .Ok("example.com"), mdoctor.view.Paint { on: false }, signals)?
+        assert std.sys.Fs.list(DIR)?.is_empty()
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Full, std.sys.Signals.Test, Canned(good(), "") } {
+        let signals = std.sys.Signals.open([.Term])?
+        defer std.sys.Signals.close(move signals)?
+        std.sys.Fs.make_dir_all(DIR)?
+        let failed = try { !run(Place { base: .Ok(DIR), kind: "ext4", mac: false }, .Ok("example.com"), mdoctor.view.Paint { on: false }, signals)? } catch {
+            std.sys.IoError { .. } => true,
+            mdoctor.probe.Interrupted { .. } => false,
+        }
+        assert failed && std.sys.Fs.list(DIR)?.is_empty()
+    }
+}
+
+test "the host setting" {
+    assert host("") == Result<str, str>.Ok("example.com")
+    assert host("intranet.example") == Result<str, str>.Ok("intranet.example")
+    assert host("-debug") is .Err(_)
+    let a = good()
+    took(mut a, "nslookup intranet.example", 3)
+    took(mut a, "curl -m 10 -sS -o /dev/null https://intranet.example", 8)
+    let out = provide { Fakes, Canned(a.clone(), "") } { output("ext4", false, host("intranet.example"), false)? }
+    assert out.contains("DNS lookup: 3 ms (intranet.example)") && out.contains("HTTPS fetch: 0.008 s (intranet.example)")
+    let refused = provide { Fakes, Canned(a.clone(), "") } { output("ext4", false, host("-debug"), false)? }
+    assert refused.contains("DNS lookup: skipped, MDOCTOR_BENCH_HOST is not a host name: -debug") && refused.contains("HTTPS fetch: skipped, ")
+}
+
+test "the folder setting" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/ada")?
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.make_dir_all("/mnt/disk")?
+        assert find_base(linux(), "/mnt/disk") == Result<str, str>.Ok("/mnt/disk")
+        assert !std.sys.Fs.exists("/home/ada/.cache")?
+        // No other folder is used when the chosen one can't be.
+        assert find_base(linux(), "/tmp") is .Err(why) && why.contains("MDOCTOR_BENCH_DIR") && why.contains("inside /tmp")
+        assert find_base(linux(), "/mnt/missing") is .Err(_)
+        assert !std.sys.Fs.exists("/home/ada/.cache")? && !std.sys.Fs.exists("/mnt/missing")?
+        // Unset and empty mean the default, which is made the first time and used again.
+        assert find_base(linux(), "") == Result<str, str>.Ok(DIR)
+        assert find_base(linux(), "") == Result<str, str>.Ok(DIR)
+        assert find_base(mac(), "") == Result<str, str>.Ok("/home/ada/Library/Caches/mdoctor")
+        assert find_base(mdoctor.host.Host { os: .Debian, name: "", home: "" }, "") is .Err(_)
+    }
+}
+
+test "without a folder only the network is tested" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Signals.Test, Canned(good(), "") } {
+        let signals = std.sys.Signals.open([.Term])?
+        defer std.sys.Signals.close(move signals)?
+        assert run(Place { base: .Err("no such folder"), kind: "", mac: false }, .Ok("example.com"), mdoctor.view.Paint { on: false }, signals)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        for name in ["Write", "Read", "gzip"] { assert out.contains("$name: skipped, no such folder") }
+        assert out.contains("DNS lookup: 12 ms")
+    }
+}
+
+test "file system types on Linux" {
+    let head = "Filesystem     Type  1024-blocks      Used Available Capacity Mounted on\n"
+    assert kind(linux(), "/x", "${head}/dev/nvme0n1p2 ext4   959786032 512000000 399000000      57% /\n", "") == "ext4"
+    assert kind(linux(), "/x", "${head}my ram disk    tmpfs      1024         0      1024       0% /mnt/a b\n", "") == "tmpfs"
+    let mounts = "/dev/sda1 / ext4 rw 0 0\ntmpfs /home/ada/ram tmpfs rw 0 0\nauto /data autofs rw 0 0\n/dev/sdb1 /data xfs rw 0 0\ntmpfs /mnt/a\\040b tmpfs rw 0 0\n"
+    assert kind(linux(), "/home/ada/ram/x", "", mounts) == "tmpfs"
+    assert kind(linux(), "/home/ada/ramp", "", mounts) == "ext4"
+    assert kind(linux(), "/data", "", mounts) == "xfs"
+    assert kind(linux(), "/mnt/a b", "", mounts) == "tmpfs"
+    assert kind(linux(), "/x", "", "") == "" && kind(linux(), "/x", head, "junk\n") == ""
+}
+
+test "file system types on a Mac" {
+    let out = "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n/dev/disk5s1 on /Volumes/a (b) (hfs, local)\ntmpfs on /Volumes/ram (tmpfs, local)\n"
+    assert kind(mac(), "/Users/ada/Library/Caches/mdoctor", out, "") == "apfs"
+    assert kind(mac(), "/Volumes/a (b)/x", out, "") == "hfs"
+    assert kind(mac(), "/Volumes/ram", out, "") == "tmpfs"
+    assert kind(mac(), "/Users/ada", "", "") == ""
+    assert kind_probe(mac(), "/x").key() == "mount" && kind_probe(linux(), "/a b").argv == ["df", "-PT", "/a b"]
+}

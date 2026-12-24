@@ -163,3 +163,88 @@ test "a whitelist that can't be trusted stops every deletion" {
         assert std.sys.Fs.exists("/Users/ada/.cache/pip/http/a")?
     }
 }
+
+test "a benchmark never writes to /tmp" {
+    for dir in ["/tmp", "/tmp/x", "/TMP/x", "/private/tmp", "/private/tmp/x", "/mnt/ram", "/mnt/ram/x"] {
+        assert (check_scratch(HOME, "/mnt/ram", dir) ?? "").contains("inside /tmp")
+    }
+    assert check_scratch(HOME, "/tmp", "/tmpx") is .None
+    provide { std.sys.MemFs } {
+        seed("")?
+        std.sys.Fs.make_dir_all("/tmp/bench")?
+        std.sys.Fs.symlink("/tmp/bench", "/Users/ada/fast")?
+        for dir in ["/tmp", "/tmp/", "/tmp/bench", "/Users/ada/fast"] {
+            assert scratch_base(HOME, dir) is .Err(why) && why.contains("inside /tmp")
+        }
+    }
+}
+
+test "a benchmark refuses system folders and the home folder itself" {
+    for dir in SYSTEM {
+        if dir != "/opt" { assert check_scratch(HOME, "/tmp", "$dir/x") == .Some("a protected folder") }
+    }
+    for dir in ["/", "/Users", HOME, "/usr", "/var", "/Users/ada/Documents"] {
+        assert check_scratch(HOME, "/tmp", dir) == .Some("a protected folder")
+    }
+    for dir in ["/Users/ada/.cache/mdoctor", "/mnt/disk", "/var/tmp", "/var/tmp/x", "/opt/bench", "/usr/local/bench"] {
+        assert check_scratch(HOME, "/tmp", dir) is .None
+    }
+    // The home of root is a system folder, but root may use what is in it.
+    assert check_scratch("/root", "/tmp", "/root/.cache/mdoctor") is .None
+    assert check_scratch("/root", "/tmp", "/root") is .Some(_)
+    for home in ["", "/", "ada"] { assert check_scratch(home, "/tmp", "/mnt/disk") == .Some("the home directory is unknown") }
+}
+
+test "a benchmark needs an existing folder with a plain absolute path" {
+    provide { std.sys.MemFs } {
+        seed("")?
+        std.sys.Fs.make_dir_all("/mnt/été \"x\"")?
+        assert scratch_base(HOME, "/mnt/été \"x\"/") == Result<str, str>.Ok("/mnt/été \"x\"")
+        assert scratch_base(HOME, "bench") == Result<str, str>.Err("not an absolute path")
+        assert scratch_base(HOME, "/mnt/../mnt") == Result<str, str>.Err("contains '..'")
+        assert scratch_base(HOME, "/mnt\n") == Result<str, str>.Err("contains control characters")
+        assert scratch_base(HOME, "/mnt/missing") is .Err(_)
+        assert !std.sys.Fs.exists("/mnt/missing")?
+        assert scratch_base(HOME, "/Users/ada/.cache/pip/http/a") == Result<str, str>.Err("not a folder")
+    }
+}
+
+test "scratch removal deletes its own files and nothing else" {
+    provide { std.sys.MemFs } {
+        seed("")?
+        std.sys.Fs.make_dir_all("/mnt/disk")?
+        std.sys.write_text("/mnt/disk/mine", "x")?
+        let s = Scratch.create("/mnt/disk", 7)?
+        std.sys.write_text(s.path(.Disk), "x")?
+        std.sys.write_text(s.path(.Cpu), "x")?
+        // The same name again must not take over a folder that is already there.
+        assert (try Scratch.create("/mnt/disk", 7)) is .Err(_)
+        assert s.remove() == Outcome.Removed
+        assert !std.sys.Fs.exists(s.folder())?
+        assert std.sys.Fs.exists("/mnt/disk/mine")?
+        assert s.remove() == Outcome.Gone
+    }
+}
+
+test "scratch removal refuses a folder that changed" {
+    provide { std.sys.MemFs } {
+        seed("")?
+        std.sys.Fs.make_dir_all("/mnt/disk")?
+        // A file that mdoctor didn't make.
+        let s = Scratch.create("/mnt/disk", 1)?
+        std.sys.write_text("${s.folder()}/theirs", "x")?
+        assert s.remove() is .Failed(_)
+        assert std.sys.Fs.exists("${s.folder()}/theirs")?
+        // Another folder, then a link, in its place.
+        let t = Scratch.create("/mnt/disk", 2)?
+        std.sys.Fs.rename(t.folder(), "/mnt/disk/moved")?
+        std.sys.Fs.make_dir_all("/mnt/disk/other")?
+        std.sys.write_text("/mnt/disk/other/disk", "x")?
+        std.sys.Fs.symlink("/mnt/disk/other", t.folder())?
+        assert t.remove() is .Failed(_)
+        std.sys.Fs.remove(t.folder())?
+        std.sys.Fs.rename("/mnt/disk/other", t.folder())?
+        assert t.remove() is .Failed(_)
+        assert std.sys.Fs.exists("${t.folder()}/disk")?
+    }
+}
