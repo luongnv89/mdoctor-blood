@@ -56,6 +56,7 @@ pub fn parse(argv: Vec<str>) -> Result<Args, str> {
     if dry && a.force { return .Err("use either --dry-run or --force, not both") }
     if a.command.is_empty() { a.command = "help" }
     if a.command != "clean" && (a.force || a.yes || a.days is .Some(_)) { return .Err("--force, --yes and --days belong to 'mdoctor clean'") }
+    if a.command == "update" && dry { return .Err("'mdoctor update' has no --dry-run. Use --check to see whether there is a newer release") }
     if a.command != "update" && a.check { return .Err("--check belongs to 'mdoctor update'") }
     if a.command != "check" && a.json { return .Err("--json belongs to 'mdoctor check'") }
     if a.command != "check" && a.command != "clean" && !a.module.is_empty() { return .Err("--module belongs to 'mdoctor check' and 'mdoctor clean'") }

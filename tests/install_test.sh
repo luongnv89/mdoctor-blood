@@ -443,6 +443,16 @@ if [ -n "$real" ]; then
     says "does not run on this machine"
     same "$before"
 
+    start_update "update leaves a program alone that took its place meanwhile" 99.0.0
+    # The new program is tried out just before the last step.
+    printf '#!/bin/sh\nrm "%s"\necho mine >"%s"\necho "mdoctor 99.0.0 (Blood)"\n' "$bin/mdoctor" "$bin/mdoctor" >"$RELEASE/files/$asset"
+    sums
+    update
+    refused 1
+    says "was changed during the update"
+    [ "$(cat "$bin/mdoctor")" = mine ] || fail "replaces the other file"
+    [ "$(ls -A "$bin")" = mdoctor ] || fail "leaves something else in the folder"
+
     start_update "update says when it can't find out the latest release" 99.0.0
     for option in "" --check; do
         : >"$RELEASE/offline"

@@ -49,6 +49,8 @@ test "mistakes on the command line are refused, never guessed" {
     assert bad(["update", "1.2.3"])
     assert bad(["update", "--json"])
     assert bad(["update", "--force"])
+    assert bad(["update", "--dry-run"])
+    assert bad(["-n", "update"])
     assert bad(["check", "--check"])
 }
 
