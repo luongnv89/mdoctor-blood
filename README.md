@@ -20,7 +20,35 @@ Next steps:
   1. Plan to free space on / soon (currently 84% used).
 ```
 
-## Build
+## Install
+
+This installs the latest release as `~/.local/bin/mdoctor`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/luongnv89/mdoctor-blood/main/install.sh | sh
+```
+
+You need macOS 15+ on Apple Silicon, or Linux on x86-64 or arm64 with glibc 2.34+ (Ubuntu 22.04, Debian 12 or newer). Run it again to get a newer release.
+
+The program is called `mdoctor`, like the original. If you use both, choose another name or folder:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/luongnv89/mdoctor-blood/main/install.sh | sh -s -- --name mdoctor-blood --dir ~/bin
+```
+
+`MDOCTOR_BINARY_NAME` and `MDOCTOR_BIN_DIR` do the same. The installer never uses `sudo` and never replaces a file that is not this program.
+
+It installs a file only if its SHA-256 checksum is the one in the release. That shows the download is intact, not who made it: the checksum comes from the same place. You can also download the program and `SHA256SUMS` yourself from the [releases](https://github.com/luongnv89/mdoctor-blood/releases).
+
+### Uninstall
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/luongnv89/mdoctor-blood/main/uninstall.sh | sh
+```
+
+Add the same `--name` and `--dir` if you chose them. This removes the program and nothing else. Your scores in `~/.mdoctor-blood` and your whitelist in `~/.config/mdoctor`, which the original also uses, are kept.
+
+### Build from source
 
 You need macOS 15+ on Apple Silicon with the Xcode Command Line Tools, or Linux with glibc 2.27+ and Clang 16+.
 
@@ -33,7 +61,7 @@ You need macOS 15+ on Apple Silicon with the Xcode Command Line Tools, or Linux 
    ./mdoctor check
    ```
 
-The program is called `mdoctor`, like the original. If you use both, give this one another name with `-o`.
+If you also use the original, give this one another name with `-o`.
 
 ## Use
 
@@ -123,6 +151,7 @@ Checks that mostly wait for other programs gain little: `updates` takes about 20
 | Tests, build, `check`, `clean` preview | Run | Run | Not run |
 | `clean --force` on real files | **Not run yet** | Run in a container | Not run |
 | `benchmark` | **Not run yet** | Run | Not run |
+| Install and uninstall scripts | **Not run yet** | Run with a made-up release | Not run |
 
 On macOS, deleting is tested only against an in-memory file system. The Arch reports are tested only with made-up sample output.
 
@@ -131,6 +160,7 @@ On macOS, deleting is tested only against an in-memory file system. The Arch rep
 ```sh
 blood test                  # all tests; none of them touches your files
 blood check && blood lint   # before you commit
+sh tests/install_test.sh    # the install and uninstall scripts, in a temporary folder
 ```
 
 A check never starts a process itself. It lists the commands it needs, they all run in one parallel batch, and the report is made from their answers. That is why the Linux reports can be tested on a Mac. [AGENTS.md](AGENTS.md) shows how to add a check.
