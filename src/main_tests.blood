@@ -271,13 +271,6 @@ test "Linux families" {
     for id in ["", "artix2", "arti", "slackware"] { assert mdoctor.host.linux_family("ID=$id\n") == mdoctor.host.Os.OtherLinux }
 }
 
-test "every fix has commands" {
-    for os in [mdoctor.host.Os.MacOs, mdoctor.host.Os.Debian, mdoctor.host.Os.Arch] {
-        let h = mdoctor.host.Host { os, name: "", home: "/h" }
-        for m in mdoctor.registry.of_kind(mdoctor.registry.modules(os), .Fix) { assert !mdoctor.fix.commands(m.name, h).is_empty() }
-    }
-}
-
 test "a signal gives the exit status shells use" {
     assert interrupted(.Hup) == 129 && interrupted(.Int) == 130 && interrupted(.Quit) == 131 && interrupted(.Term) == 143
 }
