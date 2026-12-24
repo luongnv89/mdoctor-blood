@@ -87,6 +87,7 @@ If you also use the original, give this one another name with `-o`.
 | `mdoctor clean --force` | Deletes those items, after asking. `--yes` skips the question. |
 | `mdoctor clean --interactive` | Shows a numbered list of the cleanup modules first and covers only those you choose, such as `1,3` or `all`. An empty answer cancels. With `--force` it still asks before deleting. |
 | `mdoctor fix dns` | Prints the commands that fix a problem. Never runs them. |
+| `mdoctor fix all` | Prints the commands of every target except `timemachine`. |
 | `mdoctor diagnose` | Finds out why a machine is slow: CPU, memory, swap, disk, zombies, open files and connections. Prints remedies, critical ones first. Never runs them. |
 | `mdoctor benchmark` | Measures disk write and read, DNS lookup, HTTPS fetch and gzip speed. Writes a 256 MB file and removes it. |
 | `mdoctor update` | Installs the latest release after verifying it. `--check` only says whether there is a newer one. |
@@ -134,7 +135,7 @@ Deleted items don't go to the Trash and can't be restored. Caches are rebuilt wh
 |---|---|---|
 | `check` | 20 modules on macOS, 18 on Debian and Arch | The same modules, with a few findings left out (see below) |
 | `clean` | 14 modules on macOS | 9: trash, caches, logs, downloads (lists only), crash_reports, ios_backups, browser, xcode, dev_caches |
-| `fix` | 9 targets on macOS | 6 |
+| `fix` | 9 targets on macOS | The same targets. `wifi` says when it finds no Wi-Fi interface instead of assuming `en0`, and `pacman` doesn't list unmerged configuration files |
 | `diagnose` | Yes | The same default limits. A signal that can't be read is shown as unavailable, never as healthy |
 | `benchmark` | Yes | The same tests and sizes. `/tmp` is refused also when `MDOCTOR_BENCH_DIR` names it, and a failed `dd` is shown as failed, not as a speed |
 | `update` | From the channel `stable` or `main` | Only to the latest release. There is no `--channel`: the `main` branch has no built programs to download |
