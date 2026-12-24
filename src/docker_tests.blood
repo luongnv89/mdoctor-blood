@@ -1,0 +1,320 @@
+namespace mdoctor.docker
+
+priv const E: str = "unix:///run/docker.sock"
+priv const ALL: Wanted = Wanted { reclaim: true, dev_caches: true, allowed: true, volumes: true }
+priv const NO_VOLUMES: Wanted = Wanted { reclaim: true, dev_caches: true, allowed: true, volumes: false }
+priv const HOME: str = "/home/ada"
+priv const PREFIX: str = "docker --host $E"
+
+/// The queries as they are written on a command line, word for word.
+priv const Q_ENDPOINT: str = "docker context inspect --format {{.Endpoints.docker.Host}}"
+priv const Q_VERSION: str = "$PREFIX version --format {{.Server.Version}}"
+priv const Q_CONTAINERS: str = "$PREFIX container ls --all --no-trunc --size --format {{.ID}}|{{.State}}|{{.Size}}|{{.Names}}"
+priv const Q_IMAGES: str = "$PREFIX image ls --no-trunc --format {{.ID}}|{{.Size}}"
+priv const Q_UNTAGGED: str = "$PREFIX image ls --no-trunc --filter dangling=true --format {{.ID}}|{{.Size}}"
+priv const Q_CACHE: str = "$PREFIX system df --format {{.Type}}|{{.Size}}|{{.Reclaimable}}"
+priv const Q_VOLUMES: str = "$PREFIX volume ls --filter dangling=true --format {{.Name}}|{{.Driver}}"
+priv const Q_SIZES: str = "$PREFIX system df --verbose --format {{range .Volumes}}{{.Name}}|{{.Size}}{{println}}{{end}}"
+priv const Q_USERS: str = "$PREFIX container inspect --format {{.Id}}|{{.Image}} "
+priv const Q_NAMES: str = "$PREFIX image inspect --format {{.Id}}|{{join .RepoTags \",\"}}|{{join .RepoDigests \",\"}} "
+
+/// The ID of the container called with this hexadecimal digit, and that of an image.
+priv fn box(digit: str) -> str { std.text.repeat(digit, 64) }
+
+priv fn image(digit: str) -> str { "sha256:${box(digit)}" }
+
+/// A Docker with a container in each state. Images 1 and 3 are in use, 2 only by stopped containers, 4
+/// and 5 by none.
+priv struct Docker {
+    containers: Vec<(str, str, str, str)>
+    images: Vec<(str, str, str, str)>
+    untagged: Vec<str>
+}
+
+priv fn docker() -> Docker {
+    Docker {
+        containers: [("a", "running", "63B (virtual 512MB)", "web"), ("b", "exited", "2MB (virtual 512MB)", "db"), ("c", "created", "0B (virtual 512MB)", "job"), ("d", "paused", "1kB (virtual 5MB)", "slow")]
+        images: [("1", "512MB", "app:1", ""), ("2", "2.56GB", "app:2", "app@sha256:${box("e")}"), ("3", "5MB", "tool:1", ""), ("4", "2MB", "old:1", "")]
+        untagged: ["5"]
+    }
+}
+
+/// The image of each container.
+priv fn made_from(digit: str) -> str { match digit { "a" => "1", "b" | "c" => "2", _ => "3" } }
+
+/// Everything that Docker answers about `d`.
+priv fn answers(d: Docker) -> mdoctor.probe.Answers {
+    let a = mdoctor.probe.Answers.new()
+    a.say(Q_ENDPOINT, "$E\n")
+    a.say(Q_VERSION, "29.2.1\n")
+    a.say(Q_CONTAINERS, std.text.join(["${box(c.0)}|${c.1}|${c.2}|${c.3}\n" for c in d.containers], ""))
+    a.say(Q_IMAGES, std.text.join(["${image(i.0)}|${i.1}\n" for i in d.images], ""))
+    a.say(Q_UNTAGGED, std.text.join(["${image(i)}|7MB\n" for i in d.untagged], ""))
+    a.say(Q_CACHE, "Images|1.5GB|1GB (66%)\nContainers|2MB|2MB (100%)\nLocal Volumes|3MB|3MB (100%)\nBuild Cache|5.76GB|5.12GB\n")
+    a.say(Q_VOLUMES, "data|local\nshare|rclone\n")
+    a.say(Q_SIZES, "data|2.56MB\nshare|N/A\nbusy|1GB\n")
+    a.say("$Q_USERS${std.text.join([box(c.0) for c in d.containers], " ")}", std.text.join(["${box(c.0)}|${image(made_from(c.0))}\n" for c in d.containers], ""))
+    let ids = [image(i.0) for i in d.images]
+    let names = ["${image(i.0)}|${i.2}|${i.3}\n" for i in d.images]
+    for i in d.untagged {
+        if ids.contains(image(i)) { continue }
+        ids.push(image(i))
+        names.push("${image(i)}||\n")
+    }
+    a.say("$Q_NAMES${std.text.join(ids, " ")}", std.text.join(names, ""))
+    a
+}
+
+/// Gives the answers in `known`, and writes each question to `/asked`.
+priv layer Canned(move known: mdoctor.probe.Answers): mdoctor.probe.Batch needs { std.sys.Fs } {
+    fn ask(probes: Vec<mdoctor.probe.Probe>, mut into: mdoctor.probe.Answers) {
+        for p in probes {
+            std.sys.write_text("/asked", "${std.sys.Fs.read_text("/asked") ?? ""}${p.key()}\n") ?? ()
+            into.put(p.key(), known.get(p.key()))
+        }
+    }
+}
+
+/// An environment with only this `PATH`. The program is in `/tools`.
+priv fn with_path(path: str) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.apply(std.sys.EnvMap.empty(), std.sys.EnvPatch.set(std.sys.EnvPatch.new(), "PATH", path)?) }
+
+/// What `look` finds for the home directory `home`, and what it asked.
+priv fn looked(w: Wanted, home: str) -> (Found, str) needs { std.sys.Env, std.sys.Fs, mdoctor.probe.Batch } fails { std.sys.IoError } {
+    for d in ["/tools", home.clone()] { std.sys.Fs.make_dir_all(d)? }
+    std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/tools/docker"), .Truncate, 0o755)?)?
+    let f = look(w, mdoctor.safety.Guard.open(home, "/none"))
+    (f, std.sys.Fs.read_text("/asked") ?? "")
+}
+
+/// The commands of `module`, as "size label: command".
+priv fn shown(f: Found, module: str, reclaim: bool) -> Vec<str> { ["${if x.1 is .Some(kb) { "$kb" } else { "?" }} ${x.0.place()}: ${x.0.line()}" for x in f.commands(module, reclaim)] }
+
+/// The reasons in `f`, with the number of kinds that each is about.
+priv fn reasons(f: Found) -> Vec<str> { ["${g.kinds.len()} ${g.why}" for g in f.gaps] }
+
+test "only what no running container uses is offered, each by its ID" {
+    let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(docker())) } { looked(ALL, HOME)?.0 }
+    assert f.gaps.is_empty() && !f.missing
+    assert shown(f, "reclaim", true) == [
+        "1953 Docker container db (bbbbbbbbbbbb): $PREFIX container rm ${box("b")}",
+        "0 Docker container job (cccccccccccc): $PREFIX container rm ${box("c")}",
+        "2500000 Docker image app:2 (222222222222): $PREFIX image rm ${image("2")}",
+        "1953 Docker image old:1 (444444444444): $PREFIX image rm ${image("4")}",
+        "6835 Docker image without a name (555555555555): $PREFIX image rm ${image("5")}",
+    ]
+    // An image that a stopped container uses needs to wait for it.
+    let after = [std.text.join((x.0.item ?? mdoctor.tools.Item { kind: .Volume, id: "", label: "" }).after, " ") for x in f.commands("reclaim", true)]
+    assert after == ["", "", "${box("b")} ${box("c")}", "", ""]
+    for x in f.commands("reclaim", true) { assert x.0.refused() is .None && x.0.module == "reclaim" }
+}
+
+test "dev_caches has the build cache, volumes, and images that no container uses at all" {
+    let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(docker())) } { looked(ALL, HOME)?.0 }
+    let cache = "5000000 Docker build cache: env BUILDX_BUILDER=default $PREFIX builder prune --all --force"
+    let volume = "2500 Docker volume data: $PREFIX volume rm data"
+    assert shown(f, "dev_caches", false) == [
+        cache.clone(),
+        "1953 Docker image old:1 (444444444444): $PREFIX image rm ${image("4")}",
+        "6835 Docker image without a name (555555555555): $PREFIX image rm ${image("5")}",
+        volume.clone(),
+    ]
+    // With `reclaim` in the plan, that has the images.
+    assert shown(f, "dev_caches", true) == [cache.clone(), volume.clone()]
+    for x in f.commands("dev_caches", false) { assert x.0.refused() is .None && x.0.module == "dev_caches" }
+    // Without the permission there are no volumes, and Docker is not asked for them.
+    let (g, asked) = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(docker())) } { looked(NO_VOLUMES, HOME)? }
+    assert shown(g, "dev_caches", true) == [cache.clone()] && g.volumes.is_empty() && !asked.contains("volume") && !asked.contains("Volumes")
+    assert shown(f, "caches", false).is_empty()
+}
+
+test "every state but exited and created counts as in use, with its image" {
+    for state in ["running", "paused", "restarting", "removing", "dead", "Exited", "stopped", "?"] {
+        let d = docker()
+        d.containers[1].1 = state.clone()
+        let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(d)) } { looked(ALL, HOME)?.0 }
+        assert [c.name.clone() for c in f.containers] == ["job"] && !(f.images.any { i => i.id == image("2") })
+    }
+}
+
+test "Docker is asked in rounds, and only for what the modules need" {
+    let known = answers(docker())
+    let (_, both) = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(known.clone()) } { looked(ALL, HOME)? }
+    assert both.lines()[0..8].to_vec() == [Q_ENDPOINT.clone(), Q_VERSION.clone(), Q_CONTAINERS.clone(), Q_IMAGES.clone(), Q_UNTAGGED.clone(), Q_CACHE.clone(), Q_VOLUMES.clone(), "$Q_USERS${box("a")} ${box("b")} ${box("c")} ${box("d")}"]
+    assert both.lines().len() == 10 && both.contains(Q_SIZES) && both.contains("\n$Q_NAMES${image("1")} ")
+    // `system df` takes seconds, and `reclaim` has no use for it.
+    let (_, one) = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(known.clone()) } { looked(Wanted { dev_caches: false, ..ALL }, HOME)? }
+    assert one.lines().len() == 7 && !one.contains(" df ") && !one.contains("volume")
+    for p in [endpoint_probe(), version_probe(E)] { assert p.secs == 10 && p.cwd == "/" }
+    for p in lists(E, ALL) { assert p.secs == 60 && p.cwd == "/" }
+    // The format has a space, and is one word.
+    assert names_probe(E, ["x"]).argv == ["docker", "--host", E.clone(), "image", "inspect", "--format", "{{.Id}}|{{join .RepoTags \",\"}}|{{join .RepoDigests \",\"}}", "x"]
+}
+
+test "nothing is asked when it isn't wanted, allowed, installed or safe" {
+    for (w, path, home, why) in [
+        (Wanted { reclaim: false, dev_caches: false, ..ALL }, "/tools", "/home/ada", ""),
+        (Wanted { allowed: false, ..ALL }, "/tools", "/home/ada", "4 MDOCTOR_DOCKER_SAFE_PRUNE is off"),
+        (ALL, "/elsewhere", "/home/ada", "4 Docker was not found on your PATH"),
+        (ALL, "/tools", "/root", "4 nothing is deleted for this home directory: a protected folder"),
+        (ALL, "/tools", "/var/home/ada", "4 nothing is deleted for this home directory: a protected folder"),
+    ] {
+        let (f, asked) = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path(path)?), Canned(answers(docker())) } { looked(w, home)? }
+        assert asked == "" && f.commands("reclaim", true).is_empty() && f.commands("dev_caches", true).is_empty()
+        assert std.text.join(reasons(f), ";") == why && f.missing == (path == "/elsewhere")
+    }
+}
+
+test "a Docker that can't be reached or is elsewhere gives one reason, and gets no more questions" {
+    let far = "which can be another machine"
+    for (host, why) in [
+        ("tcp://10.0.0.1:2375", "it uses 'tcp://10.0.0.1:2375', $far"), ("ssh://ada@box", "it uses 'ssh://ada@box', $far"), ("", "it uses '', $far"), ("UNIX:///run/x", "it uses 'UNIX:///run/x', $far"),
+        ("unix://run/x", "Docker's answer about the address it uses can't be understood"), ("unix:///run/../x", "Docker's answer about the address it uses can't be understood"),
+    ] {
+        let a = answers(docker())
+        a.say(Q_ENDPOINT, "$host\n")
+        let (f, asked) = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a.clone()) } { looked(ALL, HOME)? }
+        assert reasons(f) == ["4 $why"] && asked == "$Q_ENDPOINT\n"
+    }
+    for (query, count) in [(Q_ENDPOINT, 1u64), (Q_VERSION, 2)] {
+        let what = if count == 1 { "the address it uses" } else { "its version" }
+        for (r, why) in [
+            (mdoctor.probe.Reply {}, "'docker' could not be started"),
+            (mdoctor.probe.Reply { started: true, timed_out: true }, "Docker did not answer about $what within 10 seconds"),
+            (mdoctor.probe.Reply { started: true, code: 1, err: "no \x1b[31mdaemon\n" }, if count == 1 { "Docker gave an error about $what: no ?[31mdaemon" } else { "Docker is not running or can't be reached: no ?[31mdaemon" }),
+        ] {
+            let a = answers(docker())
+            a.put(query, r.clone())
+            let (f, asked) = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a.clone()) } { looked(ALL, HOME)? }
+            assert reasons(f) == ["4 $why"] && asked.lines().len() == count && f.commands("reclaim", true).is_empty()
+        }
+    }
+    let a = answers(docker())
+    a.say(Q_VERSION, "\n")
+    assert reasons(provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a.clone()) } { looked(ALL, HOME)?.0 }) == ["4 Docker's answer about its version can't be understood"]
+}
+
+test "without a full answer, what it is about is left alone and the rest is offered" {
+    let users = "$Q_USERS${box("a")} ${box("b")} ${box("c")} ${box("d")}"
+    let names = "$Q_NAMES${image("1")} ${image("2")} ${image("3")} ${image("4")} ${image("5")}"
+    // The question, what it is about, and how many containers, images and volumes are still offered.
+    for (query, what, kinds, containers, images, volumes) in [
+        (Q_CONTAINERS.clone(), "its containers", 2u64, 0u64, 0u64, 2u64), (users.clone(), "the images that its containers use", 2, 0, 0, 2),
+        (Q_IMAGES.clone(), "its images", 1, 2, 0, 2), (Q_UNTAGGED.clone(), "its images", 1, 2, 0, 2), (names.clone(), "its images", 1, 2, 0, 2),
+        (Q_CACHE.clone(), "its build cache", 1, 2, 3, 2), (Q_VOLUMES.clone(), "its volumes", 1, 2, 3, 0), (Q_SIZES.clone(), "its volumes", 1, 2, 3, 0),
+    ] {
+        for (r, why) in [
+            (mdoctor.probe.Reply {}, "'docker' could not be started"),
+            (mdoctor.probe.Reply { started: true, timed_out: true, out: "x" }, "Docker did not answer about $what within 60 seconds"),
+            (mdoctor.probe.Reply { started: true, code: 1, out: answers(docker()).get(query).out, err: "gone" }, "Docker gave an error about $what: gone"),
+            (mdoctor.probe.Reply { started: true, code: 0, out: "one\n" }, "Docker's answer about $what can't be understood"),
+        ] {
+            let a = answers(docker())
+            a.put(query, r.clone())
+            let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a.clone()) } { looked(ALL, HOME)?.0 }
+            assert reasons(f) == ["$kinds $why"]
+            assert f.containers.len() == containers && f.images.len() == images && f.volumes.len() == volumes && (f.cache_kb == 0) == (query == Q_CACHE)
+        }
+    }
+}
+
+test "one odd row makes the whole answer useless" {
+    let users = "$Q_USERS${box("a")} ${box("b")} ${box("c")} ${box("d")}"
+    let names = "$Q_NAMES${image("1")} ${image("2")} ${image("3")} ${image("4")} ${image("5")}"
+    let known = answers(docker())
+    for (query, from, to) in [
+        (Q_CONTAINERS.clone(), box("a"), "aaaaaaaaaaaa"), (Q_CONTAINERS.clone(), box("a"), std.text.repeat("G", 64)), (Q_CONTAINERS.clone(), "|running|", "||"), (Q_CONTAINERS.clone(), "|web", "|"), (Q_CONTAINERS.clone(), "|web", "|web|x"),
+        // The container whose image is unknown can use any.
+        (users.clone(), "${box("a")}|${image("1")}\n", ""), (users.clone(), "|${image("1")}", "|"), (users.clone(), image("1"), "app:1"), (users.clone(), box("a"), "--all"),
+        (Q_IMAGES.clone(), image("4"), "444444444444"), (Q_UNTAGGED.clone(), "sha256:", ""), (Q_IMAGES.clone(), "|2MB", ""),
+        (names.clone(), "${image("4")}|old:1|\n", ""), (names.clone(), "old:1", "--force"), (names.clone(), "old:1", "old :1"), (names.clone(), "old:1", "old"), (names.clone(), "app@sha256:", "app:sha256:"),
+        (Q_VOLUMES.clone(), "data|", "-f|"), (Q_VOLUMES.clone(), "data|", "|"), (Q_VOLUMES.clone(), "data|", "my data|"), (Q_VOLUMES.clone(), "|local", "|"),
+        (Q_CACHE.clone(), "5.12GB", "some"), (Q_CACHE.clone(), "Build Cache", "Cache"),
+    ] {
+        let good = known.get(query).out
+        assert good.contains(from)
+        let a = answers(docker())
+        a.say(query, good.replace(from, to))
+        let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a.clone()) } { looked(ALL, HOME)?.0 }
+        assert f.gaps.len() == 1 && f.gaps[0].why.ends_with("can't be understood")
+        assert (f.gaps[0].kinds.all { k => match k { .Container => f.containers.is_empty(), .Image => f.images.is_empty(), .BuildCache => f.cache_kb == 0, .Volume => f.volumes.is_empty() } })
+    }
+}
+
+test "an empty Docker has nothing to offer and nothing to explain" {
+    let a = answers(Docker { containers: [], images: [], untagged: [] })
+    a.say(Q_CACHE, "Build Cache|0B|0B\n")
+    a.say(Q_VOLUMES, "")
+    let (f, asked) = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a.clone()) } { looked(ALL, HOME)? }
+    assert f.gaps.is_empty() && f.commands("reclaim", true).is_empty() && f.commands("dev_caches", true).is_empty()
+    assert !asked.contains("inspect --format {{.Id}}") && !asked.contains("--verbose")
+}
+
+test "an image that is in both lists, or has a row for each tag, is one image" {
+    let d = docker()
+    d.images.push(("4", "2MB", "", ""))
+    d.images[4].2 = ""
+    d.untagged = ["4", "5"]
+    // The question names each ID once.
+    let a = answers(docker())
+    a.say(Q_IMAGES, std.text.join(["${image(i.0)}|${i.1}\n" for i in d.images], ""))
+    a.say(Q_UNTAGGED, "${image("4")}|2MB\n${image("5")}|7MB\n")
+    assert [i.id.clone() for i in provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a.clone()) } { looked(ALL, HOME)?.0 }.images] == [image("2"), image("4"), image("5")]
+}
+
+test "a size that Docker doesn't give is unknown, not nothing" {
+    let d = docker()
+    d.containers[1].2 = "N/A"
+    d.images[3].1 = ""
+    let a = answers(d)
+    a.say(Q_SIZES, "data|N/A\n")
+    let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a.clone()) } { looked(ALL, HOME)?.0 }
+    let v = shown(f, "reclaim", true)
+    v.append_move(shown(f, "dev_caches", true))
+    assert [l[0..l.find(" (") ?? l.len()].clone() for l in v if l.starts_with("? ")][0..2].to_vec() == ["? Docker container db", "? Docker image old:1"]
+    assert v[v.len() - 1] == "? Docker volume data: $PREFIX volume rm data"
+}
+
+test "the name of a container is its own, not one that another links it by" {
+    let d = docker()
+    d.containers[1].3 = "web/database,db"
+    assert provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(d)) } { looked(ALL, HOME)?.0 }.containers[0].name == "db"
+}
+
+/// Image 9 with the names that Docker joined with commas.
+priv fn nine(tags: str, digests: str) -> Image { Image { id: image("9"), tags: references(tags), digests: references(digests), kb: .None, users: [] } }
+
+/// The command that removes `i`.
+priv fn remover(i: Image) -> mdoctor.tools.Command { Found { endpoint: E, images: [i.clone()] }.commands("reclaim", true)[0].0.clone() }
+
+test "an image goes by its ID, or by its names when Docker would want --force for the ID" {
+    let digest = "sha256:${box("e")}"
+    for (tags, digests, want) in [
+        ("", "", image("9")), ("app:1", "", image("9")), ("app:1", "app@$digest", image("9")), ("", "app@$digest", image("9")), ("", "app@$digest,app@sha256:${box("f")}", image("9")),
+        ("host:5000/app:1", "host:5000/app@$digest", image("9")), ("<none>:<none>", "<none>@<none>", image("9")),
+        ("app:1,app:2", "", "app:1 app:2"), ("app:1,app:2", "app@$digest", "app:1 app:2"),
+        ("app:1,host:5000/app:1", "app@$digest,host:5000/app@$digest", "app:1 host:5000/app:1"),
+        // A repository without a tag has only its digest.
+        ("app:1", "app@$digest,host:5000/app@$digest", "app:1 host:5000/app@$digest"), ("app:1", "other@$digest", "app:1 other@$digest"),
+        ("", "app@$digest,other@$digest", "app@$digest other@$digest"),
+    ] {
+        let c = remover(nine(tags, digests))
+        assert std.text.join(c.argv, " ") == "$PREFIX image rm $want" && c.refused() is .None
+        // Several names are looked up again before the run, and an ID is not.
+        let same = answers(docker())
+        let lookup = "$PREFIX image inspect --format {{.Id}} $want"
+        for (reply, ok) in [("${std.text.repeat("${image("9")}\n", want.split(" ").len())}", true), ("${image("9")}\n${image("8")}\n", false), ("${image("9")}\n", false), ("", false)] {
+            same.say(lookup, reply)
+            let answer = provide { std.sys.MemFs, Canned(same.clone()) } { (unchanged(c), std.sys.Fs.read_text("/asked") ?? "") }
+            assert if want == image("9") { answer.0 && answer.1 == "" } else { answer.0 == ok && answer.1 == "$lookup\n" }
+        }
+        same.say_code(lookup, 1, "${image("9")}\n${image("9")}\n")
+        assert provide { std.sys.MemFs, Canned(same.clone()) } { unchanged(c) } == (want == image("9"))
+    }
+    for (tags, digests, name) in [("a:1,b:2,c:3", "", "a:1 and 2 more tag(s)"), ("", "app@$digest", "app without a tag"), ("", "", "without a name")] { assert remover(nine(tags, digests)).place() == "Docker image $name (999999999999)" }
+}
+
+test "a volume that can be on another machine is not removed" {
+    let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(docker())) } { looked(ALL, HOME)?.0 }
+    assert [v.driver.clone() for v in f.volumes] == ["local", "rclone"]
+    assert !(shown(f, "dev_caches", true).any { l => l.contains("share") })
+}

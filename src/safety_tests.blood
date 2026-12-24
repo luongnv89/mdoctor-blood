@@ -114,6 +114,18 @@ test "a home inside a system folder is refused" {
     assert check_policy("/var/root", "/var/root/.cache/x") == .Some(Refusal.Protected)
 }
 
+test "no item goes where no path may be deleted" {
+    provide { std.sys.MemFs } {
+        for d in [HOME.clone(), "/root", "/var/home/ada"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/good", "~/.npm\n")?
+        std.sys.write_text("/bad", "$$HOME/.npm\n")?
+        assert Guard.open(HOME, "/good").allows_item() is .None
+        for home in ["/root", "/var/home/ada"] { assert Guard.open(home, "/good").allows_item() == .Some(Refusal.Protected) }
+        for home in ["", "/", "ada"] { assert Guard.open(home, "/good").allows_item() == .Some(Refusal.NoHome) }
+        assert Guard.open(HOME, "/bad").allows_item() == .Some(Refusal.BadWhitelist)
+    }
+}
+
 test "a dry run never deletes, a forced run does" {
     provide { std.sys.MemFs } {
         seed("")?
