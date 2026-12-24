@@ -201,6 +201,8 @@ pub fn help(mods: Vec<mdoctor.registry.Module>) -> str {
       fix TARGET        Print the commands that fix a problem (never runs them)
       diagnose          Find out why the machine is slow (reads only)
       benchmark         Measure disk, network and CPU speed (writes a 256 MB file, then removes it)
+      update            Install the latest release, after verifying it
+        --check           Only say whether there is a newer one
       info              Show a short system overview
       list              List every module with its risk
       history [N]       Show the last N scores (default 10)

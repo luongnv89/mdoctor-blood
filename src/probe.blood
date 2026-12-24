@@ -35,6 +35,12 @@ pub struct Reply {
 /// It ran to the end and exited with zero.
 pub fn Reply.ok(r: Reply) -> bool { r.started && !r.timed_out && r.code == 0 }
 
+/// What a command that ran and failed said about it.
+pub fn complaint(p: Probe, r: Reply) -> str {
+    let said = mdoctor.text.first_line(r.err)
+    if said.is_empty() { "${p.argv[0]} ended with exit status ${r.code}" } else { said }
+}
+
 /// Replies by command line.
 pub struct Answers {
     by: Map<str, Reply>
@@ -103,8 +109,9 @@ pub struct Interrupted {
 /// How long a running command goes on after a signal before it is stopped: 20 ms.
 priv const SIGNAL_CHECK_NS: u64 = 20_000_000
 
-/// Runs one command alone, to measure it. Its standard output is dropped. `run` can't be used while
-/// files must be removed after a signal: it would react to the signal only when the command ends.
+/// Runs one command alone, to measure it or to stop it early. Its standard output is dropped. `run`
+/// can't be used for a long command while files must be removed after a signal: it would react to
+/// the signal only when the command ends.
 pub service Solo default Solo.Live {
     fn run(p: Probe, signals: std.sys.SignalWatcher) -> Reply from {} fails { std.sys.IoError, Interrupted }
 }
@@ -113,7 +120,8 @@ pub layer Solo.Live: Solo needs { std.sys.Process, std.sys.Signals, std.sys.Cloc
     fn run(p: Probe, signals: std.sys.SignalWatcher) -> Reply fails { std.sys.IoError, Interrupted } { supervise(p, signals)? }
 }
 
-priv fn stop_on_signal(signals: std.sys.SignalWatcher) needs { std.sys.Signals } fails { std.sys.IoError, Interrupted } {
+/// Fails when a signal has arrived.
+pub fn stop_on_signal(signals: std.sys.SignalWatcher) needs { std.sys.Signals } fails { std.sys.IoError, Interrupted } {
     if std.sys.Signals.try_recv(signals)? is .Some(signal) { fail Interrupted { signal } }
 }
 

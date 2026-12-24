@@ -18,6 +18,16 @@ test "the command line" {
         return
     }
     assert c.command == "help"
+    let .Ok(d) = parse(["update", "--check"]) else {
+        assert false
+        return
+    }
+    assert d.command == "update" && d.check
+    let .Ok(e) = parse(["update"]) else {
+        assert false
+        return
+    }
+    assert !e.check
 }
 
 test "mistakes on the command line are refused, never guessed" {
@@ -36,6 +46,18 @@ test "mistakes on the command line are refused, never guessed" {
     assert bad(["benchmark", "disk"])
     assert bad(["benchmark", "--json"])
     assert bad(["benchmark", "--force"])
+    assert bad(["update", "1.2.3"])
+    assert bad(["update", "--json"])
+    assert bad(["update", "--force"])
+    assert bad(["update", "--dry-run"])
+    assert bad(["-n", "update"])
+    assert bad(["check", "--check"])
+}
+
+test "the original's update channels are refused with the reason" {
+    for line in ["update --channel main", "update --channel=stable", "update --channel"] {
+        assert parse(mdoctor.text.words(line)) is .Err(why) && why.contains("always installs the latest release")
+    }
 }
 
 test "module names must match exactly" {

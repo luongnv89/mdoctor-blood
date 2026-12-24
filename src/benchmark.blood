@@ -160,12 +160,7 @@ priv fn outcome(p: mdoctor.probe.Probe, r: mdoctor.probe.Reply, value: str, note
     if !r.started { return .Skipped("${p.argv[0]} could not be started. Is it installed?") }
     if r.timed_out { return .TimedOut("no answer from ${p.argv[0]} within ${p.secs} s") }
     if r.code == 0 { return .Measured { value: value.clone(), note: note.clone() } }
-    .Failed(complaint(p, r))
-}
-
-priv fn complaint(p: mdoctor.probe.Probe, r: mdoctor.probe.Reply) -> str {
-    let said = mdoctor.text.first_line(r.err)
-    if said.is_empty() { "${p.argv[0]} ended with exit status ${r.code}" } else { said }
+    .Failed(mdoctor.probe.complaint(p, r))
 }
 
 priv fn dd(args: Vec<str>, secs: u64) -> mdoctor.probe.Probe {
@@ -187,7 +182,7 @@ priv fn disk(place: Place, s: mdoctor.safety.Scratch, signals: std.sys.SignalWat
             flush = way
             break
         }
-        why = if r.started && !r.timed_out { "dd can't write a file and flush it to the disk: ${complaint(p, r)}" } else { outcome(p, r, "", "").why() }
+        why = if r.started && !r.timed_out { "dd can't write a file and flush it to the disk: ${mdoctor.probe.complaint(p, r)}" } else { outcome(p, r, "", "").why() }
     }
     if flush.is_empty() { return (.Skipped(why.clone()), .Skipped(why)) }
     let write = dd(["if=/dev/zero", "of=$file", "count=$DISK_MB", "conv=$flush"], DATA_SECS)

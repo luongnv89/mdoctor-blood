@@ -1,7 +1,7 @@
 /// The only code in this program that deletes anything.
 ///
-/// `Scratch` removes the files the benchmark made itself. Everything else goes through `Guard`: a
-/// path is removed when all of these hold, checked again right before the removal:
+/// `Scratch` removes the files that a benchmark or an update made itself. Everything else goes
+/// through `Guard`: a path is removed when all of these hold, checked again right before the removal:
 ///
 /// 1. It is absolute, with no `..` and no control characters.
 /// 2. With the links in its parent folders resolved, it is strictly beneath one of `ROOTS`.
@@ -284,39 +284,53 @@ pub fn scratch_base(home: str, dir: str) -> Result<str, str> needs { std.sys.Fs 
     }
 }
 
-/// The files a benchmark makes.
+/// The files mdoctor makes for itself: two for a benchmark, two for an update.
 @derive(Copy)
 pub enum ScratchFile {
     Disk
     Cpu
+    Checksums
+    Program
 }
 
-/// A private folder that one benchmark made for its files.
+/// A private folder that one benchmark or update made for its files.
 pub struct Scratch {
     priv dir: str
+    priv files: Vec<ScratchFile>
     priv made: std.sys.Stat
 }
 
 /// Makes a new folder in `base`, which `scratch_base` has checked. `n` makes its name unique.
 pub fn Scratch.create(base: str, n: u64) -> Scratch needs { std.sys.Fs } fails { std.sys.IoError } {
-    let dir = std.path.join(base, "mdoctor-bench.$n")
+    make_scratch(std.path.join(base, "mdoctor-bench.$n"), [.Disk, .Cpu])?
+}
+
+/// Makes a new folder for an update in `dir`, which holds the installed program: only on the same
+/// file system can the new program take its place in one step. `n` makes its name unique.
+pub fn Scratch.for_update(dir: str, n: u64) -> Scratch needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_scratch(std.path.join(dir, ".mdoctor-update.$n"), [.Checksums, .Program])?
+}
+
+priv fn make_scratch(dir: str, move files: Vec<ScratchFile>) -> Scratch needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.create_dir_mode(dir, 448)? // 0700
-    Scratch { made: std.sys.Fs.lstat(dir)?, dir }
+    Scratch { made: std.sys.Fs.lstat(dir)?, dir: dir.clone(), files }
 }
 
 pub fn Scratch.path(s: Scratch, file: ScratchFile) -> str {
     match file {
         .Disk => "${s.dir}/disk",
         .Cpu => "${s.dir}/cpu",
+        .Checksums => "${s.dir}/SHA256SUMS",
+        .Program => "${s.dir}/mdoctor",
     }
 }
 
 /// Deletes one of the benchmark's files, to free its space before the run ends.
 pub fn Scratch.remove_file(s: Scratch, file: ScratchFile) -> Outcome needs { std.sys.Fs } { remove_made(s, [file], false) }
 
-/// Deletes the benchmark's files and their folder, and nothing else: not a folder that took its
+/// Deletes the folder and the files mdoctor made in it, and nothing else: not a folder that took its
 /// place, and not a file mdoctor didn't make.
-pub fn Scratch.remove(s: Scratch) -> Outcome needs { std.sys.Fs } { remove_made(s, [.Disk, .Cpu], true) }
+pub fn Scratch.remove(s: Scratch) -> Outcome needs { std.sys.Fs } { remove_made(s, s.files, true) }
 
 priv fn remove_made(s: Scratch, files: Vec<ScratchFile>, folder: bool) -> Outcome needs { std.sys.Fs } {
     try {

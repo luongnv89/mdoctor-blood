@@ -250,3 +250,32 @@ test "scratch removal refuses a folder that changed" {
         assert std.sys.Fs.exists("${t.folder()}/disk")?
     }
 }
+
+test "an update removes its own files beside the program and nothing else" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/usr/local/bin")?
+        std.sys.write_text("/usr/local/bin/mdoctor", "old")?
+        std.sys.write_text("/usr/local/bin/other", "x")?
+        let s = Scratch.for_update("/usr/local/bin", 7)?
+        assert std.path.parent(s.folder())? == "/usr/local/bin"
+        // The same name again must not take over a folder that is already there.
+        assert (try Scratch.for_update("/usr/local/bin", 7)) is .Err(_)
+        std.sys.write_text(s.path(.Checksums), "x")?
+        std.sys.write_text(s.path(.Program), "new")?
+        assert s.remove() == Outcome.Removed
+        assert !std.sys.Fs.exists(s.folder())?
+        assert std.sys.Fs.read_text("/usr/local/bin/mdoctor")? == "old"
+        assert std.sys.Fs.exists("/usr/local/bin/other")?
+        // A file that mdoctor didn't make keeps the folder.
+        let t = Scratch.for_update("/usr/local/bin", 8)?
+        std.sys.write_text("${t.folder()}/theirs", "x")?
+        assert t.remove() is .Failed(_)
+        assert std.sys.Fs.exists("${t.folder()}/theirs")?
+        // A link in its place is not followed.
+        let u = Scratch.for_update("/usr/local/bin", 9)?
+        std.sys.Fs.rename(u.folder(), "/usr/local/moved")?
+        std.sys.Fs.symlink("/usr/local/bin", u.folder())?
+        assert u.remove() is .Failed(_)
+        assert std.sys.Fs.read_text("/usr/local/bin/mdoctor")? == "old"
+    }
+}
