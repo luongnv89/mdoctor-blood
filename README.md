@@ -132,8 +132,8 @@ A value of the first two that can't be understood stops `clean` with status 2, a
 
 | Status | Meaning |
 |---|---|
-| 0 | Done. Also a preview, a cancelled menu, a "no" to the question whether to delete, and `check` or `diagnose` whatever they find |
-| 1 | Something failed: a file could not be read or deleted, the whitelist can't be used, or a benchmark or update failed. Also `clean --force` when nobody answered the question or there was no terminal to ask it |
+| 0 | Done. Also a preview, a cancelled menu, a "no" to the question whether to delete, and `check`, `diagnose` or `benchmark` whatever they find, also when a benchmark test failed or was skipped |
+| 1 | Something failed: a file could not be read or deleted, the whitelist can't be used, a benchmark could not remove its test files, or an update failed. Also `clean --force` when nobody answered the question or there was no terminal to ask it |
 | 2 | Wrong command line, unknown command or module, wrong answer to the menu, or a variable that `clean` can't understand. Nothing was done |
 | 129, 130, 131, 143 | A HUP, INT (Ctrl-C), QUIT or TERM signal stopped `benchmark` or `update` |
 

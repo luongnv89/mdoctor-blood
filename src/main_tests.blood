@@ -491,6 +491,17 @@ test "debug lines go to stderr, so JSON stays JSON" {
     }
 }
 
+test "--debug also shows the commands that run alone" {
+    // No process can start here, so nothing is measured, but each try is shown. In /tmp the disk is not tested.
+    let env = vars([("MDOCTOR_BENCH_DIR", "/tmp"), ("MDOCTOR_BENCH_HOST", "host.test")])?
+    let r = provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.apply(std.sys.EnvMap.empty(), env)), std.sys.Clock.Fixed, std.sys.Stdio.Capture, std.sys.Signals.Test, Unstarted, mdoctor.probe.Trace.Off } { ran("benchmark --debug", false)? }
+    assert r.status == 0 && !r.out.contains("[DEBUG]")
+    let shown = [l.clone() for l in r.err.lines()]
+    assert shown.len() == 2
+    assert shown[0] == "[DEBUG] duration_ms=0 result=not-started command=nslookup host.test"
+    assert shown[1].starts_with("[DEBUG] duration_ms=0 result=not-started command=curl ") && shown[1].ends_with(" https://host.test")
+}
+
 test "MDOCTOR_DEBUG that is off or not understood shows no commands" {
     for value in ["", "false", "0"] {
         let quiet = provide { Whole, std.sys.Env.Overlay(one("MDOCTOR_DEBUG", value)?) } { ran("check -m disk", false)? }
