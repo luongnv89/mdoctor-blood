@@ -28,6 +28,7 @@ test "the command line" {
         return
     }
     assert !e.check
+    for flag in ["-i", "--interactive"] { assert parse(["clean", flag.clone()]) is .Ok(f) && f.interactive && !f.force }
 }
 
 test "mistakes on the command line are refused, never guessed" {
@@ -52,6 +53,9 @@ test "mistakes on the command line are refused, never guessed" {
     assert bad(["update", "--dry-run"])
     assert bad(["-n", "update"])
     assert bad(["check", "--check"])
+    assert bad(["check", "--interactive"])
+    assert bad(["-i"])
+    assert bad(["clean", "-i", "-m", "trash"])
 }
 
 test "the original's update channels are refused with the reason" {
@@ -67,6 +71,126 @@ test "module names must match exactly" {
     assert select(mods, .Clean, "cache").is_empty()
     assert select(mods, .Clean, "battery").is_empty()
     assert select(mods, .Clean, "caches").len() == 1
+}
+
+/// The names that `answer` picks from the menu of a Mac, or the message that refuses it.
+priv fn picks(answer: str) -> str {
+    match pick(answer, mdoctor.registry.of_kind(mdoctor.registry.modules(.MacOs), .Clean)) {
+        .Ok(mods) => mdoctor.registry.names(mods),
+        .Err(why) => why.clone(),
+    }
+}
+
+test "the answer to the menu: numbers in any order, or all" {
+    assert picks("1") == "trash"
+    assert picks("9") == "dev_caches"
+    assert picks("3,1") == "trash, logs"
+    assert picks(" 1 , 3 \r\n") == "trash, logs"
+    assert picks("2,2,1,2") == "trash, caches"
+    assert picks("1,,2,") == "trash, caches"
+    for all in ["all", "ALL", " all \n"] { assert picks(all) == "trash, caches, logs, downloads, crash_reports, ios_backups, browser, xcode, dev_caches" }
+    for none in ["", "\n", "  \t\n"] { assert pick(none, mdoctor.registry.modules(.MacOs)) is .Ok(mods) && mods.is_empty() }
+}
+
+test "one wrong number refuses the whole answer" {
+    for item in ["0", "10", "-1", "+1", "1.0", "1 2", "trash", "all", "é", "99999999999999999999999"] {
+        assert picks("1,$item") == "'$item' is not a number from 1 to 9"
+    }
+    assert picks("1,\x1b[31m") == "'?[31m' is not a number from 1 to 9"
+    for commas in [",", " , ,"] { assert picks(commas).ends_with("has no number in it") }
+}
+
+test "the menu lists this machine's cleanup modules and says what the run does" {
+    let plain = mdoctor.view.Paint { on: false }
+    for os in [mdoctor.host.Os.MacOs, mdoctor.host.Os.Debian] {
+        let mods = select(mdoctor.registry.modules(os), .Clean, "")
+        let preview = mdoctor.view.menu(plain, mods, false)
+        let forced = mdoctor.view.menu(plain, mods, true)
+        assert preview.contains("Preview: nothing will be deleted.") && !preview.contains("Forced run")
+        assert forced.contains("Forced run: files will be deleted.") && !forced.contains("Preview")
+        for text in [preview, forced] {
+            let rows = [mdoctor.text.words(l) for l in text.lines() if l.starts_with("   ")]
+            assert rows.len() == mods.len()
+            for i in 0..rows.len() { assert std.text.join(rows[i], " ") == "${i + 1} ${mods[i].name} ${mods[i].about}" }
+        }
+    }
+    let linux = mdoctor.view.menu(plain, select(mdoctor.registry.modules(.Debian), .Clean, ""), false)
+    assert linux.contains("   7  dev_caches     Developer package caches\n") && !linux.contains("xcode")
+}
+
+/// What one run of `mdoctor clean` did.
+priv struct Ran {
+    status: u8
+    out: str
+    err: str
+    /// Whether the file in the Trash (module 1) and the one in the npm cache (module 7) are still there.
+    trash: bool
+    npm: bool
+}
+
+priv const TRASHED: str = "/home/ada/.local/share/Trash/files/old"
+priv const CACHED: str = "/home/ada/.npm/entry"
+
+/// The files are in memory. `ps` and `du` are real, but they only read, and the home folder they are
+/// asked about doesn't exist.
+priv bundle Machine = { std.sys.MemFs, std.sys.SystemProcess, std.sys.Env.Empty, std.sys.Clock.Fixed, std.sys.Stdio.Capture }
+
+/// Runs `line` with `typed` as standard input.
+priv fn cleaned(line: str, typed: str, terminal: bool) -> Ran needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    for f in [TRASHED, CACHED] {
+        std.sys.Fs.make_dir_all(std.path.parent(f) ?? "/")?
+        std.sys.write_text(f, "x")?
+    }
+    std.sys.Stdio.Capture.set_tty(terminal)
+    std.sys.Stdio.Capture.feed_text(typed)
+    let .Ok(a) = parse(mdoctor.text.words(line)) else {
+        assert false
+        return Ran { status: 255, out: "", err: "", trash: false, npm: false }
+    }
+    let h = mdoctor.host.Host { os: .Debian, name: "", home: "/home/ada" }
+    let status = clean(a, h, mdoctor.registry.modules(.Debian), mdoctor.view.Paint { on: false })?
+    Ran { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()?, trash: std.sys.Fs.exists(TRASHED)?, npm: std.sys.Fs.exists(CACHED)? }
+}
+
+test "only the chosen modules are cleaned" {
+    let one = provide { Machine } { cleaned("clean -i --force", "1\ny\n", true)? }
+    assert one.status == 0 && !one.trash && one.npm
+    let other = provide { Machine } { cleaned("clean -i --force", "7\ny\n", true)? }
+    assert other.status == 0 && other.trash && !other.npm
+    let both = provide { Machine } { cleaned("clean -i --force", "7,1\ny\n", true)? }
+    assert both.status == 0 && !both.trash && !both.npm
+    let all = provide { Machine } { cleaned("clean -i --force --yes", "all", false)? }
+    assert all.status == 0 && !all.trash && !all.npm
+    let preview = provide { Machine } { cleaned("clean -i", "1\n", true)? }
+    assert preview.status == 0 && preview.trash && preview.npm
+    assert preview.out.contains("Preview: nothing") && preview.out.contains("Trash/files/old") && !preview.out.contains(".npm/entry")
+}
+
+test "an empty answer cancels, also at the end of the input" {
+    // The "y" must not be read as an answer to a later question.
+    for typed in ["", "\n", "  \n", "\ny\n"] {
+        let r = provide { Machine } { cleaned("clean -i --force --yes", typed, true)? }
+        assert r.status == 0 && r.trash && r.npm
+        assert r.out.ends_with("Cancelled: nothing was deleted.\n") && !r.out.contains("== Cleanup ==")
+    }
+}
+
+test "a wrong number stops the run before it looks for files" {
+    for typed in ["1,8\n", "0\n", "1,x\n", "+1\n", ",\n"] {
+        let r = provide { Machine } { cleaned("clean -i --force --yes", typed, true)? }
+        assert r.status == 2 && r.trash && r.npm
+        assert r.err.contains("Nothing was deleted") && !r.out.contains("== Cleanup ==")
+    }
+}
+
+test "choosing modules doesn't confirm the deletion" {
+    for typed in ["1\n", "1\nn\n", "all\n\n"] {
+        let r = provide { Machine } { cleaned("clean -i --force", typed, true)? }
+        assert r.status == 1 && r.trash && r.npm
+        assert r.out.contains("item(s) for good? [y/N]") && r.out.ends_with("Cancelled: nothing was deleted.\n")
+    }
+    let piped = provide { Machine } { cleaned("clean -i --force", "1\ny\n", false)? }
+    assert piped.status == 1 && piped.trash && piped.err.contains("without a terminal")
 }
 
 test "the score matches the original's formula" {
