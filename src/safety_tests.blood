@@ -389,7 +389,7 @@ test "one whitelisted path refuses the whole folder of a command" {
         // Through a link: `models` leads into the folder, and `mine` is a folder reached through one.
         ("~/models", ".cache/uv", false), ("~/.cache/app/uv", ".cache/linked/uv", false),
         // Nothing is there yet.
-        ("~/go/pkg/mod/mine", "go/pkg/mod", false), ("~/go/bin", "go/pkg/mod", true), ("~/.cache/linked/new", ".cache/linked/new", false),
+        ("~/go/pkg/mod/mine", "go/pkg/mod", false), ("~/go/bin", "go/pkg/mod", true), ("~/.CACHE/LINKED/UV", ".cache/linked/uv", false),
     ] {
         provide { std.sys.MemFs } {
             seed("$line\n")?
