@@ -85,6 +85,7 @@ If you also use the original, give this one another name with `-o`.
 | `mdoctor check --json` | Writes JSON with the same fields as the original. |
 | `mdoctor clean` | Lists what a cleanup would delete. Deletes nothing. |
 | `mdoctor clean --force` | Deletes those items, after asking. `--yes` skips the question. |
+| `mdoctor clean --interactive` | Shows a numbered list of the cleanup modules first and covers only those you choose, such as `1,3` or `all`. An empty answer cancels. With `--force` it still asks before deleting. |
 | `mdoctor fix dns` | Prints the commands that fix a problem. Never runs them. |
 | `mdoctor diagnose` | Finds out why a machine is slow: CPU, memory, swap, disk, zombies, open files and connections. Prints remedies, critical ones first. Never runs them. |
 | `mdoctor benchmark` | Measures disk write and read, DNS lookup, HTTPS fetch and gzip speed. Writes a 256 MB file and removes it. |
@@ -137,7 +138,7 @@ Deleted items don't go to the Trash and can't be restored. Caches are rebuilt wh
 | `diagnose` | Yes | The same default limits. A signal that can't be read is shown as unavailable, never as healthy |
 | `benchmark` | Yes | The same tests and sizes. `/tmp` is refused also when `MDOCTOR_BENCH_DIR` names it, and a failed `dd` is shown as failed, not as a speed |
 | `update` | From the channel `stable` or `main` | Only to the latest release. There is no `--channel`: the `main` branch has no built programs to download |
-| `clean --interactive` | Yes | No |
+| `clean --interactive` | Yes | Yes, with the cleanup modules this version has |
 
 Other differences:
 
