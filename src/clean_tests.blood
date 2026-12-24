@@ -19,6 +19,20 @@ priv fn age(path: str, days: i64) needs { std.sys.Fs } fails { std.sys.IoError }
     std.sys.Fs.set_times(path, at, at)?
 }
 
+/// Files that the user may not read: the folder /var/crash can't be listed, and nothing named
+/// `locked` can be examined.
+priv layer std.sys.Fs.Locked: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir == "/var/crash" { fail std.sys.io_of(std.os.EACCES, dir) }
+        std.sys.Fs.list(dir)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path.contains("locked") { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
 priv fn paths(p: Plan) -> Vec<str> {
     let v = [t.path.clone() for t in p.targets]
     v.sort()
@@ -61,6 +75,74 @@ test "logs: only old files, and crash reports keep their own limit" {
         let q = Plan.new()
         plan("crash_reports", ctx(.MacOs, []), mut q)
         assert paths(q) == ["/Users/ada/Library/Logs/DiagnosticReports/b.ips"]
+    }
+}
+
+/// The lines of `p` that only list a file, without their heading.
+priv fn listed(p: Plan) -> Vec<str> {
+    let v = [n.text.clone() for n in p.notes]
+    v.sort()
+    v
+}
+
+test "Linux: system crash files are listed with their size, never a target" {
+    provide { std.sys.MemFs } {
+        for name in ["_usr_bin_é app.1000.crash", "core.1234", "app.core", "202612010000/core.99"] { put("/var/crash/$name", 31)? }
+        for name in ["new.crash", "core.new"] { put("/var/crash/$name", 30)? }
+        for name in ["kexec_cmd", "app.crash.upload", "notes.txt", "score.1", "core", "a.ips"] { put("/var/crash/$name", 99)? }
+        put("/var/lib/systemd/coredump/core.app.1000.0a.77.1700000000000000.zst", 31)?
+        put("/var/lib/systemd/coredump/README", 99)?
+        put("/var/lib/systemd/other/core.1", 99)?
+        std.sys.write_text("/var/crash/app.core", std.text.repeat("x", 2049))?
+        age("/var/crash/app.core", 31)?
+        for os in [mdoctor.host.Os.Debian, mdoctor.host.Os.Arch, mdoctor.host.Os.OtherLinux] {
+            let p = Plan.new()
+            plan("crash_reports", ctx(os, []), mut p)
+            assert p.targets.is_empty() && p.skipped.is_empty()
+            assert listed(p) == [
+                "1 KB  /var/crash/202612010000/core.99 (listed only — delete it yourself)",
+                "1 KB  /var/crash/_usr_bin_é app.1000.crash (listed only — delete it yourself)",
+                "1 KB  /var/crash/core.1234 (listed only — delete it yourself)",
+                "1 KB  /var/lib/systemd/coredump/core.app.1000.0a.77.1700000000000000.zst (listed only — delete it yourself)",
+                "3 KB  /var/crash/app.core (listed only — delete it yourself)",
+            ]
+        }
+        let c = ctx(.Debian, [])
+        c.days = .Some(29)
+        let q = Plan.new()
+        plan("crash_reports", c, mut q)
+        assert q.targets.is_empty() && q.notes.len() == 7
+        let mac = Plan.new()
+        plan("crash_reports", ctx(.MacOs, []), mut mac)
+        assert mac.targets.is_empty() && mac.notes.is_empty() && mac.skipped.is_empty()
+    }
+}
+
+test "Linux: reports in the home directory are targets, core dumps there are only listed" {
+    provide { std.sys.MemFs } {
+        for name in ["a.crash", "b.ips", "c.diag", "core.d.crash", "core.7", "app.core", "notes.txt"] { put("/Users/ada/.local/share/apport/$name", 31)? }
+        put("/Users/ada/.local/share/apport/new.crash", 30)?
+        let p = Plan.new()
+        plan("crash_reports", ctx(.Debian, []), mut p)
+        assert paths(p) == ["/Users/ada/.local/share/apport/${n}" for n in ["a.crash", "b.ips", "c.diag", "core.d.crash"]]
+        assert listed(p) == ["1 KB  ~/.local/share/apport/${n} (listed only — delete it yourself)" for n in ["app.core", "core.7"]]
+    }
+}
+
+test "a crash folder or file that can't be read is reported" {
+    provide { std.sys.MemFs, std.sys.Fs.Locked } {
+        put("/var/crash/core.1", 99)?
+        put("/var/lib/systemd/coredump/core.locked", 99)?
+        put("/var/lib/systemd/coredump/core.2", 99)?
+        put("/Users/ada/.local/share/apport/locked", 99)?
+        put("/Users/ada/.local/share/apport/locked.crash", 99)?
+        let p = Plan.new()
+        plan("crash_reports", ctx(.Debian, []), mut p)
+        assert p.targets.is_empty() && p.notes.len() == 1
+        let left = [s.0.clone() for s in p.skipped]
+        left.sort()
+        assert left == ["/Users/ada/.local/share/apport/locked.crash", "/var/crash", "/var/lib/systemd/coredump/core.locked"]
+        for s in p.skipped { assert s.1.starts_with("can't be read (") }
     }
 }
 
