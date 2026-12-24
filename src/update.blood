@@ -127,10 +127,12 @@ priv fn finish(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoErro
 }
 
 /// Fails unless the program at `path` runs here and says that it is version `v`.
-priv fn try_out(path: str, v: Version) needs { std.sys.Process } fails { std.sys.IoError, Problem } {
+priv fn try_out(path: str, v: Version, signals: std.sys.SignalWatcher) needs { std.sys.Process, std.sys.Signals } fails { std.sys.IoError, mdoctor.probe.Interrupted, Problem } {
     let p = mdoctor.probe.Probe { argv: [path.clone(), "version"], secs: TRY_SECS }
     let answers = mdoctor.probe.Answers.new()
     mdoctor.probe.run([p.clone()], mut answers)?
+    // Ctrl-C also ends the new program. That does not mean that it can't run here.
+    mdoctor.probe.stop_on_signal(signals)?
     let r = answers.get(p.key())
     if !r.ok() { fail Problem { why: "the released program does not run on this machine. It needs macOS 15 or newer, or Linux with glibc 2.34 or newer. Nothing was installed" } }
     if !mdoctor.text.words(r.out).contains(v.text()) { fail Problem { why: "the released program says it is '${mdoctor.text.first_line(r.out)}', not ${v.text()}. Nothing was installed" } }
@@ -147,7 +149,7 @@ priv fn replace(v: Version, file: str, target: str, before: std.sys.Stat, files:
     let .Some(want) = checksum(std.sys.Fs.read_text(sums) ?? "", file) else { fail Problem { why: "the release has no usable checksum for $file. Nothing was installed" } }
     if std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(program)?)) != want { fail Problem { why: "the checksum of $file is wrong, so the download is damaged or was changed. Nothing was installed" } }
     finish(program, before.mode.to_u32() & 511)? // 0777
-    try_out(program, v)?
+    try_out(program, v, signals)?
     if std.sys.Fs.lstat(target)?.file_id() != before.file_id() { fail Problem { why: "$target was changed during the update, so it is left as it is" } }
     mdoctor.probe.stop_on_signal(signals)?
     std.sys.Fs.rename(program, target)?

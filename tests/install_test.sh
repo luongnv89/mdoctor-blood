@@ -10,6 +10,8 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 real=${1:-}
 work=$(mktemp -d)
+# With links resolved, as mdoctor prints its own path. On a Mac the temporary folder is behind one.
+work=$(cd "$work" && pwd -P)
 # Only the system's own programs, not a mdoctor that is installed here.
 clean_path=/usr/bin:/bin:/usr/sbin:/sbin
 trap 'rm -rf "$work"' EXIT
@@ -498,6 +500,15 @@ if [ -n "$real" ]; then
     start_update "Ctrl-C during an update is not reported as a failed download" 99.0.0
     echo INT >"$RELEASE/signal"
     : >"$RELEASE/both"
+    update
+    refused 130
+    says "interrupted"
+    same "$before"
+
+    start_update "Ctrl-C while the new program is tried out is not reported as a bad program" 99.0.0
+    # shellcheck disable=SC2016 # for the new program to expand
+    printf '#!/bin/sh\nkill -s INT "$PPID"\nexit 130\n' >"$RELEASE/files/$asset"
+    sums
     update
     refused 130
     says "interrupted"
