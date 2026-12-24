@@ -313,6 +313,8 @@ priv fn diagnose_disk(mut d: Diagnosis, h: mdoctor.host.Host, a: mdoctor.probe.A
         } else if sizes[0].kb > FOLDER_KB {
             // `du` fails when it may not read a folder, but still adds up the others.
             d.info("Large system folder: $dir, ${if r.ok() { "" } else { "at least " }}${mdoctor.text.size(sizes[0].kb)}")
+        } else if !r.ok() {
+            d.info("Size of $dir: at least ${mdoctor.text.size(sizes[0].kb)}; not every folder in it could be read")
         }
     }
 }

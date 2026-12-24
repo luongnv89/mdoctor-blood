@@ -112,6 +112,10 @@ test "limits of load, processes and the kernel" {
     let calm = healthy_linux()
     calm.say(CPU_LINUX, "  PID %CPU COMMAND\n    7 50.9 editor\n")
     assert severity(linux(calm, 0), 0, "No process uses")
+    // One value that can't be read must not turn into "no process is busy".
+    calm.say(CPU_LINUX, "  PID %CPU COMMAND\n    7 - editor\n    8 1.0 shell\n")
+    let unread = linux(calm, 0)
+    assert unread.unavailable == ["CPU use of some processes"] && !found(unread, .Ok, "No process uses")
     for c in [(40u64, 0u64), (41u64, 1u64)] {
         let stat = "cpu  0 0 ${c.0} ${100 - c.0} 0 0 0 0 0 0\n"
         assert severity(diagnose(debian(), healthy_linux(), "cpu  0 0 0 0 0 0 0 0 0 0\n", stat), c.1, "in the kernel since boot: ${c.0}%")
@@ -216,6 +220,8 @@ test "zombies name their parents, and large folders their size" {
     assert !found(d, .Info, "folder: /tmp")
     assert found(d, .Info, "/var/log, at least 2.00 GB")
     assert d.unavailable == ["Size of /var/tmp"]
+    a.say_code("du -sk /var/tmp", 1, "4\t/var/tmp\n")
+    assert found(linux(a, 0), .Info, "Size of /var/tmp: at least 4 KB")
 }
 
 test "diagnose only runs commands that read" {
