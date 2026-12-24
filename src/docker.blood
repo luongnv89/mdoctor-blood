@@ -39,6 +39,9 @@ pub struct Image {
     /// The containers that use it, by ID: they were made from it, mount it, or do so with an image that
     /// is built on it.
     pub users: Vec<str> = []
+    /// It has no name, and others here are built on it. Docker's lists leave it out, and its size is part
+    /// of theirs.
+    pub shared: bool = false
 }
 
 /// A volume that no container uses, also no stopped one.
@@ -366,7 +369,9 @@ priv fn add_users(users: Vec<User>, mut m: Map<str, Image>) -> Result<(), str> {
 }
 
 /// The images that only the stopped containers in `list` use, or none. One comes after all that are
-/// built on it, because Docker refuses to remove it before them.
+/// built on it, because Docker refuses to remove it before them. Between those in Docker's lists there
+/// can be images without a name. Docker would remove these on its own with the last one that is built on
+/// them, also when a container mounts one. `NO_PRUNE` prevents that, so they are offered like the others.
 priv fn unused_images(e: str, a: mdoctor.probe.Answers, list: Vec<Row>, users: Vec<User>) -> Result<Vec<Image>, str> needs { mdoctor.probe.Batch } {
     let sizes = image_sizes(e, a)?
     if sizes.len() == 0 { return .Ok([]) }
@@ -378,6 +383,17 @@ priv fn unused_images(e: str, a: mdoctor.probe.Answers, list: Vec<Row>, users: V
         let .Some(i) = m.lookup(id) else { return .Err(odd(IMAGES)) }
         if (i.users.any { u => busy.contains(u) }) { continue }
         i.kb = sizes.lookup(id) ?? .None
+        v.push(i)
+    }
+    let between = [k.clone() for k in m.keys() if !sizes.contains(k)]
+    between.sort_by { x, y => lineage(m, y).len().cmp(lineage(m, x).len()) }
+    for id in between {
+        let .Some(i) = m.lookup(id) else { continue }
+        if !i.tags.is_empty() || !i.digests.is_empty() || (i.users.any { u => busy.contains(u) }) { continue }
+        // What is built on it is already in `v`, if it is offered at all.
+        let above = [k.clone() for k in m.keys() if m.lookup(k) is .Some(other) && other.parent == id]
+        if above.is_empty() || !(above.all { k => v.any { o => o.id == k } }) { continue }
+        i.shared = true
         v.push(i)
     }
     v.sort_by { x, y => lineage(m, y.id).len().cmp(lineage(m, x.id).len()) }
@@ -484,8 +500,12 @@ priv fn unused_volumes(e: str, a: mdoctor.probe.Answers) -> Result<Vec<Volume>, 
 
 /// The first words of the command that removes a thing of this kind from the Docker at `e`. None has
 /// an option such as `--force` or `--volumes`, so Docker itself refuses a container or a volume that
-/// is in use again. For an image that is not enough, see `why_kept`.
+/// is in use again. For an image that is not enough, see `NO_PRUNE` and `why_kept`.
 priv fn remove(e: str, what: str) -> Vec<str> { ["docker", "--host", e.clone(), what.clone(), "rm"] }
+
+/// Keeps Docker from also removing the images without a name that the one in the command is built on. It
+/// would name them only afterwards, and it doesn't look whether a container mounts one.
+pub const NO_PRUNE: str = "--no-prune"
 
 /// The words that empty the build cache of the Docker at `e`. `--force` only skips the question here.
 /// The variable keeps a builder that `docker buildx use` chose out of it.
@@ -506,10 +526,11 @@ priv fn Container.command(c: Container, e: str) -> mdoctor.tools.Command {
 
 priv fn Image.command(i: Image, module: str, e: str) -> mdoctor.tools.Command {
     let argv = remove(e, "image")
+    argv.push(NO_PRUNE.clone())
     for r in i.references() { argv.push(r.clone()) }
     let name = if !i.tags.is_empty() { i.tags[0].clone() } else if !i.digests.is_empty() { "${digest_repository(i.digests[0])} without a tag" } else { "without a name" }
     let others = if i.tags.len() > 1 { " and ${i.tags.len() - 1} more tag(s)" } else { "" }
-    command(module, argv, mdoctor.tools.Item { kind: .Image, id: i.id.clone(), label: "Docker image $name$others (${short(i.id)})", after: i.users.clone() })
+    command(module, argv, mdoctor.tools.Item { kind: .Image, id: i.id.clone(), label: "Docker image $name$others (${short(i.id)})", after: i.users.clone(), shared: i.shared })
 }
 
 pub const LOCAL_DRIVER: str = "local"
@@ -588,7 +609,8 @@ priv fn missing(kind: Kind, name: str, r: mdoctor.probe.Reply) -> bool {
 /// Whether the one thing that `x` names was not there any more when it ran, with the answer `r`.
 pub fn already_gone(x: mdoctor.tools.Command, r: mdoctor.probe.Reply) -> bool {
     let .Some(item) = x.item else { return false }
-    x.argv.len() == 6 && missing(item.kind, x.argv[5], r)
+    let names = [w.clone() for w in x.argv[5..] if item.kind != .Image || w != NO_PRUNE]
+    names.len() == 1 && missing(item.kind, names[0], r)
 }
 
 /// Whether the image `id` is still there after `x`, which ended well. Docker can take all its names

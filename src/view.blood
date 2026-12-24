@@ -399,9 +399,9 @@ pub fn commands(p: Paint, name: str, list: Vec<mdoctor.tools.Command>, sizes: Ma
     let rows: Vec<Vec<mdoctor.layout.Cell>> = []
     let out = "\n${p.bold(name)}${p.own(" — ")}$count\n"
     for x in mine {
-        let covers = if x.item is .Some(item) { plain(item.label) } else { "${x.what} in ${std.text.join([plain(mdoctor.text.tilde(d, home)) for d in x.filled], " and ")}" }
+        let covers = if x.item is .Some(item) { if item.shared { "${plain(item.label)}, which other images here are built on" } else { plain(item.label) } } else { "${x.what} in ${std.text.join([plain(mdoctor.text.tilde(d, home)) for d in x.filled], " and ")}" }
         // Docker doesn't always know the size of an item.
-        let amount = if x.item is .Some(item) && !sizes.contains(item.label) { "unknown" } else { mdoctor.text.size(mdoctor.clean.command_size(x, sizes)) }
+        let amount = if x.item is .Some(item) && item.shared { "shared" } else if x.item is .Some(item) && !sizes.contains(item.label) { "unknown" } else { mdoctor.text.size(mdoctor.clean.command_size(x, sizes)) }
         rows.push(sized(amount, covers))
         rows.push([words(""), path(plain(x.line()))])
         let size = ""

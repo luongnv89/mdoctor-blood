@@ -122,9 +122,9 @@ test "only what no running container uses is offered, each by its ID" {
     assert shown(f, "reclaim", true) == [
         "1953 Docker container db (bbbbbbbbbbbb): $PREFIX container rm ${box("b")}",
         "0 Docker container job (cccccccccccc): $PREFIX container rm ${box("c")}",
-        "2500000 Docker image app:2 (222222222222): $PREFIX image rm ${image("2")}",
-        "1953 Docker image old:1 (444444444444): $PREFIX image rm ${image("4")}",
-        "6835 Docker image without a name (555555555555): $PREFIX image rm ${image("5")}",
+        "2500000 Docker image app:2 (222222222222): $PREFIX image rm --no-prune ${image("2")}",
+        "1953 Docker image old:1 (444444444444): $PREFIX image rm --no-prune ${image("4")}",
+        "6835 Docker image without a name (555555555555): $PREFIX image rm --no-prune ${image("5")}",
     ]
     // An image that a stopped container uses needs to wait for it.
     let after = [std.text.join((x.0.item ?? mdoctor.tools.Item { kind: .Volume, id: "", label: "" }).after, " ") for x in f.commands("reclaim", true)]
@@ -138,8 +138,8 @@ test "dev_caches has the build cache, volumes, and images that no container uses
     let volume = "2500 Docker volume data: $PREFIX volume rm data"
     assert shown(f, "dev_caches", false) == [
         cache.clone(),
-        "1953 Docker image old:1 (444444444444): $PREFIX image rm ${image("4")}",
-        "6835 Docker image without a name (555555555555): $PREFIX image rm ${image("5")}",
+        "1953 Docker image old:1 (444444444444): $PREFIX image rm --no-prune ${image("4")}",
+        "6835 Docker image without a name (555555555555): $PREFIX image rm --no-prune ${image("5")}",
         volume.clone(),
     ]
     // With `reclaim` in the plan, that has the images.
@@ -326,7 +326,7 @@ test "an image goes by its ID, or by its names when Docker would want --force fo
         ("", "app@$digest,other@$digest", "app@$digest other@$digest"),
     ] {
         let c = remover(nine(tags, digests))
-        assert std.text.join(c.argv, " ") == "$PREFIX image rm $want" && c.refused() is .None
+        assert std.text.join(c.argv, " ") == "$PREFIX image rm --no-prune $want" && c.refused() is .None
         // Right before the run it must still have the same names.
         let d = docker()
         d.images.push(("9", "1MB", tags.clone(), digests.clone()))
@@ -418,22 +418,37 @@ test "an image is in use through a mount and through every image that is built o
         ("", "", "2 b c, 4, 5"),
         // Mounted by one that runs, one that is paused and one that is stopped.
         ("a ${image("4")}", "", "2 b c, 5"), ("d 444444444444", "", "2 b c, 5"), ("b ${box("5")}", "", "2 b c, 4, 5 b"), ("a 2222222222222, b ${image("4")}", "", "4 b, 5"),
-        // Built on: 1 is in use, and 2 waits for its containers. 7 is in neither list.
-        ("", "1 4", "2 b c, 5"), ("", "1 7, 7 4", "2 b c, 5"), ("", "2 4", "2 b c, 4 b c, 5"), ("", "2 7, 7 4", "2 b c, 4 b c, 5"),
+        // Built on: 1 is in use, and 2 waits for its containers. 7 and 8 are in neither list.
+        ("", "1 4", "2 b c, 5"), ("", "1 7, 7 4", "2 b c, 5"), ("", "2 4", "2 b c, 4 b c, 5"), ("", "2 7, 7 4", "2 b c, 7 b c, 4 b c, 5"),
         ("a ${image("5")}", "5 4", "2 b c"),
         // What is built on another goes first.
-        ("", "5 4", "5, 2 b c, 4"), ("", "5 7, 7 4, 4 2", "5, 4, 2 b c"),
+        ("", "5 4", "5, 2 b c, 4"), ("", "5 7, 7 4, 4 2", "5, 7, 4, 2 b c"), ("", "5 8, 8 7", "5, 8, 2 b c, 4, 7"),
+        // 7 goes with nothing else: a container that mounts it keeps it or goes first.
+        ("", "5 7", "5, 2 b c, 4, 7"), ("a ${image("7")}", "5 7", "5, 2 b c, 4"), ("d 777777777777", "5 7, 7 4", "5, 2 b c"), ("b ${image("7")}", "5 7", "5, 2 b c, 4, 7 b"),
+        // It needs all that are built on it to go.
+        ("", "5 7, 4 7", "4, 5, 2 b c, 7"), ("", "5 7, 1 7", "5, 2 b c, 4"), ("", "5 7, 8 7", "5, 2 b c, 4"), ("", "8 7", "2 b c, 4, 5"),
         // Odd data that goes round in a circle.
-        ("", "4 5, 5 4", "4, 5, 2 b c"), ("", "4 4", "2 b c, 4, 5"),
+        ("", "4 5, 5 4", "4, 5, 2 b c"), ("", "4 4", "2 b c, 4, 5"), ("", "7 8, 8 7", "2 b c, 4, 5"), ("", "7 7", "2 b c, 4, 5"),
     ] {
         let d = docker()
-        d.hidden = ["7"]
+        d.hidden = ["7", "8"]
         for l in parts(mounts) { d.mounts.push((l[0].clone(), l[1].clone())) }
         for l in parts(parents) { d.parents.push((l[0].clone(), l[1].clone())) }
         let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(d)) } { looked(ALL, HOME)?.0 }
         assert f.gaps.is_empty() && std.text.join(offered(f), ", ") == want
+        for i in f.images { assert i.shared == (i.id == image("7") || i.id == image("8")) && (!i.shared || i.kb is .None) }
         // `dev_caches` has only those that no container uses in any way.
         assert (shown(f, "dev_caches", false).filter { l => l.contains(" image rm ") }).len() == (want.split(", ").filter { i => i.len() == 1 }).len()
+    }
+}
+
+test "an image that is in neither list is offered only without a name" {
+    let ids = "${image("1")} ${image("2")} ${image("3")} ${image("4")} ${image("5")} ${image("7")}"
+    for (names, want) in [("|", "5, 2 b c, 4, 7"), ("new:1,|", "5, 2 b c, 4"), ("|new@${image("e")},", "5, 2 b c, 4"), ("<none>:<none>,|<none>@<none>,", "5, 2 b c, 4, 7")] {
+        let a = answers(Docker { hidden: ["7"], parents: [("5", "7")], ..docker() })
+        a.say("$Q_ABOUT$ids", a.get("$Q_ABOUT$ids").out.replace("${image("7")}|||", "${image("7")}||$names"))
+        let f = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a.clone()) } { looked(ALL, HOME)?.0 }
+        assert f.gaps.is_empty() && std.text.join(offered(f), ", ") == want
     }
 }
 

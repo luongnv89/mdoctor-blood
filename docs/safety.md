@@ -77,16 +77,17 @@ mdoctor doesn't know a folder that you set only in a settings file of the tool, 
 | Module | What goes | Command, after `docker --host ADDRESS` |
 |---|---|---|
 | `reclaim` | Each container that has exited or was never started | `container rm ID` |
-| `reclaim` | Then each image that no other container uses, also one with a tag | `image rm ID` |
+| `reclaim` | Then each image that no other container uses, also one with a tag | `image rm --no-prune ID` |
 | `dev_caches` | The build cache | `builder prune --all --force` |
-| `dev_caches` | Each image that no container uses at all. When the cleanup also covers `reclaim`, that lists the images | `image rm ID` |
+| `dev_caches` | Each image that no container uses at all. When the cleanup also covers `reclaim`, that lists the images | `image rm --no-prune ID` |
 | `dev_caches` | Each volume that no container uses, only with `MDOCTOR_ALLOW_DOCKER_PRUNE=true` | `volume rm NAME` |
 
-The preview shows each thing with its size and its command, also without `--verbose`. In each module, containers come first, then the build cache, volumes and images, the largest of each kind first. A full preview shows `dev_caches` before `reclaim`.
+The preview shows each thing with its size and its command, also without `--verbose`. In each module, containers come first, then the build cache, volumes and images, the largest of each kind first. Images whose size is `shared` or `unknown` are the last. A full preview shows `dev_caches` before `reclaim`.
 
 - **What stays:** every container that is running, paused, restarting or in any other state, and its image. Volumes stay without the variable, and a volume whose driver isn't `local` stays also with it, because its data can be on another machine.
-- **Only what you saw goes.** Each command names one thing. After you confirm, mdoctor asks Docker again, and leaves out what changed. The build cache is the exception: it goes as a whole, as it is at that moment.
+- **Only what you saw goes.** Each command names one thing, and removes nothing else. After you confirm, mdoctor asks Docker again, and leaves out what changed. The build cache is the exception: it goes as a whole, as it is at that moment.
 - **A container uses more than the image it was made from.** It also uses each image that it mounts, and each one that these are built on. Such an image stays with a container that runs, waits for one that is stopped, and is not in `dev_caches`. An image goes after those that are built on it.
+- **Images without a name between two others get their own line.** Docker's older builder leaves one for each step, and `docker image ls` shows them only with `--all`. On its own, `docker image rm` also deletes those that the image was built on, without asking and even if a container mounts one. mdoctor prevents that with `--no-prune`. It removes such an image only with a command of its own, under the same rules as every other image, and only if everything that is built on it goes too. Its size is part of theirs, so the preview says `shared` and the total doesn't count it.
 - **All images stay if a container mounts one by its name,** also a stopped container. The name can belong to a newer image by now, and Docker doesn't say which image the container uses. The preview names the container. With the ID of the image instead, or at least 12 digits of it, only that image and those it is built on stay.
 - **Nothing is removed by force,** so Docker refuses a container that runs again, or a volume that is in use. If a container could not be removed, mdoctor leaves its images too. The `--force` for the build cache only skips Docker's question.
 - **Docker doesn't refuse every image that is in use,** for example one that a container only mounts. So mdoctor asks right before each image, and leaves it alone if a container uses it by then, another image is built on it, or its names changed. A very short time remains between that answer and the removal. If a container starts in it, the image can still go or lose names.

@@ -153,6 +153,17 @@ test "only the exact command that empties the build cache may have --force" {
     ] { assert typed(line).refused() is .Some(_) && removing(line).refused() is .Some(_) }
 }
 
+test "an image is removed only with the option that keeps those it is built on" {
+    let host = "docker --host unix:///run/docker.sock"
+    for (words, fine) in [
+        ("image rm --no-prune ab", true), ("image rm --no-prune a:1 a:2", true), ("image rm ab", false), ("image rm ab cd", false), ("image rm --no-prune", false), ("image rm ab --no-prune", false),
+        ("image rm --no-prune=false ab", false), ("image rm --no-prune --force ab", false),
+    ] {
+        let x = Command { item: .Some(Item { kind: .Image, id: "ab", label: "Docker image a:1 (ab)" }), ..typed("$host $words") }
+        assert x.refused() is .None == fine
+    }
+}
+
 test "an item is named by its label, and only the guard or a refusal blocks it" {
     provide { std.sys.MemFs } {
         for d in [HOME.clone(), "/root"] { std.sys.Fs.make_dir_all(d)? }

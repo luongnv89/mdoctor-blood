@@ -19,7 +19,8 @@
 /// Docker keeps things that are in no folder of the user, such as containers. For such an `Item`:
 ///
 /// - The command names the Docker that it talks to and the one thing that it removes (rule 1). Only the
-///   build cache goes as a whole. No command makes its own choice, as most kinds of `docker prune` do.
+///   build cache goes as a whole. No command makes its own choice, as most kinds of `docker prune` do,
+///   and `docker image rm` without `--no-prune`.
 /// - There is no path for the guard or the whitelist (rule 3). In their place stand `Guard.allows_item`,
 ///   the plan, which has only what is not in use, and Docker, which refuses a container or volume that is in use
 ///   again. It doesn't refuse every image that is, so mdoctor looks itself right before that command.
@@ -61,10 +62,12 @@ pub struct Item {
     pub label: str
     /// The containers that must be gone before it, by ID.
     pub after: Vec<str> = []
+    /// It has no size of its own: its files are part of other items, which go before it.
+    pub shared: bool = false
 }
 
 /// A command that the preview shows and a forced run starts. It is compared with one of a later plan,
-/// so it holds no size and nothing else that changes by itself.
+/// so it holds no size. An item that starts or stops being `shared` in between is left alone.
 @derive(Eq)
 pub struct Command {
     pub module: str
@@ -239,9 +242,11 @@ priv const BECOME_ROOT: [str; 3] = ["sudo", "doas", "su"]
 
 /// Why mdoctor doesn't run `c` whatever its folders are. The options that turn off a check are called
 /// `--force` in npm, uv and pnpm, and `--force-pkgs-dirs` in conda. Only `docker builder prune` may
-/// have one, in exactly the form that mdoctor gives it: there it skips the question.
+/// have one, in exactly the form that mdoctor gives it: there it skips the question. An image must be
+/// removed with `--no-prune`, or Docker also removes others that the preview doesn't name.
 pub fn Command.refused(c: Command) -> Option<str> {
     if c.argv.len() > 4 && c.argv[4].starts_with("unix://") && c.argv == mdoctor.docker.prune_words(c.argv[4]) { return .None }
+    if c.item is .Some(item) && item.kind == .Image && (c.argv.len() < 7 || c.argv[5] != mdoctor.docker.NO_PRUNE) { return .Some("without '${mdoctor.docker.NO_PRUNE}' it can remove more than one image") }
     for word in c.argv {
         if word == "-f" || word.starts_with("--force") { return .Some("'$word' turns off a check of the tool") }
         for program in BECOME_ROOT {
