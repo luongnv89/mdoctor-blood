@@ -388,14 +388,12 @@ priv fn interrupted(signal: std.sys.Signal) -> u8 {
 priv fn info(h: mdoctor.host.Host, p: mdoctor.view.Paint) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, mdoctor.probe.Trace } fails { std.sys.IoError } {
     let names = ["system", "disk"]
     let answers = gather([n.clone() for n in names], h)?
-    let tools = ["git --version", "node -v", "npm -v", "python3 --version", "docker --version", "brew --version"]
-    mdoctor.probe.run([mdoctor.probe.cmd(t, 10) for t in tools], mut answers)?
-    let sections: Vec<mdoctor.report.Section> = []
+    mdoctor.probe.run(mdoctor.info.probes(h), mut answers)?
+    let sections: Vec<mdoctor.report.Section> = [mdoctor.info.facts(h, answers, setting("SHELL"))]
     for n in names {
         if mdoctor.checks.report(n, h, answers) is .Some(s) { sections.push(s.clone()) }
     }
-    let versions = [(t.split(" ")[0].clone(), mdoctor.text.first_line(answers.get(t).out)) for t in tools if answers.get(t).ok()]
-    say(mdoctor.view.info(p, std.sys.Env.hostname() ?? "unknown", sections, versions))?
+    say(mdoctor.view.info(p, std.sys.Env.hostname() ?? "unknown", sections, mdoctor.info.tools(answers)))?
     0
 }
 
