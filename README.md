@@ -6,18 +6,20 @@
 
 ```console
 $ mdoctor check -m disk
-
-➤ [1/1] Disk health & free space
-  [info] Root filesystem usage: 84%
-  [info] 78.10 GB free of 494.38 GB
-  [warn] Disk is getting full (>= 80%).
-
-== Summary ==
-Health score: 96/100 (Excellent)
-Warnings: 1, Failures: 0
-
-Next steps:
-  1. Plan to free space on / soon (currently 84% used).
+╭─ [1/1] Disk health & free space ─────────────────────────────────────╮
+│ • info  Root filesystem usage: 84%                                   │
+│         ████████████████░░░░ 84%                                     │
+│ • info  78.09 GB free of 494.37 GB                                   │
+│ ! warn  Disk is getting full (>= 80%).                               │
+╰──────────────────────────────────────────────────────────────────────╯
+╭─ Health ─────────────────────────────────────────────────────────────╮
+│ Score     ███████████████████░ 96/100 (Excellent)                    │
+│ Warnings  1                                                          │
+│ Failures  0                                                          │
+╰──────────────────────────────────────────────────────────────────────╯
+╭─ Next steps ─────────────────────────────────────────────────────────╮
+│ 1.  Plan to free space on / soon (currently 84% used).               │
+╰──────────────────────────────────────────────────────────────────────╯
 ```
 
 ## Install
@@ -107,6 +109,12 @@ $ mdoctor check -m disk --json --debug > report.json
 
 A full check pings 1.1.1.1 and github.com, looks up google.com, and asks your package managers for updates. It saves the score in `~/.mdoctor-blood/history.jsonl`.
 
+### Output on a terminal and in a pipe
+
+On a terminal, `check`, `clean`, `list`, `history`, `info`, `fix`, `diagnose` and `benchmark` draw boxes, tables and meters that fit its width. Below 30 columns there are no frames. The commands that `fix` prints are never framed or wrapped, so you can copy them.
+
+In a pipe or a file the output is plain text: no boxes, no colors unless `FORCE_COLOR` is on, and the same lines whatever the width. `list` is then separated by tabs. `--json` is never styled.
+
 ### Environment variables
 
 These work as in the original. An option wins over its variable, and an empty value is the same as none.
@@ -117,8 +125,11 @@ These work as in the original. An option wins over its variable, and an empty va
 | `DAYS_OLD_OVERRIDE` | Age limit in whole days for `clean`, like `--days` |
 | `MDOCTOR_CLEANUP_WHITELIST_FILE` | Whitelist to use instead of `~/.config/mdoctor/cleanup_whitelist` |
 | `MDOCTOR_DEBUG` | `true` does the same as `--debug` |
-| `NO_COLOR`, `MDOCTOR_NO_COLOR` | Any value turns colors off, like `--no-color` |
-| `FORCE_COLOR` | Any value but `0`, `false`, `no` and `off` writes colors also to a pipe or with `TERM=dumb`. The two above win over it |
+| `NO_COLOR`, `MDOCTOR_NO_COLOR` | Any value turns colors off, like `--no-color`. The boxes stay, and every status is also a word |
+| `FORCE_COLOR` | Any value but `0`, `false`, `no` and `off` writes colors also to a pipe or with `TERM=dumb`. The two above win over it. A pipe still gets no boxes |
+| `TERM` | `dumb` gives a terminal the plain text without colors, unless `FORCE_COLOR` is on |
+| `COLUMNS` | Width of the boxes instead of that of the terminal, from 20 to 1000. A value that is not a whole number above 0 is ignored |
+| `LC_ALL`, `LC_CTYPE`, `LANG` | The first one that isn't empty must name UTF-8, or a terminal gets only ASCII characters. Names of your own files are shown as they are |
 
 For on and off, `true`, `1`, `yes` and `y` mean on, and `false`, `0`, `no` and `n` mean off, in any case.
 
@@ -207,6 +218,7 @@ Other differences:
 - **Exit status 2 for a wrong command line.** The original mostly uses 1.
 - **An answer from a pipe doesn't count.** `echo y | mdoctor clean --force` is refused with status 1. Use `--yes` or `MDOCTOR_ASSUME_YES=true`.
 - **An unclear `MDOCTOR_ASSUME_YES` stops the run.** The original warns and asks.
+- **`FORCE_COLOR` draws no boxes in a pipe.** The original draws them there too. This version only adds colors to the plain text.
 - **Scores can differ.** The formula is the same, but a large folder counts once instead of once more for each large folder inside it.
 - **Less is collected.** Public IP address and Wi-Fi signal are not looked up, and no `sudo` is used.
 
