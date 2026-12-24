@@ -266,6 +266,9 @@ test "Linux families" {
     assert mdoctor.host.linux_family("ID=debian\n") == mdoctor.host.Os.Debian
     assert mdoctor.host.linux_family("ID=manjaro\nID_LIKE=arch\n") == mdoctor.host.Os.Arch
     assert mdoctor.host.linux_family("ID=fedora\n") == mdoctor.host.Os.OtherLinux
+    // These may leave out ID_LIKE.
+    for id in ["omarchy", "endeavouros", "manjaro", "cachyos", "garuda", "artix", "arcolinux", "\"artix\""] { assert mdoctor.host.linux_family("ID=$id\n") == mdoctor.host.Os.Arch }
+    for id in ["", "artix2", "arti", "slackware"] { assert mdoctor.host.linux_family("ID=$id\n") == mdoctor.host.Os.OtherLinux }
 }
 
 test "every fix has commands" {
