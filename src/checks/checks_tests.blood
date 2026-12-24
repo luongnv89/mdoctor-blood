@@ -271,6 +271,7 @@ test "storage shows what Docker uses, outside the total, with a step for what ca
             assert s.has(.Info, "Local Volumes: 3GB (reclaimable 2.5GB (83%))")
             assert s.has(.Info, "Build Cache: 20.48GB (reclaimable 20.48GB)")
             assert s.has(.Info, "Total size scanned: 2.00 MB")
+            assert s.count(.Ok) == 0
             // Less than 1 GB of the containers can go.
             assert s.actions.len() == 3
             assert s.actions[0].contains("docker builder prune")
@@ -346,6 +347,17 @@ test "storage measures cloud storage, ~/.local, conda environments, build output
     }
 }
 
+/// Lets each `du` in `probes` give 1 MB for each of its folders. Returns the folders.
+priv fn say_du(mut a: mdoctor.probe.Answers, probes: Vec<mdoctor.probe.Probe>) -> Vec<str> {
+    let paths: Vec<str> = []
+    for p in probes {
+        if p.argv[0] != "du" { continue }
+        for i in 2..p.argv.len() { paths.push(p.argv[i].clone()) }
+        a.say(p.key(), std.text.join(["1024\t${p.argv[i]}\n" for i in 2..p.argv.len()], ""))
+    }
+    paths
+}
+
 test "the total holds each measured folder once" {
     provide { std.sys.MemFs } {
         for h in [mac(), debian()] {
@@ -362,20 +374,84 @@ test "the total holds each measured folder once" {
             a.say("id -u", "501\n")
             let lines = ["$home/code/$d\n" for d in ["web/.next", "web/.next/node_modules", "web/.next/build", "web/.next/build/node_modules", "web/node_modules", "docs/build", "docs/build/venv"]]
             a.say(find_projects("$home/code").key(), std.text.join(lines, ""))
-            let all = storage_probes(h)
-            all.append_move(storage_follow_up(h, a))
-            let paths: Vec<str> = []
-            for p in all {
-                if p.argv[0] != "du" { continue }
-                for i in 2..p.argv.len() { paths.push(p.argv[i].clone()) }
-                a.say(p.key(), std.text.join(["1024\t${p.argv[i]}\n" for i in 2..p.argv.len()], ""))
+            let paths = say_du(mut a, storage_probes(h))
+            // These two are measured again, only to find what the dependencies share with them.
+            let again: Vec<str> = ["$home/.local/share/pnpm", "$home/.cache/uv"]
+            for x in say_du(mut a, storage_follow_up(h, a)) {
+                if again.contains(x) { again.retain { y => y != x } } else { paths.push(x.clone()) }
             }
+            assert again.is_empty()
             for x in paths {
                 assert (paths.filter { y => y == x || y.starts_with("$x/") }).len() == 1
             }
             for d in ["web/.next", "web/node_modules", "docs/build/venv"] { assert paths.contains("$home/code/$d") }
             assert storage(h, a).has(.Info, "Total size scanned: ${paths.len()}.00 MB")
         }
+    }
+}
+
+test "one du measures the environments of a conda folder" {
+    provide { std.sys.MemFs } {
+        let a = mdoctor.probe.Answers.new()
+        let envs = "/home/ada/miniconda3/envs"
+        for d in ["$envs/a", "$envs/b", "/home/ada/anaconda3/envs"] { std.sys.Fs.make_dir_all(d)? }
+        let du = [p.key() for p in storage_probes(debian()) if p.argv[0] == "du"]
+        assert du == ["du -sk $envs/a $envs/b"]
+        // The second one has only what it doesn't share with the first.
+        a.say(du[0], "${2 * GB}\t$envs/a\n1024\t$envs/b\n")
+        let s = storage(debian(), a)
+        assert s.has(.Warn, "~/miniconda3/envs: 2.00 GB") && s.has(.Info, "└─ a: 2.00 GB")
+        assert s.has(.Info, "Total size scanned: 2.00 GB") && !s.has(.Info, "Not in the total")
+    }
+}
+
+test "what dependencies share with the folder they are linked from counts once" {
+    provide { std.sys.MemFs } {
+        let uv = "/home/ada/.cache/uv"
+        let pnpm = "/home/ada/.local/share/pnpm"
+        let code = "/home/ada/code"
+        for d in [uv.clone(), pnpm.clone(), code.clone()] { std.sys.Fs.make_dir_all(d)? }
+        let a = mdoctor.probe.Answers.new()
+        a.say(find_projects(code).key(), "$code/a/node_modules\n$code/b/node_modules\n$code/c/venv\n$code/d/.venv\n")
+        // Neither folder has a size, so neither is in the total.
+        a.say_timeout("du -sk $uv")
+        assert [p.key() for p in storage_follow_up(debian(), a)] == ["du -sk $code/a/node_modules $code/b/node_modules", "du -sk $code/c/venv", "du -sk $code/d/.venv"]
+        a.say("du -sk $uv", "4096\t$uv\n")
+        a.say("du -sk $pnpm", "8192\t$pnpm\n")
+        let next = [p.key() for p in storage_follow_up(debian(), a)]
+        assert next == ["du -sk $pnpm $code/a/node_modules $code/b/node_modules", "du -sk $uv $code/c/venv", "du -sk $uv $code/d/.venv"]
+        a.say(next[0], "8192\t$pnpm\n1024\t$code/a/node_modules\n1024\t$code/b/node_modules\n")
+        a.say(next[1], "4096\t$uv\n1024\t$code/c/venv\n")
+        a.say(next[2], "4096\t$uv\n1024\t$code/d/.venv\n")
+        let s = storage(debian(), a)
+        assert s.has(.Info, "Total size scanned: 16.00 MB") && !s.has(.Info, "Not in the total")
+        // The second `du` gave no size at all: only the dependencies are missing.
+        a.say_timeout(next[1])
+        a.say_code(next[2], 1, "")
+        let t = storage(debian(), a)
+        assert t.has(.Info, "Total size scanned: 14.00 MB")
+        assert t.findings.any { f => f.text == "Not in the total, too large to measure in time: ~/code/c/venv" }
+        assert t.findings.any { f => f.text == "Not in the total, could not be measured: ~/code/d/.venv" }
+    }
+}
+
+test "a project folder that is a link is not searched, but the real one is" {
+    provide { std.sys.MemFs } {
+        for d in ["/home/ada/code", "/data/work"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.Fs.symlink("/home/ada/code", "/home/ada/Projects")?
+        std.sys.Fs.symlink("/data/work", "/home/ada/workspace")?
+        assert project_dirs(debian()) == ["/home/ada/code"]
+    }
+}
+
+test "applications are found in the folders of /Applications, but not in another application" {
+    provide { std.sys.MemFs } {
+        for d in ["Big.app/Contents/Inner.app", "Big.app/Helper.app", "Suite/Tool.app/Part.app", "Suite/docs", "Suite/more/Deep.app"] { std.sys.Fs.make_dir_all("/Applications/$d")? }
+        assert app_dirs(mac()) == ["/Applications/Big.app", "/Applications/Suite/Tool.app"]
+        assert app_dirs(debian()).is_empty()
+        let a = mdoctor.probe.Answers.new()
+        a.say("du -sk /Applications/Suite/Tool.app", "$GB\t/Applications/Suite/Tool.app\n")
+        assert storage(mac(), a).has(.Warn, "Applications over 1 GB: Tool.app (1.00 GB)")
     }
 }
 

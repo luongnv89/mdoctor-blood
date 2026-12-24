@@ -125,12 +125,19 @@ A full check, also with `--json`, saves a Markdown report as `~/.mdoctor-blood/r
 `mdoctor check -m storage` measures these folders with `du` and names the large ones:
 
 - caches, app data, `~/.local` and the other folders in your home directory whose name starts with a dot, and `~/go`
-- on a Mac also `~/Library/Developer`, `~/Library/CloudStorage` and the applications in `/Applications`
+- on a Mac also `~/Library/Developer`, `~/Library/CloudStorage` and the applications in `/Applications` and in the folders directly in it
 - the environments of Miniconda and Anaconda
 - `node_modules`, `venv`, `.venv` and build output in `~/Projects`, `~/projects`, `~/code`, `~/workspace`, `~/dev` and `~/src`, up to 6 levels deep. A folder such as `target` or `build` is build output only when the file of its project, such as `Cargo.toml`, is beside it
 - the scratch files of Claude Code in `/tmp`
 
-The total has each of these folders once, also those too small for a line of their own. Links are left out, and so are single files directly in `~/.cache`, `~/.local` and the like. A file that two of the folders share by a hard link, such as one in the cache of `uv` and in a `.venv`, can count in both.
+The total has each of these folders once, also those too small for a line of their own. Links are left out, and so are single files directly in `~/.cache`, `~/.local` and the like.
+
+A file that several folders share by a hard link counts once in these cases:
+
+- the folders are all `node_modules`, all `venv`, all `.venv`, all build output, or all environments of the same conda folder
+- a `node_modules` shares it with `~/.local/share/pnpm`, or a `venv` or `.venv` with `~/.cache/uv`
+
+When any other two of the measured folders share a file, it can count in both.
 
 What Docker uses is shown when Docker is running. It is not in the total, because the same bytes can be in one of the folders.
 
