@@ -83,7 +83,7 @@ If you also use the original, give this one another name with `-o`.
 | Command | What it does |
 |---|---|
 | `mdoctor` | Lists the commands with their risk. |
-| `mdoctor check` | Runs every health check, gives a score and saves a [report](#report). Changes nothing else. |
+| `mdoctor check` | Runs every health check and gives a score. Saves the score and a [report](#report), and changes nothing else. |
 | `mdoctor check -m disk` | Runs one check. |
 | `mdoctor check --json` | Writes JSON with the same fields as the original. |
 | `mdoctor clean` | Lists what a cleanup would delete. Deletes nothing. |

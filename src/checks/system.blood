@@ -139,6 +139,7 @@ pub fn updates(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report
             if security > 0 {
                 s.warn("$security security update(s) pending")
                 s.advise("Security updates are pending. Run 'sudo apt upgrade' promptly.")
+                s.attach("apt-get -s upgrade")
             }
         },
         .Arch => {

@@ -284,13 +284,17 @@ priv fn check(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>,
         for i in 0..sections.len() { say(mdoctor.view.section(p, sections[i], i + 1, sections.len()))? }
         say(mdoctor.view.summary(p, sections, score))?
     }
-    // Only a full check gives a score that can be compared with others.
-    if a.module.is_empty() && !h.home.is_empty() {
-        let e = mdoctor.history.Entry { timestamp: now.clone(), score: score.score, rating: score.rating.clone(), warnings: score.warnings, failures: score.failures }
-        if (try mdoctor.history.save(h.home, e)) is .Err(_) { std.sys.Stdio.eprintln("mdoctor: could not save the score history") }
-        keep_report(a, h, p, mdoctor.markdown.render(sections, score, answers, now, hostname))?
-    }
+    keep(a, h, p, sections, score, answers, now, hostname)?
     0
+}
+
+/// Saves the score and the report of a full check. One check alone saves neither: its score can't be
+/// compared with others.
+priv fn keep(a: Args, h: mdoctor.host.Host, p: mdoctor.view.Paint, sections: Vec<mdoctor.report.Section>, score: mdoctor.report.Score, answers: mdoctor.probe.Answers, now: str, hostname: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !a.module.is_empty() || h.home.is_empty() { return }
+    let e = mdoctor.history.Entry { timestamp: now.clone(), score: score.score, rating: score.rating.clone(), warnings: score.warnings, failures: score.failures }
+    if (try mdoctor.history.save(h.home, e)) is .Err(_) { std.sys.Stdio.eprintln("mdoctor: could not save the score history") }
+    keep_report(a, h, p, mdoctor.markdown.render(sections, score, answers, now, hostname))?
 }
 
 /// Saves `report` and says where it is, except in JSON output. A report that can't be saved is only

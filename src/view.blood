@@ -597,7 +597,7 @@ priv fn usage(c: mdoctor.registry.Command) -> str { "${c.name} ${c.operand}".tri
 pub fn start(p: Paint) -> str {
     let out = "${title(p)}\n"
     for c in mdoctor.registry.commands() { out.push(rated(p, usage(c), c.risk, c.about)) }
-    out.push("\nStart with 'mdoctor check': it only reads.\nFor the options of a command, run 'mdoctor help COMMAND'.\nFor all help, run 'mdoctor help'.\n")
+    out.push("\nStart with 'mdoctor check': it only reads, and saves its score and a report.\nFor the options of a command, run 'mdoctor help COMMAND'.\nFor all help, run 'mdoctor help'.\n")
     p.own(out)
 }
 

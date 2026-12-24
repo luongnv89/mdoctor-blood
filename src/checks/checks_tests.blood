@@ -276,24 +276,28 @@ test "the output of a package manager is kept only when it reports something" {
     good.say(PIP_OUTDATED, "")
     bad.say("dpkg --audit", "The following packages are broken\n")
     good.say("dpkg --audit", "")
+    bad.say("apt-get -s autoremove", "Remv foo [1]\n")
+    good.say("apt-get -s autoremove", "Reading package lists...\n")
     bad.say("pacman -Qtdq", "foo\n")
     good.say("pacman -Qtdq", "")
     bad.say(PACNEW, "/etc/foo.pacnew\n")
     good.say(PACNEW, "")
     bad.say("apt list --upgradable", "Listing...\nfoo/stable 2 amd64 [upgradable from: 1]\n")
     good.say("apt list --upgradable", "Listing...\n")
+    bad.say("apt-get -s upgrade", "Inst foo [1] (2 Debian-Security:13/stable-security [amd64])\n")
+    good.say("apt-get -s upgrade", "Inst foo [1] (2 Debian:13/stable [amd64])\n")
     bad.say("pacman -Qu", "foo 1 -> 2\n")
     good.say("pacman -Qu", "")
     assert homebrew(bad).outputs == ["brew doctor", BREW_OUTDATED]
     assert node(bad).outputs == ["npm doctor", NPM_OUTDATED]
     assert python(bad).outputs == ["pip3 check", PIP_OUTDATED]
-    assert apt(bad).outputs == ["dpkg --audit"]
+    assert apt(bad).outputs == ["dpkg --audit", "apt-get -s autoremove"]
     assert pacman(bad).outputs == ["pacman -Qtdq", PACNEW]
-    assert updates(debian(), bad).outputs == ["apt list --upgradable"]
+    assert updates(debian(), bad).outputs == ["apt list --upgradable", "apt-get -s upgrade"]
     assert updates(arch(), bad).outputs == ["pacman -Qu"]
     let slow = mdoctor.probe.Answers.new()
     for tool in ["brew --version", "npm -v", "pip3 --version"] { slow.say(tool, "1") }
-    for tool in ["brew doctor", BREW_OUTDATED, "npm doctor", NPM_OUTDATED, "pip3 check", PIP_OUTDATED, "dpkg --audit", "pacman -Qtdq", PACNEW, "apt list --upgradable", "pacman -Qu"] { slow.say_timeout(tool) }
+    for tool in ["brew doctor", BREW_OUTDATED, "npm doctor", NPM_OUTDATED, "pip3 check", PIP_OUTDATED, "dpkg --audit", "apt-get -s autoremove", "pacman -Qtdq", PACNEW, "apt list --upgradable", "apt-get -s upgrade", "pacman -Qu"] { slow.say_timeout(tool) }
     let missing = mdoctor.probe.Answers.new()
     for a in [good, slow, missing] {
         for s in [homebrew(a), node(a), python(a), apt(a), pacman(a), updates(debian(), a), updates(arch(), a)] { assert s.outputs.is_empty() }

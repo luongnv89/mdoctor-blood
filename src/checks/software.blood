@@ -311,6 +311,7 @@ pub fn apt(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
     if unused > 0 {
         s.info("Auto-removable packages: $unused")
         s.advise("Remove unused packages: sudo apt autoremove")
+        s.attach("apt-get -s autoremove")
     }
     s
 }
