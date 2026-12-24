@@ -1,0 +1,78 @@
+namespace mdoctor.layout
+
+priv fn on(width: u64, ascii: bool) -> mdoctor.view.Paint { mdoctor.view.Paint { on: false, styled: true, ascii, width } }
+
+/// The text of each line.
+priv fn texts(lines: Vec<Vec<Cell>>) -> Vec<str> { [std.text.join([c.text.clone() for c in l], "") for l in lines] }
+
+test "text is measured in cells, not in bytes or characters" {
+    let cases: Vec<(str, u64)> = [("", 0), ("abc", 3), ("é—…", 3), ("日本", 4), ("e\u{301}", 1), ("a\u{200b}b", 2)]
+    for (s, cells) in cases { assert width(s) == cells }
+}
+
+test "lines break between words, and inside a word only when it is too long" {
+    assert wrap("one two three", 7) == ["one two", "three"]
+    assert wrap("one two three", 8) == ["one two", "three"]
+    assert wrap("one two", 7) == ["one two"]
+    assert wrap("see abcdefghij", 5) == ["see", "abcde", "fghij"]
+    assert wrap("a  b", 9) == ["a  b"]
+    assert wrap("", 9).is_empty() && wrap("  ", 9).is_empty()
+    // Spaces at the start indent every line, but not when they take the room of the words.
+    assert wrap("  one two three", 12) == ["  one two", "  three"]
+    assert wrap("  one two three", 11) == ["one two", "three"]
+}
+
+test "a wide character never sticks out, and one without a width never stops the rest" {
+    assert wrap("日本語", 5) == ["日本", "語"] && cut("日本語", 5) == ["日本", "語"]
+    assert cut("a日本", 2) == ["a", "日", "本"]
+    assert cut("e\u{301}e\u{301}", 1) == ["e\u{301}", "e\u{301}"]
+    let marks = std.text.repeat("\u{301}", 50)
+    assert cut(marks, 1) == [marks.clone()] && wrap(marks, 1) == [marks.clone()]
+    // There is no room at all for this one.
+    assert cut("日本", 1) == ["日", "本"] && wrap("日本", 1) == ["日", "本"]
+}
+
+test "the lines of a path are the path again" {
+    let path = "~/a  folder/— \"x\" /日本語/e\u{301}/ end "
+    for room in 1..60 {
+        let lines = cut(path, room)
+        assert std.text.join(lines, "") == path
+        for l in lines { assert width(l) <= std.num.max(room, 2) }
+    }
+}
+
+test "a meter is empty at 0, full at 100 and never longer than that" {
+    let cases: Vec<(u64, str)> = [(0, "░░░░░"), (19, "░░░░░"), (20, "█░░░░"), (99, "████░"), (100, "█████"), (250, "█████")]
+    for (percent, bar) in cases { assert meter(percent, 5) == bar }
+}
+
+test "the last column wraps beside the others, or goes below them where there is no room" {
+    let rows: Vec<Vec<Cell>> = [[cell(.Plain, "a"), cell(.Plain, "one two three four five six")], [cell(.Plain, "bcd"), cell(.Plain, "")]]
+    assert texts(table(on(29, false), ["No.", "Text"], rows)) == ["No.  Text", "a    one two three four five", "     six", "bcd  "]
+    assert texts(table(on(24, false), ["No.", "Text"], rows)) == ["a", "  one two three four", "  five six", "bcd"]
+    // A short last column needs no more room than it takes.
+    assert texts(table(on(20, false), [], [[cell(.Plain, "0123456789abc"), cell(.Plain, "12345")]])) == ["0123456789abc  12345"]
+    assert texts(table(on(20, false), [], [[cell(.Plain, "0123456789abcd"), cell(.Plain, "12345")]])) == ["0123456789abcd", "  12345"]
+    assert table(on(80, false), ["No."], []).is_empty()
+}
+
+test "a frame is as wide as the terminal, and a narrow terminal gets none" {
+    let lines: Vec<Vec<Cell>> = [[cell(.Plain, "日本 é")]]
+    assert framed(on(30, false), "Title", lines) == "╭─ Title ────────────────────╮\n│ 日本 é                     │\n╰────────────────────────────╯\n"
+    assert framed(on(30, true), "Title", lines) == "+- Title --------------------+\n| 日本 é                     |\n+----------------------------+\n"
+    assert framed(on(29, false), "Title", lines) == "\nTitle\n日本 é\n"
+    // 24 cells are the most that fit into the frame itself.
+    let title = "123456789 123456789 1234"
+    assert framed(on(30, true), title, []) == "+- $title -+\n+----------------------------+\n"
+    assert framed(on(30, true), "${title}5", []) == "+----------------------------+\n| ${title}5  |\n+----------------------------+\n"
+}
+
+test "colors change nothing but the color" {
+    let lines: Vec<Vec<Cell>> = [[cell(.Red, "ab"), cell(.Plain, " cd")]]
+    let p = on(30, true)
+    p.on = true
+    let text = framed(p, "T", lines)
+    assert text.contains("\x1b[31mab\x1b[0m cd   ")
+    for n in ["0", "1", "2", "31"] { text = text.replace("\x1b[${n}m", "") }
+    assert text == framed(on(30, true), "T", lines)
+}

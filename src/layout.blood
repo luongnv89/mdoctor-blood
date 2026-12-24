@@ -1,0 +1,178 @@
+/// Lays out boxes, tables and meters for a terminal. Text is measured and wrapped here first and
+/// colored last: the codes of a color would count as characters.
+namespace mdoctor.layout
+
+/// The cells that a frame takes from each line.
+priv const FRAME: u64 = 4
+
+/// A narrower terminal gets no frames.
+priv const FRAMED_FROM: u64 = 30
+
+/// A last column that is too long wraps only where it has this many cells.
+priv const LAST_COLUMN: u64 = 20
+
+/// The space between two columns.
+priv const GAP: u64 = 2
+
+/// The least room for words beside an indent. With less, the indent is dropped.
+priv const WORDS: u64 = 10
+
+@derive(Copy, Eq)
+pub enum Tone {
+    Plain
+    Bold
+    Dim
+    Green
+    Yellow
+    Red
+}
+
+/// A piece of a line. The text holds no control characters.
+pub struct Cell {
+    pub text: str
+    pub tone: Tone = .Plain
+    /// For a path: it breaks at any character, so its lines put together are the path again.
+    pub exact: bool = false
+}
+
+pub fn cell(tone: Tone, text: str) -> Cell { Cell { text: text.clone(), tone } }
+
+/// The terminal cells that `s` takes.
+pub fn width(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += std.text.char_width(c) }
+    n
+}
+
+/// Where the part of `s` ends that fits into `room` cells. It is at least one character, so that a
+/// caller always gets further.
+priv fn fit(s: str, room: u64) -> u64 {
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        used += std.text.char_width(d.c)
+        if used > room && at > 0 { break }
+        at += d.len
+    }
+    at
+}
+
+/// Breaks `s` into lines of `room` cells, wherever that is.
+pub fn cut(s: str, room: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let rest = s.clone()
+    while !rest.is_empty() {
+        let end = fit(rest, room)
+        lines.push(rest[..end].clone())
+        rest = rest[end..].clone()
+    }
+    lines
+}
+
+/// Breaks `s` between words into lines of `room` cells; a word that is longer breaks inside. Spaces
+/// at the start indent every line.
+pub fn wrap(s: str, room: u64) -> Vec<str> {
+    let rest = s.trim_start()
+    let indent = s.len() - rest.len()
+    if indent + WORDS > room { indent = 0 }
+    let lead = std.text.repeat(" ", indent)
+    let lines: Vec<str> = []
+    while !rest.is_empty() {
+        let end = fit(rest, room - indent)
+        if end < rest.len() && rest.byte(end) != ' ' { end = std.text.rfind(rest[..end], " ") ?? end }
+        lines.push("$lead${rest[..end].trim_end()}")
+        rest = rest[end..].trim_start()
+    }
+    lines
+}
+
+/// A bar of `cells` cells, filled to `percent`.
+pub fn meter(percent: u64, cells: u64) -> str {
+    let filled = std.num.min(percent, 100) * cells / 100
+    "${std.text.repeat("█", filled)}${std.text.repeat("░", cells - filled)}"
+}
+
+/// The cells of a line that are left for text.
+priv fn room(p: mdoctor.view.Paint) -> u64 { if p.width < FRAMED_FROM { p.width } else { p.width - FRAME } }
+
+priv fn padded(c: Cell, cells: u64) -> Cell { Cell { text: "${c.text}${std.text.repeat(" ", cells - width(c.text))}", tone: c.tone } }
+
+priv fn broken(c: Cell, room: u64) -> Vec<str> { if c.exact { cut(c.text, room) } else { wrap(c.text, room) } }
+
+/// The lines of a table; `head` may be empty. All rows have the same number of cells. Only the last
+/// column wraps. Where there is no room for that, each row becomes a block: its last cell goes
+/// below the others.
+pub fn table(p: mdoctor.view.Paint, head: Vec<str>, rows: Vec<Vec<Cell>>) -> Vec<Vec<Cell>> {
+    let lines: Vec<Vec<Cell>> = []
+    if rows.is_empty() { return lines }
+    let last = rows[0].len() - 1
+    let all: Vec<Vec<Cell>> = if head.is_empty() { [] } else { [[cell(.Bold, h) for h in head]] }
+    for r in rows { all.push(r.clone()) }
+    let widths: Vec<u64> = [0 for _ in 0..last + 1]
+    for r in all {
+        for i in 0..last + 1 { widths[i] = std.num.max(widths[i], width(r[i].text)) }
+    }
+    let before: u64 = 0
+    for i in 0..last { before += widths[i] + GAP }
+    if before + std.num.min(widths[last], LAST_COLUMN) > room(p) { return blocks(p, rows) }
+    for r in all {
+        let line: Vec<Cell> = []
+        for i in 0..last { line.push(padded(r[i], widths[i] + GAP)) }
+        for part in broken(r[last], room(p) - before) {
+            line.push(cell(r[last].tone, part))
+            lines.push(std.mem.replace(mut line, [cell(.Plain, std.text.repeat(" ", before))]))
+        }
+        if r[last].text.is_empty() { lines.push(line) }
+    }
+    lines
+}
+
+priv fn blocks(p: mdoctor.view.Paint, rows: Vec<Vec<Cell>>) -> Vec<Vec<Cell>> {
+    let lines: Vec<Vec<Cell>> = []
+    for r in rows {
+        let line: Vec<Cell> = []
+        let used: u64 = 0
+        for i in 0..r.len() - 1 {
+            for part in wrap(r[i].text.trim(), room(p)) {
+                if used > 0 && used + GAP + width(part) > room(p) {
+                    lines.push(std.mem.take(mut line))
+                    used = 0
+                }
+                if used > 0 {
+                    line.push(cell(.Plain, std.text.repeat(" ", GAP)))
+                    used += GAP
+                }
+                used += width(part)
+                line.push(cell(r[i].tone, part))
+            }
+        }
+        if used > 0 { lines.push(line) }
+        let end = r[r.len() - 1].clone()
+        for part in broken(end, room(p) - GAP) { lines.push([cell(.Plain, std.text.repeat(" ", GAP)), cell(end.tone, part)]) }
+    }
+    lines
+}
+
+/// `lines` in a frame with `title`. A title that doesn't fit into the frame becomes its first lines.
+pub fn framed(p: mdoctor.view.Paint, title: str, lines: Vec<Vec<Cell>>) -> str {
+    let open = p.width < FRAMED_FROM
+    let on_top = !open && width(title) + 6 <= p.width
+    let all: Vec<Vec<Cell>> = if on_top { [] } else { [[cell(.Bold, t)] for t in wrap(title, room(p))] }
+    for l in lines { all.push(l.clone()) }
+    let out = if open { "\n" } else if on_top {
+        "${p.tone(.Dim, p.own("╭─"))} ${p.tone(.Bold, title)} ${p.tone(.Dim, p.own("${std.text.repeat("─", p.width - width(title) - 5)}╮"))}\n"
+    } else { "${p.tone(.Dim, p.own("╭${std.text.repeat("─", p.width - 2)}╮"))}\n" }
+    let side = p.tone(.Dim, p.own("│"))
+    for l in all {
+        let text = ""
+        let left = room(p)
+        for c in l {
+            text.push(p.tone(c.tone, c.text))
+            left -= width(c.text)
+        }
+        out.push(if open { "$text\n" } else { "$side $text${std.text.repeat(" ", left)} $side\n" })
+    }
+    if !open { out.push("${p.tone(.Dim, p.own("╰${std.text.repeat("─", p.width - 2)}╯"))}\n") }
+    out
+}

@@ -1,10 +1,17 @@
 /// Turns results into the text and JSON the user sees.
 namespace mdoctor.view
 
-/// Whether to write colors.
+/// What the output may look like. Without `styled` it is the plain layout, which doesn't depend on `width`.
 @derive(Copy)
 pub struct Paint {
+    /// Whether to write colors.
     pub on: bool
+    /// Whether to draw boxes, tables and meters.
+    pub styled: bool = false
+    /// Whether the terminal can show only ASCII.
+    pub ascii: bool = false
+    /// The width of the terminal in cells.
+    pub width: u64 = 80
 }
 
 priv fn code(p: Paint, n: str, s: str) -> str { if p.on { "\x1b[${n}m$s\x1b[0m" } else { s.clone() } }
@@ -18,6 +25,42 @@ pub fn Paint.green(p: Paint, s: str) -> str { code(p, "32", s) }
 pub fn Paint.yellow(p: Paint, s: str) -> str { code(p, "33", s) }
 
 pub fn Paint.red(p: Paint, s: str) -> str { code(p, "31", s) }
+
+pub fn Paint.tone(p: Paint, t: mdoctor.layout.Tone, s: str) -> str {
+    match t {
+        .Plain => s.clone(),
+        .Bold => p.bold(s),
+        .Dim => p.dim(s),
+        .Green => p.green(s),
+        .Yellow => p.yellow(s),
+        .Red => p.red(s),
+    }
+}
+
+/// Text that mdoctor itself wrote, as this terminal can show it. Never for a name from the machine:
+/// that would name something else.
+pub fn Paint.own(p: Paint, s: str) -> str { if p.ascii { ascii(s) } else { s.clone() } }
+
+/// `s` with ASCII in place of the other characters that mdoctor uses.
+pub fn ascii(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        match c {
+            '—' | '–' | '─' | '•' => out.push("-"),
+            '…' => out.push("..."),
+            '→' => out.push("->"),
+            '➤' => out.push(">"),
+            '└' => out.push("`"),
+            '╭' | '╮' | '╰' | '╯' | '✓' => out.push("+"),
+            '│' => out.push("|"),
+            '✗' => out.push("x"),
+            '█' => out.push("#"),
+            '░' | '·' => out.push("."),
+            _ => std.text.push_scalar(mut out, c),
+        }
+    }
+    out
+}
 
 /// Text from another program must not move the cursor or change colors: control characters become `?`.
 pub fn plain(s: str) -> str {
