@@ -157,6 +157,31 @@ test "--days replaces the limit" {
     }
 }
 
+test "a huge --days keeps every file" {
+    provide { std.sys.MemFs } {
+        put("/Users/ada/Library/Logs/a.log", 8)?
+        for days in [106_750u64, 106_751, 9_223_372_036_854_775_807, 9_223_372_036_854_775_808, 18_446_744_073_709_551_615] {
+            let c = ctx(.MacOs, [])
+            c.days = .Some(days)
+            let p = Plan.new()
+            plan("logs", c, mut p)
+            assert p.targets.is_empty()
+        }
+    }
+}
+
+test "a file from long before 1970 is old" {
+    provide { std.sys.MemFs } {
+        let f = "/Users/ada/Library/Logs/a.log"
+        put(f, 0)?
+        let at = std.sys.FileTime.At(std.time.Timestamp { ns: -9_000_000_000_000_000_000 })
+        std.sys.Fs.set_times(f, at, at)?
+        let p = Plan.new()
+        plan("logs", ctx(.MacOs, []), mut p)
+        assert paths(p) == [f]
+    }
+}
+
 test "Downloads is never a target" {
     provide { std.sys.MemFs } {
         put("/Users/ada/Downloads/big.iso", 99)?

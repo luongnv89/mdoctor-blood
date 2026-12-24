@@ -122,7 +122,8 @@ priv fn older(c: Context, path: str, days: u64) -> bool needs { std.sys.Fs } {
 }
 
 priv fn changed_before(c: Context, st: std.sys.Stat, days: u64) -> bool {
-    st.modified.ns < c.now_ns && (c.now_ns - st.modified.ns) / DAY_NS > days.to_i64()
+    // From 106,751 days (292 years) on, the limit in nanoseconds doesn't fit an i64: nothing is that old.
+    days < 106_751 && st.modified.ns <= c.now_ns - (days.to_i64() + 1) * DAY_NS
 }
 
 /// The folders directly in `dir` older than `days`.
