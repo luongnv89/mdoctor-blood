@@ -984,7 +984,7 @@ priv fn told(p: mdoctor.probe.Probe) -> mdoctor.probe.Reply needs { std.sys.Fs }
     if q.contains(" version ") { return ok(["29.2.1"]) }
     if q.ends_with(" container ls --all --no-trunc --format {{.ID}}") { return ok([c[0].clone() for c in held(CONTAINERS)]) }
     if q.contains(" container ls ") { return ok(["${c[0]}|${c[1]}|${c[2]} (virtual 9GB)|${c[3]}" for c in held(CONTAINERS)]) }
-    if q.contains(" container inspect ") { return ok(["${c[0]}|${c[4]}|${if field(c, 5).is_empty() { "" } else { "${field(c, 5)}," }}" for c in held(CONTAINERS)]) }
+    if q.contains(" container inspect ") { return ok(["${c[0]}|/${c[3]}|${c[4]}|${if field(c, 5).is_empty() { "" } else { "${field(c, 5)}," }}" for c in held(CONTAINERS)]) }
     if q.contains(" image ls --all ") { return ok([i[0].clone() for i in held(IMAGES)]) }
     if q.contains(" image ls ") {
         for i in held(IMAGES) {
@@ -1245,8 +1245,8 @@ test "an image with several names keeps them all when a container starts from it
 priv fn img(digit: str) -> str { "sha256:${box(digit)}" }
 
 test "an image that a container mounts is left alone, or waits for that container" {
-    // By a name, an ID and the start of one. By its ID, the fake Docker would remove it.
-    for (source, tags) in [("data:1", "data:1"), ("data:2", "data:1,data:2"), (img("7"), ""), ("777777777777", "data:1")] {
+    // By its ID, the fake Docker would remove it.
+    for (source, tags) in [(img("7"), "data:1"), ("777777777777", "data:1,data:2"), (img("7"), ""), ("777777777777", "data:1")] {
         for line in ["clean --force --yes", "clean --force --yes -m reclaim", "clean --force --yes -m dev_caches"] {
             provide { Machine, Recorder(.Cleans), Answering, Engine(""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
                 docker()?
@@ -1271,6 +1271,19 @@ test "an image that a container mounts is left alone, or waits for that containe
     }
 }
 
+test "all images stay while a container mounts one by its name, and the rest goes" {
+    for (line, removed) in [("clean --force --yes", "/ $UV\n/ $PRUNE\n/ $AT container rm ${box("b")}\n/ $AT container rm ${box("c")}\n"), ("clean --force --yes -m reclaim", "/ $AT container rm ${box("b")}\n/ $AT container rm ${box("c")}\n"), ("clean --force --yes -m dev_caches", "/ $UV\n/ $PRUNE\n")] {
+        provide { Machine, Recorder(.Cleans), Answering, Engine(""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            docker()?
+            // The name could have been that of another image when the container was made.
+            change(CONTAINERS, "|web|${img("1")}", "|web|${img("1")}|old:1")?
+            let r = cleaned(line, "", false)?
+            assert r.status == 0 && started() == removed && held(IMAGES).len() == 4 && !r.out.contains("Docker image")
+            assert mdoctor.text.count_with(r.out, "  Docker — container web mounts an image as 'old:1', and Docker doesn't say which image that is") == 1
+        }
+    }
+}
+
 test "an image stays when a container mounts it or another one is built on it during the run" {
     let web = "${box("a")}|running"
     for (tags, name) in [("", "without a name"), ("data:1", "data:1"), ("data:1,data:2", "data:1 and 1 more tag(s)")] {
@@ -1278,7 +1291,7 @@ test "an image stays when a container mounts it or another one is built on it du
             (CONTAINERS, web.clone(), "${box("d")}|running|0B|new|${img("1")}|777777777777\n$web", "a container uses it now"),
             (CONTAINERS, web.clone(), "${box("d")}|exited|0B|new|${img("1")}|${img("7")}\n$web", "a container uses it now"),
             (IMAGES, "${img("1")}|", "${img("8")}|1GB|new:1|${img("7")}\n${img("1")}|", "another image is built on it"),
-            (CONTAINERS, web.clone(), "${box("d")}|running|0B|new|${img("1")}|gone:1\n$web", "Docker gave an error about the images that its containers mount: Error response from daemon: No such image: gone:1"),
+            (CONTAINERS, web.clone(), "${box("d")}|running|0B|new|${img("1")}|web:1\n$web", "container new mounts an image as 'web:1', and Docker doesn't say which image that is"),
         ] {
             provide { Machine, Recorder(.Cleans), Answering, Engine(""), Afterwards(file, from, to), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
                 docker()?

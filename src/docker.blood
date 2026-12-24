@@ -136,9 +136,9 @@ priv fn volumes_probe(e: str) -> mdoctor.probe.Probe { query(e, ["volume", "ls",
 
 priv fn volume_sizes_probe(e: str) -> mdoctor.probe.Probe { query(e, ["system", "df", "--verbose"], "{{range .Volumes}}{{.Name}}|{{.Size}}{{println}}{{end}}", LIST_SECS) }
 
-/// What each container was made from, and the images that it mounts. `index` also works when a
-/// container has no mounts.
-priv fn users_probe(e: str, containers: Vec<str>) -> mdoctor.probe.Probe { inspect(e, "container", "{{.Id}}|{{.Image}}|{{with index .HostConfig \"Mounts\"}}{{range .}}{{if eq (index . \"Type\") \"image\"}}{{index . \"Source\"}},{{end}}{{end}}{{end}}", containers) }
+/// The name of each container, what it was made from, and the images that it mounts. `index` also works
+/// when it has no mounts.
+priv fn users_probe(e: str, containers: Vec<str>) -> mdoctor.probe.Probe { inspect(e, "container", "{{.Id}}|{{.Name}}|{{.Image}}|{{with index .HostConfig \"Mounts\"}}{{range .}}{{if eq (index . \"Type\") \"image\"}}{{index . \"Source\"}},{{end}}{{end}}{{end}}", containers) }
 
 /// The ID of every image, also of those that others are only built on.
 priv fn every_image_probe(e: str) -> mdoctor.probe.Probe { query(e, ["image", "ls", "--all", "--no-trunc"], "{{.ID}}", LIST_SECS) }
@@ -146,8 +146,6 @@ priv fn every_image_probe(e: str) -> mdoctor.probe.Probe { query(e, ["image", "l
 /// What each image is built on, and its names. Newer versions of Docker leave out what is empty, which
 /// only `index` allows. Older ones can't use `join` together with it.
 priv fn about_probe(e: str, images: Vec<str>) -> mdoctor.probe.Probe { inspect(e, "image", "{{.Id}}|{{with index . \"Parent\"}}{{.}}{{end}}|{{range index . \"RepoTags\"}}{{.}},{{end}}|{{range index . \"RepoDigests\"}}{{.}},{{end}}", images) }
-
-priv fn image_ids_probe(e: str, names: Vec<str>) -> mdoctor.probe.Probe { inspect(e, "image", "{{.Id}}", names) }
 
 priv fn inspect(e: str, what: str, format: str, ids: Vec<str>) -> mdoctor.probe.Probe {
     let p = query(e, [what.clone(), "inspect"], format, LIST_SECS)
@@ -244,7 +242,6 @@ priv fn Row.stopped(r: Row) -> bool { r.state == "exited" || r.state == "created
 priv const ADDRESS: str = "the address it uses"
 priv const CONTAINERS: str = "its containers"
 priv const USERS: str = "the images that its containers use"
-priv const MOUNTS: str = "the images that its containers mount"
 priv const IMAGES: str = "its images"
 priv const CACHE: str = "its build cache"
 priv const VOLUMES: str = "its volumes"
@@ -283,9 +280,10 @@ priv fn image_sizes(e: str, a: mdoctor.probe.Answers) -> Result<Map<str, Option<
 /// A container and the images it uses.
 priv struct User {
     id: str
+    name: str
     /// The ID of the one it was made from.
     image: str
-    /// Those that it mounts, as the user named them: a name, an ID or the start of one.
+    /// Those that it mounts, as the user wrote them: a name, an ID or the start of one.
     mounts: Vec<str>
 }
 
@@ -293,9 +291,12 @@ priv struct User {
 priv fn image_users(e: str, list: Vec<str>) -> Result<Vec<User>, str> needs { mdoctor.probe.Batch } {
     if list.is_empty() { return .Ok([]) }
     let v: Vec<User> = []
-    for f in answer(users_probe(e, list), 3, USERS)? {
-        if !hex_id(f[0]) || !image_id(f[1]) { return .Err(odd(USERS)) }
-        v.push(User { id: f[0].clone(), image: f[1].clone(), mounts: [m.clone() for m in f[2].split(",") if !m.is_empty()] })
+    for f in answer(users_probe(e, list), 4, USERS)? {
+        // There is a comma after each mount.
+        let mounts = f[3].split(",")
+        let rest = mounts.try_pop() ?? ""
+        if !hex_id(f[0]) || !image_id(f[2]) || !rest.is_empty() { return .Err(odd(USERS)) }
+        v.push(User { id: f[0].clone(), name: f[1].replace("/", ""), image: f[2].clone(), mounts })
     }
     if (list.any { id => !(v.any { u => u.id == id }) }) { return .Err(odd(USERS)) }
     .Ok(v)
@@ -334,24 +335,24 @@ priv fn lineage(m: Map<str, Image>, id: str) -> Vec<str> {
     v
 }
 
-/// Adds `users` to the images in `m` that they use, and to those that these are built on.
-priv fn add_users(e: str, users: Vec<User>, mut m: Map<str, Image>) -> Result<(), str> needs { mdoctor.probe.Batch } {
-    let names: Vec<str> = []
-    for u in users {
-        for n in u.mounts {
-            if !names.contains(n) { names.push(n.clone()) }
-        }
-    }
-    if (names.any { n => !usable(n) }) { return .Err(odd(MOUNTS)) }
-    let mounted: Map<str, str> = Map.new()
-    if !names.is_empty() {
-        let ids = answer(image_ids_probe(e, names), 1, MOUNTS)?
-        if ids.len() != names.len() || (ids.any { f => !m.contains(f[0]) }) { return .Err(odd(MOUNTS)) }
-        for i in 0..names.len() { mounted.insert(names[i].clone(), ids[i][0].clone()) }
-    }
+/// The image in `m` that a container mounts as `source`, if that is an ID, or at least the first 12
+/// digits of one. Fewer can be a name, such as "db".
+priv fn mounted(m: Map<str, Image>, source: str) -> Option<str> {
+    if !image_id(source) && source.len() < 12 { return .None }
+    let id = if image_id(source) { source.clone() } else { "sha256:$source" }
+    let found = [k.clone() for k in m.keys() if k.starts_with(id)]
+    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+}
+
+/// Adds `users` to the images in `m` that they use, and to those that these are built on. `.Err` when
+/// one mounts an image by a name: Docker keeps only the name, which can belong to another image by now.
+priv fn add_users(users: Vec<User>, mut m: Map<str, Image>) -> Result<(), str> {
     for u in users {
         let used: Vec<str> = [u.image.clone()]
-        for n in u.mounts { used.push(mounted.lookup(n) ?? "") }
+        for s in u.mounts {
+            let .Some(id) = mounted(m, s) else { return .Err("container ${mdoctor.view.plain(u.name)} mounts an image as '${mdoctor.view.plain(s)}', and Docker doesn't say which image that is") }
+            used.push(id)
+        }
         for id in used {
             for up in lineage(m, id) {
                 let .Some(i) = m.lookup(up) else { continue }
@@ -370,7 +371,7 @@ priv fn unused_images(e: str, a: mdoctor.probe.Answers, list: Vec<Row>, users: V
     let sizes = image_sizes(e, a)?
     if sizes.len() == 0 { return .Ok([]) }
     let m = every_image(e)?
-    add_users(e, users, mut m)?
+    add_users(users, mut m)?
     let busy = [r.id.clone() for r in list if !r.stopped()]
     let v: Vec<Image> = []
     for id in sizes.keys() {
@@ -567,7 +568,7 @@ priv fn still_free(x: mdoctor.tools.Command, id: str) -> Result<(), str> needs {
     // it looks only at what a container was made from.
     let list = [f[0].clone() for f in answer(container_ids_probe(e), 1, CONTAINERS)?]
     if (list.any { c => !hex_id(c) }) { return .Err(odd(CONTAINERS)) }
-    add_users(e, image_users(e, list)?, mut m)?
+    add_users(image_users(e, list)?, mut m)?
     if m.lookup(id) is .Some(now) && !now.users.is_empty() { .Err("a container uses it now") } else { .Ok(()) }
 }
 
@@ -595,7 +596,7 @@ pub fn already_gone(x: mdoctor.tools.Command, r: mdoctor.probe.Reply) -> bool {
 pub fn image_left(x: mdoctor.tools.Command, id: str) -> Option<bool> needs { mdoctor.probe.Batch } {
     // By its ID, it is removed or there is an error.
     if x.argv.contains(id) { return .Some(false) }
-    let p = image_ids_probe(x.argv[2], [id.clone()])
+    let p = inspect(x.argv[2], "image", "{{.Id}}", [id.clone()])
     let a = mdoctor.probe.Answers.new()
     mdoctor.probe.Batch.ask([p.clone()], mut a)
     let r = a.get(p.key())
