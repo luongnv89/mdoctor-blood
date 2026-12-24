@@ -251,12 +251,18 @@ priv fn section(title: str, rows: Vec<(str, Outcome)>) -> mdoctor.report.Section
 
 /// Every test, one after another so that they don't slow each other down. `show` gets each section
 /// as soon as it is done.
-priv fn steps(place: Place, target: Result<str, str>, s: Result<mdoctor.safety.Scratch, str>, p: mdoctor.view.Paint, signals: std.sys.SignalWatcher) -> Vec<Row> needs { std.sys.Stdio, mdoctor.probe.Solo } fails { std.sys.IoError, mdoctor.probe.Interrupted } {
+priv fn steps(place: Place, target: Result<str, str>, s: Result<mdoctor.safety.Scratch, str>, p: mdoctor.view.Paint, signals: std.sys.SignalWatcher) -> Vec<Row> needs { std.sys.Fs, std.sys.Stdio, mdoctor.probe.Solo } fails { std.sys.IoError, mdoctor.probe.Interrupted } {
     let (write, read): (Outcome, Outcome) = match s {
         .Err(why) => (.Skipped(why.clone()), .Skipped(why.clone())),
         .Ok(files) => match not_a_disk(place.kind) {
             .Some(why) => (.Skipped(why.clone()), .Skipped(why.clone())),
-            .None => disk(place, files, signals)?,
+            .None => {
+                let speeds = disk(place, files, signals)?
+                // On a full disk the later tests need the space. If this fails, `clear` tries again
+                // and says why.
+                let _ = files.remove_file(.Disk)
+                speeds
+            },
         },
     }
     show(p, section("Disk I/O", [("Write", write.clone()), ("Read", read.clone())]), 1)?

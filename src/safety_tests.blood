@@ -217,6 +217,8 @@ test "scratch removal deletes its own files and nothing else" {
         let s = Scratch.create("/mnt/disk", 7)?
         std.sys.write_text(s.path(.Disk), "x")?
         std.sys.write_text(s.path(.Cpu), "x")?
+        assert s.remove_file(.Disk) == Outcome.Removed
+        assert !std.sys.Fs.exists(s.path(.Disk))? && std.sys.Fs.exists(s.path(.Cpu))?
         // The same name again must not take over a folder that is already there.
         assert (try Scratch.create("/mnt/disk", 7)) is .Err(_)
         assert s.remove() == Outcome.Removed
@@ -244,7 +246,7 @@ test "scratch removal refuses a folder that changed" {
         assert t.remove() is .Failed(_)
         std.sys.Fs.remove(t.folder())?
         std.sys.Fs.rename("/mnt/disk/other", t.folder())?
-        assert t.remove() is .Failed(_)
+        assert t.remove() is .Failed(_) && t.remove_file(.Disk) is .Failed(_)
         assert std.sys.Fs.exists("${t.folder()}/disk")?
     }
 }

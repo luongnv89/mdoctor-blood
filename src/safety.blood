@@ -311,17 +311,22 @@ pub fn Scratch.path(s: Scratch, file: ScratchFile) -> str {
     }
 }
 
+/// Deletes one of the benchmark's files, to free its space before the run ends.
+pub fn Scratch.remove_file(s: Scratch, file: ScratchFile) -> Outcome needs { std.sys.Fs } { remove_made(s, [file], false) }
+
 /// Deletes the benchmark's files and their folder, and nothing else: not a folder that took its
 /// place, and not a file mdoctor didn't make.
-pub fn Scratch.remove(s: Scratch) -> Outcome needs { std.sys.Fs } {
+pub fn Scratch.remove(s: Scratch) -> Outcome needs { std.sys.Fs } { remove_made(s, [.Disk, .Cpu], true) }
+
+priv fn remove_made(s: Scratch, files: Vec<ScratchFile>, folder: bool) -> Outcome needs { std.sys.Fs } {
     try {
         let now = std.sys.Fs.lstat(s.dir)?
         if !(now.kind is .Dir) || now.file_id() != s.made.file_id() { return .Failed("another file or folder took its place") }
-        for file in [ScratchFile.Disk, ScratchFile.Cpu] {
+        for file in files {
             let path = s.path(file)
             if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
         }
-        std.sys.Fs.remove(s.dir)?
+        if folder { std.sys.Fs.remove(s.dir)? }
         .Removed
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => .Gone,
