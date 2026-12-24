@@ -256,6 +256,50 @@ test "outdated packages skip the table header" {
     assert python(a).has(.Warn, "1 outdated pip3")
 }
 
+test "the output of a package manager is kept only when it reports something" {
+    let bad = mdoctor.probe.Answers.new()
+    let good = mdoctor.probe.Answers.new()
+    for tool in ["brew --version", "npm -v", "pip3 --version"] {
+        bad.say(tool, "1")
+        good.say(tool, "1")
+    }
+    for tool in ["brew doctor", "npm doctor", "pip3 check"] {
+        bad.say_code(tool, 1, "")
+        good.say(tool, "fine")
+    }
+    bad.say(BREW_OUTDATED, "foo\n")
+    good.say(BREW_OUTDATED, "")
+    // npm ends with 1 when it lists something.
+    bad.say_code(NPM_OUTDATED, 1, "Package  Current  Wanted  Latest\nfoo  1  2  2\n")
+    good.say(NPM_OUTDATED, "")
+    bad.say(PIP_OUTDATED, "Package Version Latest Type\n------- ------- ------ -----\nfoo 1 2 wheel\n")
+    good.say(PIP_OUTDATED, "")
+    bad.say("dpkg --audit", "The following packages are broken\n")
+    good.say("dpkg --audit", "")
+    bad.say("pacman -Qtdq", "foo\n")
+    good.say("pacman -Qtdq", "")
+    bad.say(PACNEW, "/etc/foo.pacnew\n")
+    good.say(PACNEW, "")
+    bad.say("apt list --upgradable", "Listing...\nfoo/stable 2 amd64 [upgradable from: 1]\n")
+    good.say("apt list --upgradable", "Listing...\n")
+    bad.say("pacman -Qu", "foo 1 -> 2\n")
+    good.say("pacman -Qu", "")
+    assert homebrew(bad).outputs == ["brew doctor", BREW_OUTDATED]
+    assert node(bad).outputs == ["npm doctor", NPM_OUTDATED]
+    assert python(bad).outputs == ["pip3 check", PIP_OUTDATED]
+    assert apt(bad).outputs == ["dpkg --audit"]
+    assert pacman(bad).outputs == ["pacman -Qtdq", PACNEW]
+    assert updates(debian(), bad).outputs == ["apt list --upgradable"]
+    assert updates(arch(), bad).outputs == ["pacman -Qu"]
+    let slow = mdoctor.probe.Answers.new()
+    for tool in ["brew --version", "npm -v", "pip3 --version"] { slow.say(tool, "1") }
+    for tool in ["brew doctor", BREW_OUTDATED, "npm doctor", NPM_OUTDATED, "pip3 check", PIP_OUTDATED, "dpkg --audit", "pacman -Qtdq", PACNEW, "apt list --upgradable", "pacman -Qu"] { slow.say_timeout(tool) }
+    let missing = mdoctor.probe.Answers.new()
+    for a in [good, slow, missing] {
+        for s in [homebrew(a), node(a), python(a), apt(a), pacman(a), updates(debian(), a), updates(arch(), a)] { assert s.outputs.is_empty() }
+    }
+}
+
 test "containers with Docker missing, stopped and running" {
     let a = mdoctor.probe.Answers.new()
     assert containers(mac(), a).has(.Info, "not installed")

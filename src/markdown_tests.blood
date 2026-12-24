@@ -1,0 +1,116 @@
+namespace mdoctor.markdown
+
+priv const HOME: str = "/home/ada"
+priv const FOLDER: str = "/home/ada/.mdoctor-blood"
+
+priv fn report(sections: Vec<mdoctor.report.Section>, a: mdoctor.probe.Answers) -> str { render(sections, mdoctor.report.score(sections), a, "2026-01-02T03:04:05Z", "host") }
+
+/// The end of a report on one tool that wrote `out` and `err`.
+priv fn output(out: str, err: str) -> str {
+    let s = mdoctor.report.Section.new("homebrew", "Homebrew")
+    s.attach("brew doctor")
+    let a = mdoctor.probe.Answers.new()
+    a.put("brew doctor", mdoctor.probe.Reply { started: true, code: 1, out: out.clone(), err: err.clone() })
+    let text = report([move s], a)
+    let head = "\n## Complete output\n\n### `brew doctor`\n\n"
+    text[(text.find(head) ?? 0) + head.len()..].clone()
+}
+
+test "a report has the score, every step and every finding" {
+    let disk = mdoctor.report.Section.new("disk", "Disk health & free space")
+    disk.info("Root filesystem usage: 84%")
+    disk.warn("Disk is getting full (>= 80%).")
+    disk.advise("Plan to free space.")
+    let node = mdoctor.report.Section.new("node", "Node.js & npm")
+    node.ok("Node.js: v1")
+    node.fail("npm is broken")
+    node.advise("Install npm.")
+    node.advise("Run it.")
+    let text = report([move disk, move node], mdoctor.probe.Answers.new())
+    assert text == "# mdoctor report\n\n- Time: 2026-01-02T03:04:05Z\n- Hostname: host\n- Health score: 88/100 (Good)\n- Warnings: 1\n- Failures: 1\n\n## Next steps\n\n1. Plan to free space.\n2. Install npm.\n3. Run it.\n\n## Findings\n\n### Disk health & free space\n\n- **info** Root filesystem usage: 84%\n- **warn** Disk is getting full (>= 80%).\n\n### Node.js & npm\n\n- **ok** Node.js: v1\n- **fail** npm is broken\n"
+}
+
+test "a report without steps says so" {
+    assert report([], mdoctor.probe.Answers.new()).contains("\n## Next steps\n\nNo immediate actions.\n")
+}
+
+test "names from the machine are shown as they are, not as Markdown" {
+    let s = mdoctor.report.Section.new("m", "M")
+    s.info("  a*b*_c_ `d` [e](f) <g> ~h~ #i \\ é")
+    s.info("one\n# two\tthree\x1b[31m\u{9b}")
+    s.advise("Run 'a && b', not &amp;")
+    let text = report([move s], mdoctor.probe.Answers.new())
+    assert text.contains("\n- **info** a\\*b\\*\\_c\\_ \\`d\\` \\[e](f) \\<g> \\~h\\~ \\#i \\\\ é\n")
+    assert text.contains("\n- **info** one \\# two three\\[31m\n")
+    assert text.contains("\n1. Run 'a && b', not \\&amp;\n")
+}
+
+test "the complete output of a tool is kept, from both streams" {
+    let long = std.text.join(["line $i" for i in 0..12], "\n")
+    assert output(long, "") == "Standard output:\n\n```text\n$long\n```\n"
+    // This is how brew doctor warns.
+    assert output("", "Warning: a\n\tb\n") == "Standard error:\n\n```text\nWarning: a\n\tb\n```\n"
+    assert output("a\n", "b\n") == "Standard output:\n\n```text\na\n```\n\nStandard error:\n\n```text\nb\n```\n"
+    assert output("", "") == "It wrote nothing.\n"
+}
+
+test "tool output can't end its block" {
+    assert output("```\n# not a title\n", "") == "Standard output:\n\n````text\n```\n# not a title\n````\n"
+    assert output("a ````` b", "") == "Standard output:\n\n``````text\na ````` b\n``````\n"
+}
+
+test "tool output can't control the terminal" {
+    assert output("a\x1b[31m\x07\x7f\u{85}\u{9b}b\té\r\nc\rd\n", "") == "Standard output:\n\n```text\na[31mb\té\nc\nd\n```\n"
+}
+
+/// A disk that is full after one more byte.
+priv layer std.sys.Fs.CutOff: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[0..1])?
+        fail std.sys.io_of(std.os.ENOSPC, "")
+    }
+    ..
+}
+
+test "reports are private files, and only the last two are kept" {
+    provide { std.sys.MemFs, std.sys.Fs.OnlyPrivate } {
+        save(HOME, "one")?
+        assert [e.name.clone() for e in std.sys.Fs.list(FOLDER)?] == ["report.md"]
+        save(HOME, "two")?
+        save(HOME, "three")?
+        assert std.sys.Fs.read_text("$FOLDER/report.md")? == "three" && std.sys.Fs.read_text("$FOLDER/report.1.md")? == "two"
+        assert std.sys.Fs.list(FOLDER)?.len() == 2
+    }
+}
+
+test "nothing of a longer report that was cut off is left" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(FOLDER)?
+        std.sys.write_text("$FOLDER/report.md.new", "a longer text")?
+        save(HOME, "one")?
+        assert std.sys.Fs.read_text(file(HOME))? == "one"
+    }
+}
+
+test "a report that doesn't fit on the disk leaves the old ones" {
+    provide { std.sys.MemFs } {
+        save(HOME, "one")?
+        save(HOME, "two")?
+        provide { std.sys.Fs.CutOff } { assert (try save(HOME, "three")) is .Err(_) }
+        assert std.sys.Fs.read_text(file(HOME))? == "two" && std.sys.Fs.read_text(older_file(HOME))? == "one"
+    }
+}
+
+test "a link in place of a report is never written through" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(FOLDER)?
+        std.sys.write_text("/home/ada/thesis", "x")?
+        // The report itself replaces the link. The file it is first written to must not be one.
+        std.sys.Fs.symlink("/home/ada/thesis", file(HOME))?
+        save(HOME, "one")?
+        assert std.sys.Fs.read_text(file(HOME))? == "one"
+        std.sys.Fs.symlink("/home/ada/thesis", "${file(HOME)}.new")?
+        assert (try save(HOME, "two")) is .Err(_)
+        assert std.sys.Fs.read_text(file(HOME))? == "one" && std.sys.Fs.read_text("/home/ada/thesis")? == "x"
+    }
+}

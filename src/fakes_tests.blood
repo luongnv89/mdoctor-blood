@@ -1,4 +1,4 @@
-/// Test helpers: canned answers for reports, and a way to look for a finding.
+/// Test helpers: canned answers for reports, a way to look for a finding, and a disk for private files only.
 namespace mdoctor.probe
 
 /// `out` as the successful answer to `key`.
@@ -24,4 +24,13 @@ pub fn Section.has(s: Section, level: Level, part: str) -> bool {
         if f.level == level && f.text.contains(part) { return true }
     }
     false
+}
+
+/// Refuses to open a file with another mode than 0600, because the files in memory have none.
+pub layer std.sys.Fs.OnlyPrivate: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if mode != 384 { fail std.sys.io_of(std.os.EINVAL, path.display_safe()) }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
 }
