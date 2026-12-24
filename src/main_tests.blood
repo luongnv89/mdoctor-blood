@@ -238,6 +238,18 @@ priv layer std.sys.Fs.Stubborn: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+/// While mdoctor deletes `old` from the Trash, another program puts a link in place of the npm cache's file.
+priv layer std.sys.Fs.Relinked: std.sys.Fs needs { std.sys.Fs } {
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if path == TRASHED {
+            std.sys.Fs.remove(CACHED)?
+            std.sys.Fs.symlink("/home/ada/Documents", CACHED)?
+        }
+        std.sys.Fs.remove_tree(path)?
+    }
+    ..
+}
+
 /// A log that can't be opened.
 priv layer std.sys.Fs.NoLog: std.sys.Fs needs { std.sys.Fs } {
     fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
@@ -319,6 +331,23 @@ test "each failure is shown with its reason and a next step" {
     assert r.status == 1
     assert r.out.contains("  not deleted: ~/.local/share/Trash/files/stuck — Permission denied\n    Next step: Look at the owner and the permissions")
     assert r.out.contains("  not deleted: ~/.local/share/Trash/files/frozen — Read-only file system\n    Next step: The file system is read-only.")
+}
+
+test "a target that became a link during the cleanup is a failure, and the link stays" {
+    provide { Machine, std.sys.Fs.Relinked } {
+        std.sys.Fs.make_dir_all("/home/ada/Documents")?
+        std.sys.write_text("/home/ada/Documents/thesis", "x")?
+        // The modules are cleaned in this order: trash, then dev_caches.
+        let r = cleaned("clean -i --force --yes", "1,7\n", false)?
+        assert r.status == 1 && !r.trash
+        assert std.sys.Fs.lstat(CACHED)?.kind is .Symlink && std.sys.Fs.exists("/home/ada/Documents/thesis")?
+        assert logged(r)? == [
+            "1970-01-01T00:00:00Z dev_caches $CACHED failed: a symbolic link",
+            "1970-01-01T00:00:00Z trash $TRASHED deleted: ",
+        ]
+        assert r.out.contains("  not deleted: ~/.npm/entry — a symbolic link\n    Next step: Look where the link leads.")
+        assert r.out.contains("  dev_caches     0 deleted, 1 failed, 0 skipped\n")
+    }
 }
 
 test "a log that can't be written is reported once and changes nothing else" {
