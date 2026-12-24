@@ -1,0 +1,58 @@
+---
+name: mdoctor-blood
+description: Check the health of a Mac or Linux machine and find disk space to free with mdoctor-blood, the mdoctor written in Blood. Use when the user asks why their machine is slow, what fills their disk or whether their system is healthy, or wants caches cleaned with it. Not for the original Bash mdoctor, which has other modules and options.
+---
+
+# mdoctor-blood
+
+Look first, tell the user what you found, and leave deleting to them.
+
+## Is it this program?
+
+Run `mdoctor version`. It must end with `(Blood)`. If it doesn't, stop: that is the original mdoctor, which cleans other things, such as Docker images and git worktrees.
+
+A program built from source may have another name or path, such as `./mdoctor`. Use that in the commands below.
+
+If there is none, ask the user before you [build it from source](https://github.com/luongnv89/mdoctor-blood#build-from-source). The installer works only when there is a [release](https://github.com/luongnv89/mdoctor-blood/releases).
+
+## Look
+
+These write nothing, and `list` shows which modules this machine has:
+
+```sh
+mdoctor list
+mdoctor check -m storage --json
+mdoctor diagnose
+mdoctor clean --verbose
+mdoctor info
+```
+
+A full check, `mdoctor check --json`, can take minutes. It uses the network, asks the package managers for updates, and saves the score and a report in `~/.mdoctor-blood`. Prefer single modules when the question is narrow.
+
+- `check` and `diagnose` end with status 0 whatever they find, so read their output. Status 1 means that something failed, and 2 that the command line is wrong or this machine doesn't have the module.
+- The output, `report.md` and `cleanup.jsonl` can hold user names, folders and installed packages. Don't put them in an issue, a chat or a commit without asking.
+
+Ask before `mdoctor benchmark`, which writes a 256 MB file, and before `mdoctor update`, which replaces the program.
+
+## Clean
+
+`--force` deletes for good. Nothing goes to the Trash.
+
+1. Run the preview of one module: `mdoctor clean -m caches --verbose`.
+2. Show the user the paths and the total. Name what is slow or impossible to get back: the Trash, iOS backups, Xcode archives, AI models in `~/.cache`, and their own packages in `~/.m2/repository`. [The safety guide](https://github.com/luongnv89/mdoctor-blood/blob/main/docs/safety.md) lists what each module deletes.
+3. To keep something, the user can add its path to `~/.config/mdoctor/cleanup_whitelist`. Run the preview again: it should now list the path, the folder that holds it, or what is in it with "protected by your whitelist". Another reason, such as "is running", tells nothing about the whitelist.
+4. Give the user the command to run in their own terminal, such as `mdoctor clean -m caches --verbose --force`. It shows a new list and asks. Without `--verbose`, that list has only the 10 largest items.
+
+Run it yourself only if the user clearly asks you to, after they saw the preview. You have no terminal to answer in, so it needs `--yes`: `mdoctor clean -m caches --verbose --force --yes`. Before that, tell them that this run makes a new list and deletes it without a question, so it can delete items that were not in the preview. Always give one module with `-m`.
+
+- Never set `MDOCTOR_ASSUME_YES`, and never use `--force` only because a task needs space.
+- Never remove a line from the whitelist, unless the user asks for it.
+- Use `--days` only when the user names the number, and only with `-m`. It replaces the age limit of every module, also that of iOS backups.
+
+Afterwards, report the counts, every failure, and any deleted path that wasn't in the preview. The log `~/.mdoctor-blood/cleanup.jsonl` names them, unless mdoctor said that it could not write it or the run was interrupted. If something is missing, follow [the recovery steps](https://github.com/luongnv89/mdoctor-blood/blob/main/docs/safety.md#if-something-you-need-was-deleted).
+
+## Fix
+
+`mdoctor fix dns` and `mdoctor diagnose` print commands and run none. Many of them need `sudo` or change the system, and `mdoctor fix disk` prints `mdoctor clean --force`. Explain them and let the user run them.
+
+The [guidebook](https://github.com/luongnv89/mdoctor-blood/blob/main/docs/guidebook.md) says which command fits which problem.

@@ -26,6 +26,8 @@ $ mdoctor check -m disk
 
 ## Install
 
+> **There is no release yet**, so the installer and `mdoctor update` can't install anything and say so. Until the first release, [build it from source](#build-from-source).
+
 This installs the latest release as `~/.local/bin/mdoctor`:
 
 ```sh
@@ -81,6 +83,8 @@ You need macOS 15+ on Apple Silicon with the Xcode Command Line Tools, or Linux 
 If you also use the original, give this one another name with `-o`.
 
 ## Use
+
+The [guidebook](docs/guidebook.md) says which command fits which problem.
 
 | Command | What it does |
 |---|---|
@@ -215,15 +219,18 @@ On Linux, crash reports and core dumps in `/var/crash` and `/var/lib/systemd/cor
 
 After you confirm, mdoctor plans again and deletes only what is in both plans. An app you opened in the meantime keeps its cache.
 
-To protect a path, add it to `~/.config/mdoctor/cleanup_whitelist`, one per line. This is the same file the original uses. If a line can't be understood, mdoctor refuses to clean anything.
+To protect a path, add it to `~/.config/mdoctor/cleanup_whitelist`, one per line. This is the same file the original uses. Then look for "protected by your whitelist" in a [preview](docs/safety.md#protect-a-path): a comment behind a path or a typing mistake gives no message, and the path isn't protected. If a line is not a full path, mdoctor refuses to clean anything.
 
 If something can't be deleted, mdoctor shows the reason and what to look at next, and goes on with the rest. A folder that could not be deleted may still have lost part of its contents.
 
-Deleted items don't go to the Trash and can't be restored. Caches are rebuilt when needed, but these are not, so look for them in the preview:
+Deleted items don't go to the Trash and can't be restored. Most caches are made or downloaded again when needed, but these are not, so look for them in the preview:
 
 - iOS device backups older than 90 days
 - Xcode archives older than 30 days
 - old logs and crash reports, and whatever is in the Trash
+- your own packages that `mvn install` put in `~/.m2/repository`
+
+The [safety and recovery guide](docs/safety.md) says what each module deletes, how to protect a path, and what to do when something you need is gone.
 
 ### Cleanup log
 
@@ -250,6 +257,7 @@ A forced run adds one JSON object per line to `~/.mdoctor-blood/cleanup.jsonl`, 
 | `benchmark` | Yes | The same tests and sizes. `/tmp` is refused also when `MDOCTOR_BENCH_DIR` names it, and a failed `dd` is shown as failed, not as a speed |
 | `update` | From the channel `stable` or `main` | Only to the latest release. There is no `--channel`: the `main` branch has no built programs to download |
 | `clean --interactive` | Yes | Yes, with the cleanup modules this version has |
+| Skill for AI agents | Yes, with a script that installs mdoctor | [Yes](skills/mdoctor-blood/SKILL.md), without a script. It leaves deleting to you |
 
 Other differences:
 
@@ -296,6 +304,8 @@ blood check && blood lint   # before you commit
 sh tests/install_test.sh ./mdoctor   # install, update and uninstall, in a temporary folder
 ```
 
-A check never starts a process itself. It lists the commands it needs, they all run in one parallel batch, and the report is made from their answers. That is why the Linux reports can be tested on a Mac. [AGENTS.md](AGENTS.md) shows how to add a check.
+A check never starts a process itself. It lists the commands it needs, they all run in one parallel batch, and the report is made from their answers. That is why the Linux reports can be tested on a Mac. [AGENTS.md](AGENTS.md) shows how to add a check, and [CONTRIBUTING.md](CONTRIBUTING.md) how to set up and open a pull request.
+
+[Changelog](CHANGELOG.md) · [Report a security problem](SECURITY.md)
 
 [MIT license](LICENSE)
