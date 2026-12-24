@@ -14,6 +14,15 @@ priv const TOOLS: [str; 9] = ["git --version", "node -v", "npm -v", "python3 --v
 /// What macOS says when only its placeholder for `java` is there.
 priv const NO_JAVA: str = "Unable to locate a Java Runtime"
 
+/// The commands that macOS has placeholders for until its developer tools are installed.
+priv const DEVELOPER_TOOLS: [str; 3] = ["git --version", "python3 --version", "pip3 --version"]
+
+/// What those placeholders say when the tools were never installed. The "no" before it is not always
+/// written with a capital letter.
+priv const NO_TOOLS: str = "developer tools were found"
+/// And when the folder of the tools is gone.
+priv const NO_TOOLS_FOLDER: str = "invalid active developer path"
+
 pub fn probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
     let cpu: Vec<str> = if h.mac() { [MAC_CPU, MAC_CORES] } else { [CPUINFO, LSCPU, "uname -m", "nproc"] }
     let v = [mdoctor.probe.cmd("whoami", 10)]
@@ -78,7 +87,11 @@ priv fn version(command: str, r: mdoctor.probe.Reply) -> str {
     if !r.started { return "installed (version check did not start)" }
     if r.timed_out { return "installed (version check timed out)" }
     if r.code != 0 {
-        if command == "java -version" && "${r.err}${r.out}".contains(NO_JAVA) { return "placeholder only (no Java runtime installed)" }
+        let said = "${r.err}${r.out}"
+        if command == "java -version" && said.contains(NO_JAVA) { return "placeholder only (no Java runtime installed)" }
+        for t in DEVELOPER_TOOLS {
+            if command == t && (said.contains(NO_TOOLS) || said.contains(NO_TOOLS_FOLDER)) { return "placeholder only (no developer tools installed)" }
+        }
         return "installed (version check failed, exit ${r.code})"
     }
     // Java writes its version to stderr, below a line for each variable with options that it found.

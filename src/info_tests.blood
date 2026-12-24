@@ -82,6 +82,23 @@ test "the java placeholder of macOS is not called installed" {
     assert only("code --version", mdoctor.probe.Reply { started: true, code: 1, err: said }) == "code: installed (version check failed, exit 1)"
 }
 
+test "the developer tool placeholders of macOS are not called installed" {
+    let never = "xcode-select: note: No developer tools were found, requesting install.\nIf developer tools are located at a non-default location on disk, use `sudo xcode-select --switch path/to/Xcode.app` to specify the Xcode that you wish to use for command line developer tools, and cancel the installation dialog.\n"
+    let older = "xcode-select: note: no developer tools were found at '/Applications/Xcode.app', requesting install.\n"
+    let gone = "xcrun: error: invalid active developer path (/Library/Developer/CommandLineTools), missing xcrun at: /Library/Developer/CommandLineTools/usr/bin/xcrun\n"
+    for said in [never, older, gone] {
+        for (command, name) in [("git --version", "git"), ("python3 --version", "python3"), ("pip3 --version", "pip3")] {
+            assert only(command, mdoctor.probe.Reply { started: true, code: 1, err: said.clone() }) == "$name: placeholder only (no developer tools installed)"
+        }
+        // Another tool that fails with the same words is installed.
+        for (command, name) in [("brew --version", "brew"), ("java -version", "java")] {
+            assert only(command, mdoctor.probe.Reply { started: true, code: 1, err: said.clone() }) == "$name: installed (version check failed, exit 1)"
+        }
+    }
+    // So is Git when it fails for another reason.
+    assert only("git --version", mdoctor.probe.Reply { started: true, code: 1, err: "xcrun: error: unable to load libxcrun\n" }) == "git: installed (version check failed, exit 1)"
+}
+
 test "every fact and tool is asked for" {
     for h in [mac(), debian()] {
         let asked = [p.key() for p in probes(h)]
