@@ -1,0 +1,61 @@
+namespace mdoctor.update
+
+priv fn v(s: str) -> Version { version(s) ?? Version { major: 0, minor: 0, patch: 0 } }
+
+priv const HASH: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+test "a version is three whole numbers" {
+    assert version("1.20.3") == .Some(Version { major: 1, minor: 20, patch: 3 })
+    for s in ["", "1", "1.2", "1.2.3.4", "1.2.", "1..3", "v1.2.3", "1.2.3-rc.1", "1.2.+3", "1.2. 3", "1.2.x", "1.2.é", "1.2.99999999999999999999"] {
+        assert version(s) is .None
+    }
+}
+
+test "this program can compare its own version" {
+    assert installed()?.text() == mdoctor.VERSION
+}
+
+test "only a newer release is worth installing" {
+    assert nothing_newer(v("0.9.0"), v("0.10.0")) is .None
+    assert nothing_newer(v("0.9.9"), v("1.0.0")) is .None
+    assert nothing_newer(v("1.2.3"), v("1.2.4")) is .None
+    assert nothing_newer(v("1.2.3"), v("1.2.3")) == .Some("mdoctor 1.2.3 is up to date.")
+    assert nothing_newer(v("0.10.0"), v("0.9.0")) == .Some("mdoctor 0.10.0 is newer than the latest release, 0.9.0.")
+}
+
+priv fn refusal(url: str) -> str {
+    match try from_address(url) {
+        .Ok(_) => "",
+        .Err(p) => p.why.clone(),
+    }
+}
+
+test "the latest release is read from the address GitHub leads to" {
+    assert from_address("$REPO/releases/tag/v1.2.3")? == v("1.2.3")
+    assert refusal("$REPO/releases") == "there is no release yet"
+    assert refusal("") == "there is no release yet"
+    for tag in ["1.2.3", "v1.2", "v1.2.3-rc.1", "v1.2.3/../../x", "nightly"] {
+        assert refusal("$REPO/releases/tag/$tag").contains("called '$tag'")
+    }
+}
+
+test "each supported machine has a release file, others have none" {
+    assert asset(.MacOs, .Some(.Aarch64)) == .Some("mdoctor-macos-arm64")
+    assert asset(.Linux, .Some(.X86_64)) == .Some("mdoctor-linux-x86_64")
+    assert asset(.Linux, .Some(.Aarch64)) == .Some("mdoctor-linux-arm64")
+    assert asset(.MacOs, .Some(.X86_64)) is .None
+    assert asset(.Linux, .None) is .None
+}
+
+test "a checksum counts only when it is whole, for this file and there once" {
+    let f = "mdoctor-linux-arm64"
+    assert checksum("$HASH  mdoctor-macos-arm64\n$HASH  $f\n", f) == .Some(HASH)
+    assert checksum("$HASH *$f\n", f) == .Some(HASH)
+    assert checksum("", f) is .None
+    assert checksum("$HASH  $f.old\n", f) is .None
+    assert checksum("$HASH  $f\n$HASH  $f\n", f) is .None
+    assert checksum("${HASH[1..]}  $f\n", f) is .None
+    assert checksum("${HASH}0  $f\n", f) is .None
+    assert checksum("${HASH[1..]}g  $f\n", f) is .None
+    assert checksum("${HASH[1..]}F  $f\n", f) is .None
+}

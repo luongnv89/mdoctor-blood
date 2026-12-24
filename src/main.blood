@@ -13,12 +13,13 @@ pub struct Args {
     pub yes: bool
     pub verbose: bool
     pub no_color: bool
+    pub check: bool
     pub days: Option<u64>
 }
 
 /// Reads the command line. `.Err` is a message for the user.
 pub fn parse(argv: Vec<str>) -> Result<Args, str> {
-    let a = Args { command: "", operand: "", module: "", json: false, force: false, yes: false, verbose: false, no_color: false, days: .None }
+    let a = Args { command: "", operand: "", module: "", json: false, force: false, yes: false, verbose: false, no_color: false, check: false, days: .None }
     let i: u64 = 0
     let dry = false
     while i < argv.len() {
@@ -31,6 +32,7 @@ pub fn parse(argv: Vec<str>) -> Result<Args, str> {
             "--yes" | "-y" => a.yes = true,
             "--verbose" => a.verbose = true,
             "--no-color" => a.no_color = true,
+            "--check" => a.check = true,
             "--help" | "-h" => a.command = "help",
             "--version" | "-v" => a.command = "version",
             "-m" | "--module" | "--days" => {
@@ -45,6 +47,7 @@ pub fn parse(argv: Vec<str>) -> Result<Args, str> {
                 }
             },
             _ => {
+                if w == "--channel" || w.starts_with("--channel=") { return .Err("there is no --channel here: 'mdoctor update' always installs the latest release") }
                 if w.starts_with("-") { return .Err("unknown option: $w") }
                 if a.command.is_empty() { a.command = w } else if a.operand.is_empty() { a.operand = w } else { return .Err("unexpected argument: $w") }
             },
@@ -53,6 +56,7 @@ pub fn parse(argv: Vec<str>) -> Result<Args, str> {
     if dry && a.force { return .Err("use either --dry-run or --force, not both") }
     if a.command.is_empty() { a.command = "help" }
     if a.command != "clean" && (a.force || a.yes || a.days is .Some(_)) { return .Err("--force, --yes and --days belong to 'mdoctor clean'") }
+    if a.command != "update" && a.check { return .Err("--check belongs to 'mdoctor update'") }
     if a.command != "check" && a.json { return .Err("--json belongs to 'mdoctor check'") }
     if a.command != "check" && a.command != "clean" && !a.module.is_empty() { return .Err("--module belongs to 'mdoctor check' and 'mdoctor clean'") }
     if a.command != "fix" && a.command != "history" && !a.operand.is_empty() { return .Err("unexpected argument: ${a.operand}") }
@@ -100,6 +104,7 @@ priv fn run(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std
         "fix" => fix(a, h, mods)?,
         "diagnose" => diagnose(h, p)?,
         "benchmark" => benchmark(h, p)?,
+        "update" => update(a)?,
         "info" => info(h, p)?,
         "list" => {
             say(mdoctor.view.modules(mods))?
@@ -210,6 +215,40 @@ priv fn benchmark(h: mdoctor.host.Host, p: mdoctor.view.Paint) -> u8 needs { std
     try { if mdoctor.benchmark.run(place, target, p, signals)? { 0 } else { 1 } } catch {
         mdoctor.probe.Interrupted { signal } => {
             std.sys.Stdio.eprintln("mdoctor: interrupted")
+            interrupted(signal)
+        },
+        e => fail e,
+    }
+}
+
+/// Installs the latest release when it is newer than this program, or only says so with `--check`.
+priv fn update(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo } fails { std.sys.IoError } {
+    try {
+        let latest = mdoctor.update.latest()?
+        let here = mdoctor.update.installed()?
+        if mdoctor.update.nothing_newer(here, latest) is .Some(text) {
+            say("$text\n")?
+            return 0
+        }
+        if a.check {
+            say("mdoctor ${latest.text()} is available. This is $VERSION. Run 'mdoctor update' to install it.\n")?
+            return 0
+        }
+        progress("Downloading mdoctor ${latest.text()}…")
+        // As in a benchmark: mdoctor must live long enough to remove what it downloaded.
+        std.sys.Process.ignore_sigpipe()
+        let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+        defer std.sys.Signals.close(move signals)?
+        let path = mdoctor.update.install(latest, signals)?
+        say("Updated $path from mdoctor $VERSION to ${latest.text()}.\n")?
+        0
+    } catch {
+        mdoctor.update.Problem { why } => {
+            std.sys.Stdio.eprintln("mdoctor: ${mdoctor.view.plain(why)}")
+            1
+        },
+        mdoctor.probe.Interrupted { signal } => {
+            std.sys.Stdio.eprintln("mdoctor: interrupted. The installed program was not changed.")
             interrupted(signal)
         },
         e => fail e,
