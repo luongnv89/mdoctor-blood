@@ -461,13 +461,46 @@ pub fn info(p: Paint, hostname: str, sections: Vec<mdoctor.report.Section>, tool
     out
 }
 
-/// The newest `n` scores, oldest first, and how they moved.
+/// A narrower terminal gets no meters in the history: they would push the rating out of its column.
+priv const METERS_FROM: u64 = 110
+
+/// The newest `n` runs, oldest first. In a pipe each is one record of six fields separated by tabs;
+/// what else there is to say is up to the caller, so that nothing but records goes there.
 pub fn history(p: Paint, all: Vec<mdoctor.history.Entry>, n: u64) -> str {
-    if !p.styled || all.is_empty() { return line(p, p.own(mdoctor.history.show(all, n).trim_end())) }
-    let shown = all.slice(all.len() - std.num.min(n, all.len()), all.len())
-    let rows: Vec<Vec<mdoctor.layout.Cell>> = [[words(plain(e.timestamp)), tinted(grade(e.score), "${e.score}"), tinted(grade(e.score), meter(p, e.score)), words("${e.warnings} warn, ${e.failures} fail")] for e in shown]
-    let trend = "Trend: ${mdoctor.history.trend(shown[0].score, shown[shown.len() - 1].score)}"
-    boxed(p, "Score history (last ${shown.len()} of ${all.len()})", ["Time", "Score", "", "Findings"], rows, [words(trend)])
+    let from = all.len() - std.num.min(n, all.len())
+    if !p.styled {
+        let out = ""
+        for i in from..all.len() {
+            let e = all[i].clone()
+            out.push("${plain(e.timestamp)}\t${e.score}\t${mdoctor.history.since_previous(all, i).0}\t${p.own(plain(e.rating))}\t${e.warnings}\t${e.failures}\n")
+        }
+        return out
+    }
+    if all.is_empty() { return line(p, mdoctor.history.NONE) }
+    let wide = p.width >= METERS_FROM
+    let rows: Vec<Vec<mdoctor.layout.Cell>> = []
+    for i in from..all.len() {
+        let e = all[i].clone()
+        let row: Vec<mdoctor.layout.Cell> = [words(plain(e.timestamp)), tinted(grade(e.score), "${e.score}")]
+        if wide { row.push(tinted(grade(e.score), meter(p, e.score))) }
+        row.push(moved(mdoctor.history.since_previous(all, i)))
+        row.push(words("${e.warnings} warn, ${e.failures} fail"))
+        row.push(tinted(grade(e.score), p.own(plain(e.rating))))
+        rows.push(row)
+    }
+    let head: Vec<str> = if wide { ["Time", "Score", "", "Change", "Findings", "Rating"] } else { ["Time", "Score", "Change", "Findings", "Rating"] }
+    let notes: Vec<mdoctor.layout.Cell> = []
+    // One run has no trend: "same" would contradict its change.
+    if from + 1 < all.len() { notes.push(words("Trend over these ${all.len() - from} runs: ${moved(mdoctor.history.change(all[from].score, all[all.len() - 1].score)).text}")) }
+    if mdoctor.history.dropped(all) is .Some(drop) { notes.push(tinted(.Yellow, drop)) }
+    boxed(p, "Score history (last ${all.len() - from} of ${all.len()})", head, rows, notes)
+}
+
+/// A change of the score, in words.
+priv fn moved(change: (str, u64)) -> mdoctor.layout.Cell {
+    let (way, points) = change
+    let tone: mdoctor.layout.Tone = if way == "up" { .Green } else if way == "down" { .Red } else { .Dim }
+    tinted(tone, if points > 0 { "$way $points" } else { way.clone() })
 }
 
 /// The color of a risk.

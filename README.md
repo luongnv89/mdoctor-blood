@@ -94,7 +94,8 @@ If you also use the original, give this one another name with `-o`.
 | `mdoctor diagnose` | Finds out why a machine is slow: CPU, memory, swap, disk, zombies, open files and connections. Prints remedies, critical ones first. Never runs them. |
 | `mdoctor benchmark` | Measures disk write and read, DNS lookup, HTTPS fetch and gzip speed. Writes a 256 MB file and removes it. |
 | `mdoctor update` | Installs the latest release after verifying it. `--check` only says whether there is a newer one. |
-| `mdoctor info`, `list`, `history` | System overview, all modules, past scores. |
+| `mdoctor info`, `list` | System overview, all modules. |
+| `mdoctor history` | Shows the last 10 scores, `mdoctor history 30` the last 30: how each differs from the run before, its rating, and whether the newest one dropped. |
 | `mdoctor help` | Shows the commands with their options, and the risk of each cleanup module and fix target. |
 | `mdoctor help clean` | Shows the help for one command, like `mdoctor clean --help`. |
 
@@ -113,7 +114,15 @@ A full check pings 1.1.1.1 and github.com, looks up google.com, and asks your pa
 
 On a terminal, `check`, `clean`, `list`, `history`, `info`, `fix`, `diagnose` and `benchmark` draw boxes, tables and meters that fit its width. Below 30 columns there are no frames. The commands that `fix` prints are never framed or wrapped, so you can copy them.
 
-In a pipe or a file the output is plain text: no boxes, no colors unless `FORCE_COLOR` is on, and the same lines whatever the width. `list` is then separated by tabs. `--json` is never styled.
+In a pipe or a file the output is plain text: no boxes, no colors unless `FORCE_COLOR` is on, and the same lines whatever the width. `list` and `history` are then separated by tabs. `--json` is never styled.
+
+`history` writes one line per run, the oldest first: time, score, `up`, `down`, `same` or `-`, rating, warnings and failures. `-` is only for the oldest run that was kept. A drop of the newest score, or that there is no history yet, is reported on stderr:
+
+```console
+$ mdoctor history 2 2> /dev/null | cut -f 2,3
+81	up
+74	down
+```
 
 ### Environment variables
 
@@ -218,6 +227,7 @@ Other differences:
 - **Exit status 2 for a wrong command line.** The original mostly uses 1.
 - **An answer from a pipe doesn't count.** `echo y | mdoctor clean --force` is refused with status 1. Use `--yes` or `MDOCTOR_ASSUME_YES=true`.
 - **An unclear `MDOCTOR_ASSUME_YES` stops the run.** The original warns and asks.
+- **`history 2` compares its first line too.** The original writes `-` there, also when there was an earlier run.
 - **`FORCE_COLOR` draws no boxes in a pipe.** The original draws them there too. This version only adds colors to the plain text.
 - **Scores can differ.** The formula is the same, but a large folder counts once instead of once more for each large folder inside it.
 - **Less is collected.** Public IP address and Wi-Fi signal are not looked up, and no `sudo` is used.

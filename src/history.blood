@@ -13,6 +13,9 @@ pub struct Entry {
 /// How many checks are kept.
 pub const KEEP: u64 = 100
 
+/// What to say when there are none.
+pub const NONE: str = "No history yet. Run 'mdoctor check' first."
+
 /// This program's own file. The original mdoctor's history is left alone.
 pub fn file(home: str) -> str { "$home/.mdoctor-blood/history.jsonl" }
 
@@ -27,9 +30,16 @@ pub fn parse(text: str) -> Vec<Entry> {
 
 pub fn load(home: str) -> Vec<Entry> needs { std.sys.Fs } { parse(std.sys.Fs.read_text(file(home)) ?? "") }
 
-/// Adds `e` and keeps the newest `KEEP`.
+/// Adds `e` and keeps the newest `KEEP`. Only a missing file counts as an empty history: one that
+/// can't be read is left as it is.
 pub fn save(home: str, e: Entry) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let all = load(home)
+    let kept = if std.sys.Fs.exists(file(home))? {
+        try { std.sys.Fs.read_text(file(home))? } catch {
+            std.Malformed { .. } => fail std.sys.io_of(std.os.EINVAL, file(home)),
+            _ => ?,
+        }
+    } else { "" }
+    let all = parse(kept)
     all.push(e.clone())
     if all.len() > KEEP { all.drop_front(all.len() - KEEP) }
     let out = ""
@@ -41,22 +51,18 @@ pub fn save(home: str, e: Entry) needs { std.sys.Fs } fails { std.sys.IoError } 
     std.sys.Fs.write_atomic(file(home), out)?
 }
 
-/// The newest `n` entries as a table, and how the score moved over them.
-pub fn show(all: Vec<Entry>, n: u64) -> str {
-    if all.is_empty() { return "No history yet. Run 'mdoctor check' first.\n" }
-    let from = if all.len() > n { all.len() - n } else { 0 }
-    let out = "Score history (last ${all.len() - from} of ${all.len()})\n\n"
-    for i in from..all.len() {
-        let e = all[i].clone()
-        // A damaged file can hold a score above 100.
-        let filled = std.num.min(e.score / 5, 20)
-        let score = ""
-        std.text.push_u64_pad_start(mut score, e.score, 3, std.text.Char(' '))
-        out.push("  ${e.timestamp}  $score  ${std.text.repeat("█", filled)}${std.text.repeat("·", 20 - filled)}  ${e.warnings} warn, ${e.failures} fail\n")
-    }
-    out.push("\n  Trend: ${trend(all[from].score, all[all.len() - 1].score)}\n")
-    out
-}
+/// Which way the score moved between two runs, and by how many points.
+pub fn change(before: u64, now: u64) -> (str, u64) { if now > before { ("up", now - before) } else if now < before { ("down", before - now) } else { ("same", 0) } }
 
-/// How the score moved.
-pub fn trend(first: u64, last: u64) -> str { if last > first { "up ${last - first}" } else if last < first { "down ${first - last}" } else { "unchanged" } }
+/// How the score of `all[i]` compares with the run before it, also when that one isn't shown. The
+/// oldest run has nothing to compare with: "-".
+pub fn since_previous(all: Vec<Entry>, i: u64) -> (str, u64) { if i == 0 { ("-", 0) } else { change(all[i - 1].score, all[i].score) } }
+
+/// What to say when the newest score is lower than the one before it.
+pub fn dropped(all: Vec<Entry>) -> Option<str> {
+    if all.is_empty() { return .None }
+    let last = all.len() - 1
+    let (way, points) = since_previous(all, last)
+    if way != "down" { return .None }
+    .Some("Score dropped from ${all[last - 1].score} to ${all[last].score} (down $points ${if points == 1 { "point" } else { "points" }}) since last run.")
+}
