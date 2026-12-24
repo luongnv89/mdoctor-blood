@@ -1,0 +1,250 @@
+/// Every number here is made up. The limits come from the original's `lib/constants.sh`.
+namespace mdoctor.checks
+
+priv const CPU_LINUX: str = "ps -eo pid,%cpu,comm --sort=-%cpu"
+priv const CPU_MAC: str = "ps -arcwwxo pid,%cpu,comm"
+priv const QUIET: str = "  PID  PPID STAT COMM\n    1     0 Ss   init\n"
+priv const STAT_BEFORE: str = "cpu  1000 0 100 8000 100 0 0 0 0 0\ncpu0 1 1 1 1 1 1 1 1 1 1\n"
+
+/// `/proc/stat` 1000 ticks after `STAT_BEFORE`, `wait` of them spent waiting for the disk.
+priv fn stat_after(wait: u64) -> str { "cpu  1000 0 100 ${9000 - wait} ${100 + wait} 0 0 0 0 0\n" }
+
+/// `/proc/meminfo` with these shares available and used.
+priv fn meminfo(available: u64, swap: u64) -> str { "MemTotal: 100000 kB\nMemAvailable: ${available * 1000} kB\nSwapTotal: 100000 kB\nSwapFree: ${100_000 - swap * 1000} kB\n" }
+
+priv fn df_row(used: u64) -> str { "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1000 500 500 $used% /\n" }
+
+priv fn healthy_linux() -> mdoctor.probe.Answers {
+    let a = mdoctor.probe.Answers.new()
+    a.say("cat /proc/loadavg", "0.50 0.40 0.30 1/200 999")
+    a.say("nproc", "4")
+    a.say(CPU_LINUX, "  PID %CPU COMMAND\n    7  3.0 editor\n")
+    a.say(PS_ZOMBIES, QUIET)
+    a.say("cat /proc/meminfo", meminfo(50, 0))
+    a.say("df -Pk /", df_row(40))
+    a.say("cat /proc/sys/fs/file-nr", "100\t0\t1000\n")
+    a.say("ss -tun", "Netid State Recv-Q\ntcp ESTAB 0\ntcp TIME-WAIT 0\n")
+    for d in ["/tmp", "/var/log", "/var/tmp"] { a.say("du -sk $d", "10\t$d\n") }
+    a
+}
+
+priv fn healthy_mac() -> mdoctor.probe.Answers {
+    let a = mdoctor.probe.Answers.new()
+    a.say("sysctl -n vm.loadavg", "{ 0.50 0.40 0.30 }")
+    a.say("sysctl -n hw.logicalcpu", "4")
+    a.say(CPU_MAC, "  PID  %CPU COMM\n    7   3.0 Some App\n")
+    a.say(PS_ZOMBIES, QUIET)
+    a.say("sysctl -n hw.memsize", "16384000")
+    a.say("sysctl -n hw.pagesize", "16384")
+    a.say("vm_stat", "Pages active: 200.\nPages inactive: 700.\nPages wired down: 100.\n")
+    a.say("sysctl -n kern.memorystatus_vm_pressure_level", "1")
+    a.say("sysctl -n vm.swapusage", "total = 1000.00M  used = 100.00M  free = 900.00M  (encrypted)")
+    a.say("df -Pk /System/Volumes/Data", df_row(40))
+    a.say("sysctl -n kern.num_files", "100")
+    a.say("sysctl -n kern.maxfiles", "1000")
+    a.say("netstat -an", "tcp4 0 0 a b ESTABLISHED\ntcp4 0 0 a b LISTEN\n")
+    for d in ["/private/tmp", "/var/log", "/var/tmp"] { a.say("du -sk $d", "10\t$d\n") }
+    a
+}
+
+priv fn linux(a: mdoctor.probe.Answers, wait: u64) -> Diagnosis { diagnose(debian(), a, STAT_BEFORE, stat_after(wait)) }
+
+/// Whether a finding in any section has `level` and contains `part`.
+priv fn found(d: Diagnosis, level: mdoctor.report.Level, part: str) -> bool {
+    for s in d.sections {
+        if s.has(level, part) { return true }
+    }
+    false
+}
+
+/// `part` was found at the level that a severity stands for: 0 is fine, 1 a warning, 2 critical.
+/// A warning or a critical finding is the only one and comes with one remedy of the same severity.
+priv fn severity(d: Diagnosis, want: u64, part: str) -> bool {
+    match want {
+        0 => found(d, .Ok, part) && d.warnings.is_empty() && d.critical.is_empty(),
+        1 => found(d, .Warn, part) && d.warnings.len() == 1 && d.critical.is_empty(),
+        _ => found(d, .Fail, part) && d.warnings.is_empty() && d.critical.len() == 1,
+    }
+}
+
+test "a healthy Linux machine: every signal is reported and none is a problem" {
+    let d = linux(healthy_linux(), 0)
+    for part in ["Load average", "No process uses", "in the kernel", "Memory: 50%", "Memory pressure: 50%", "Swap: 0%", "I/O wait: 0%", "Root disk: 40%", "No swap thrashing", "No zombie", "File descriptors: 100 of 1000 used (10%)", "connections: 1 established", "No contention"] {
+        assert found(d, .Ok, part)
+    }
+    assert d.critical.is_empty() && d.warnings.is_empty() && d.unavailable.is_empty()
+}
+
+test "a healthy Mac: what macOS does not report is unavailable, not healthy" {
+    let d = diagnose(mac(), healthy_mac(), "", "")
+    // Active and wired pages only: 300 of 1000.
+    for part in ["Load average", "No process uses", "Memory: 30%", "Memory pressure: normal", "Root disk: 40%", "No swap thrashing", "No zombie", "File descriptors: 100 of 1000", "connections: 1 established"] {
+        assert found(d, .Ok, part)
+    }
+    assert found(d, .Info, "Swap: 10% used")
+    assert d.critical.is_empty() && d.warnings.is_empty()
+    assert d.unavailable == ["CPU time in the kernel", "Disk I/O wait", "CPU and disk together"]
+    assert found(d, .Info, "Disk I/O wait: unavailable (macOS does not report it")
+}
+
+test "without answers nothing is healthy and nothing is a problem" {
+    for h in [mac(), debian()] {
+        let d = diagnose(h, mdoctor.probe.Answers.new(), "", "")
+        for s in d.sections { assert s.count(.Ok) == 0 && s.count(.Warn) == 0 && s.count(.Fail) == 0 }
+        assert d.critical.is_empty() && d.warnings.is_empty()
+        for signal in ["Load average", "Top CPU processes", "CPU time in the kernel", "Memory", "Memory pressure", "Swap", "Disk I/O wait", "Root disk", "Size of /var/log", "Swap thrashing", "Zombie processes", "File descriptors", "Open connections", "CPU and disk together"] {
+            assert d.unavailable.contains(signal)
+        }
+    }
+}
+
+test "limits of load, processes and the kernel" {
+    for c in [("4.00", 0u64), ("4.01", 1u64), ("8.00", 1u64), ("8.01", 2u64)] {
+        let a = healthy_linux()
+        a.say("cat /proc/loadavg", "${c.0} 0 0 1/2 3")
+        assert severity(linux(a, 0), c.1, "Load average: ${c.0} on 4 cores")
+    }
+    for c in [("80.9", 1u64), ("81.0", 2u64), ("51.0", 1u64)] {
+        let a = healthy_linux()
+        a.say(CPU_LINUX, "  PID %CPU COMMAND\n    7 ${c.0} web server\n")
+        assert severity(linux(a, 0), c.1, "PID 7: ${c.0}% — web server")
+    }
+    let calm = healthy_linux()
+    calm.say(CPU_LINUX, "  PID %CPU COMMAND\n    7 50.9 editor\n")
+    assert severity(linux(calm, 0), 0, "No process uses")
+    for c in [(40u64, 0u64), (41u64, 1u64)] {
+        let stat = "cpu  0 0 ${c.0} ${100 - c.0} 0 0 0 0 0 0\n"
+        assert severity(diagnose(debian(), healthy_linux(), "cpu  0 0 0 0 0 0 0 0 0 0\n", stat), c.1, "in the kernel since boot: ${c.0}%")
+    }
+}
+
+test "limits of swap, the disk, open files and connections" {
+    for c in [(85u64, 0u64), (86u64, 1u64), (95u64, 1u64), (96u64, 2u64)] {
+        let a = healthy_linux()
+        a.say("df -Pk /", df_row(c.0))
+        assert severity(linux(a, 0), c.1, "Root disk: ${c.0}%")
+    }
+    for c in [(50u64, 0u64), (51u64, 1u64), (80u64, 1u64), (81u64, 2u64), (120u64, 2u64)] {
+        let a = healthy_linux()
+        a.say("cat /proc/sys/fs/file-nr", "${c.0}\t0\t100\n")
+        assert severity(linux(a, 0), c.1, "File descriptors: ${c.0} of 100")
+    }
+    // Swap use above 30% is a warning about thrashing too, so look at one finding.
+    for c in [(50u64, mdoctor.report.Level.Ok), (51u64, mdoctor.report.Level.Warn), (80u64, mdoctor.report.Level.Warn), (81u64, mdoctor.report.Level.Fail)] {
+        let a = healthy_linux()
+        a.say("cat /proc/meminfo", meminfo(50, c.0))
+        assert found(linux(a, 0), c.1, "Swap: ${c.0}% used of")
+    }
+    for c in [(1000u64, 0u64), (1001u64, 1u64), (5000u64, 1u64), (5001u64, 2u64)] {
+        let rows = ""
+        for _ in 0..c.0 { rows.push("tcp ESTAB 0 0\n") }
+        let a = healthy_linux()
+        a.say("ss -tun", rows)
+        assert severity(linux(a, 0), c.1, "connections: ${c.0} established")
+    }
+    for c in [(15u64, 0u64), (16u64, 1u64), (30u64, 1u64), (31u64, 2u64)] {
+        assert severity(linux(healthy_linux(), c.0 * 10), c.1, "I/O wait: ${c.0}%")
+    }
+}
+
+test "limits of memory" {
+    for c in [(15u64, mdoctor.report.Level.Ok), (14u64, mdoctor.report.Level.Warn), (5u64, mdoctor.report.Level.Warn), (4u64, mdoctor.report.Level.Fail)] {
+        let a = healthy_linux()
+        a.say("cat /proc/meminfo", meminfo(c.0, 0))
+        let d = linux(a, 0)
+        assert found(d, c.1, "Memory: ${100 - c.0}% used")
+        assert found(d, c.1, "Memory pressure: ${c.0}% available")
+    }
+    for c in [("2", 1u64, "elevated"), ("4", 2u64, "critical")] {
+        let a = healthy_mac()
+        a.say("sysctl -n kern.memorystatus_vm_pressure_level", c.0)
+        assert severity(diagnose(mac(), a, "", ""), c.1, "Memory pressure: ${c.2}")
+    }
+}
+
+test "swap thrashing on Linux needs swap and I/O wait together" {
+    // Swap, I/O wait, severity
+    for c in [(51u64, 11u64, 2u64), (51u64, 10u64, 1u64), (50u64, 11u64, 1u64), (31u64, 0u64, 1u64), (30u64, 20u64, 0u64), (21u64, 21u64, 1u64), (20u64, 21u64, 0u64)] {
+        let a = healthy_linux()
+        a.say("cat /proc/meminfo", meminfo(50, c.0))
+        let s = linux(a, c.1 * 10).sections[3].clone()
+        assert s.title == "Swap thrashing"
+        assert s.count(.Ok) == (if c.2 == 0 { 1 } else { 0 }) && s.count(.Warn) == (if c.2 == 1 { 1 } else { 0 }) && s.count(.Fail) == (if c.2 == 2 { 1 } else { 0 })
+    }
+    // Without I/O wait, much swap is still a warning; less can't be judged.
+    let a = healthy_linux()
+    a.say("cat /proc/meminfo", meminfo(50, 31))
+    assert found(diagnose(debian(), a, "", ""), .Warn, "Swap thrashing is possible")
+    a.say("cat /proc/meminfo", meminfo(50, 30))
+    assert diagnose(debian(), a, "", "").unavailable.contains("Swap thrashing")
+}
+
+test "swap thrashing on a Mac needs swap and memory pressure together" {
+    // Used swap in percent, pressure level, findings
+    for c in [("510,00", "4", mdoctor.report.Level.Fail), ("500.00", "4", mdoctor.report.Level.Warn), ("210.00", "4", mdoctor.report.Level.Warn), ("200.00", "4", mdoctor.report.Level.Ok), ("310.00", "1", mdoctor.report.Level.Warn), ("300.00", "2", mdoctor.report.Level.Ok)] {
+        let a = healthy_mac()
+        a.say("sysctl -n vm.swapusage", "total = 1000.00M  used = ${c.0}M  free = 1.00M")
+        a.say("sysctl -n kern.memorystatus_vm_pressure_level", c.1)
+        assert diagnose(mac(), a, "", "").sections[3].count(c.2) == 1
+    }
+}
+
+test "a load above the cores with I/O wait is a disk problem" {
+    for c in [("4.01", 16u64, true), ("4.00", 16u64, false), ("4.01", 15u64, false)] {
+        let a = healthy_linux()
+        a.say("cat /proc/loadavg", "${c.0} 0 0 1/2 3")
+        assert found(linux(a, c.1 * 10), .Fail, "above the number of cores") == c.2
+    }
+}
+
+test "I/O wait counters that stand still or go backwards are no answer" {
+    assert iowait(STAT_BEFORE, STAT_BEFORE) is .None
+    assert iowait(STAT_BEFORE, "cpu  2000 0 100 9000 99 0 0 0 0 0\n") is .None
+    assert iowait(STAT_BEFORE, "cpu  1000 0 100 junk 100 0 0 0\n") is .None
+    assert iowait(STAT_BEFORE, stat_after(250)) == .Some(25)
+}
+
+test "zombies name their parents, and large folders their size" {
+    let a = healthy_linux()
+    a.say(PS_ZOMBIES, "  PID  PPID STAT COMM\n   77    12 Z    dead\n   78    12 Z    dead\n")
+    a.say("du -sk /tmp", "1048576\t/tmp\n")
+    a.say_code("du -sk /var/log", 1, "2097152\t/var/log\n")
+    a.say_timeout("du -sk /var/tmp")
+    let d = linux(a, 0)
+    assert severity(d, 1, "Zombie processes: 2")
+    assert d.warnings[0].ends_with("PID 12")
+    assert !found(d, .Info, "folder: /tmp")
+    assert found(d, .Info, "/var/log, at least 2.00 GB")
+    assert d.unavailable == ["Size of /var/tmp"]
+}
+
+test "diagnose only runs commands that read" {
+    let readers: Vec<str> = ["ps", "cat", "nproc", "df", "du", "ss", "sysctl", "vm_stat", "netstat"]
+    for h in [mac(), debian(), arch()] {
+        let all = diagnose_probes(h)
+        all.append_move(diagnose_folder_probes(h))
+        for p in all {
+            assert readers.contains(p.argv[0])
+            assert p.argv[0] != "sysctl" || (p.argv.len() == 3 && p.argv[1] == "-n" && !p.argv[2].contains("="))
+            assert p.secs > 0
+        }
+    }
+}
+
+test "the diagnosis lists critical remedies before warnings" {
+    let a = healthy_linux()
+    a.say("cat /proc/loadavg", "4.50 0 0 1/2 3")
+    a.say("df -Pk /", df_row(99))
+    let text = mdoctor.view.diagnosis(mdoctor.view.Paint { on: false }, linux(a, 0))
+    assert text.contains("  1. [critical] The root disk is almost full.")
+    assert text.contains("  2. [warning] System load is high.")
+    assert !text.contains("No bottlenecks") && !text.contains("Not checked")
+}
+
+test "the diagnosis of a healthy machine says so, and what it could not check" {
+    let p = mdoctor.view.Paint { on: false }
+    assert mdoctor.view.diagnosis(p, linux(healthy_linux(), 0)) == "\n== Diagnosis ==\nNo bottlenecks detected.\n"
+    let text = mdoctor.view.diagnosis(p, diagnose(mac(), healthy_mac(), "", ""))
+    assert text.contains("No bottlenecks detected in what could be measured.")
+    assert text.contains("Not checked: CPU time in the kernel, Disk I/O wait, CPU and disk together.")
+}
