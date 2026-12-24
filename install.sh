@@ -114,7 +114,7 @@ main() {
     # Inside the install folder, so that the last step is a rename and never half a program.
     { mkdir -p "$dir" && tmp=$(mktemp -d "${dir%/}/.mdoctor-install.XXXXXX"); } || die "can't write to $dir. Choose another folder with --dir"
 
-    printf 'Downloading mdoctor %s for %s\n' "$tag" "$target_platform"
+    [ ! -t 2 ] || printf 'Downloading mdoctor %s for %s\n' "$tag" "$target_platform" >&2
     download "$REPO/releases/download/$tag/SHA256SUMS" "$tmp/SHA256SUMS"
     download "$REPO/releases/download/$tag/$asset" "$tmp/mdoctor"
 
@@ -130,10 +130,11 @@ main() {
     mv -f "$tmp/mdoctor" "$target"
     printf 'Installed %s as %s\n' "$version" "$target"
 
-    found=$(command -v "$name" || true)
+    # A folder in PATH may end in a slash.
+    found=$(command -v "$name" | tr -s /)
     if [ -z "$found" ]; then
         printf 'Add %s to your PATH to run it as %s.\n' "$dir" "$name"
-    elif [ "$found" != "$target" ]; then
+    elif [ "$found" != "$(printf '%s' "$target" | tr -s /)" ]; then
         printf 'Note: %s still runs %s, which comes first in your PATH.\n' "$name" "$found"
     fi
 }

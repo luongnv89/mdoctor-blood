@@ -14,6 +14,7 @@ work=$(mktemp -d)
 clean_path=/usr/bin:/bin:/usr/sbin:/sbin
 trap 'rm -rf "$work"' EXIT
 failed=0
+started=0
 
 # A curl that answers from $RELEASE instead of the network, and a uname for any machine.
 mkdir "$work/fake"
@@ -28,6 +29,9 @@ while [ $# -gt 1 ]; do
     esac
 done
 printf '%s\n' "$1" >>"$RELEASE/requests"
+[ ! -f "$RELEASE/offline" ] || exit 6
+# As if someone pressed Ctrl-C or closed the terminal during a download.
+if [ -f "$RELEASE/signal" ] && [ -n "$out" ] && [ "$out" != /dev/null ]; then kill -s "$(cat "$RELEASE/signal")" "$PPID"; fi
 case $1 in
     */releases/latest)
         if [ -f "$RELEASE/tag" ]; then printf '%s/tag/%s' "${1%/latest}" "$(cat "$RELEASE/tag")"; else printf '%s' "${1%/latest}"; fi
@@ -65,6 +69,7 @@ tree() { (cd "$HOME" && find . | sort && find . -type f | sort | while IFS= read
 
 # Starts test $1 with an empty home folder and a release 1.2.3.
 start() {
+    started=$((started + 1))
     test_name=$1
     rm -rf "${work:?}/home" "$work/release"
     mkdir -p "$work/home" "$work/release"
@@ -120,6 +125,22 @@ run install.sh
 refused 1
 says "no released program for Darwin x86_64"
 [ ! -e "$RELEASE/requests" ] || fail "asked the network"
+same "$before"
+
+start "says when GitHub can't be reached"
+before=$(tree)
+: >"$RELEASE/offline"
+run install.sh
+refused 1
+says "could not reach https://github.com/"
+same "$before"
+
+start "says when it can't write to the folder"
+echo mine >"$HOME/file"
+before=$(tree)
+run install.sh --dir "$HOME/file/bin"
+refused 1
+says "can't write to $HOME/file/bin"
 same "$before"
 
 start "says when there is no release yet"
@@ -188,6 +209,17 @@ run install.sh
 says "does not run on this machine"
 bad_release
 
+for signal in HUP INT TERM; do
+    start "$signal during a download leaves the installed version"
+    run install.sh
+    release 1.3.0
+    echo "$signal" >"$RELEASE/signal"
+    run install.sh
+    [ "$(ls -A "$bin")" = mdoctor ] || fail "leaves something else in the folder"
+    prints "$bin/mdoctor" "mdoctor 1.2.3 (Blood)"
+    case $signal in HUP) refused 129 ;; INT) refused 130 ;; TERM) refused 143 ;; esac
+done
+
 start "the options choose the folder and the name"
 mkdir "$HOME/my tools"
 run install.sh --dir "$HOME/my tools" --name mdoctor-blood
@@ -219,6 +251,10 @@ PATH=$HOME/first:$PATH:$bin
 run install.sh
 ok
 says "mdoctor still runs $HOME/first/mdoctor"
+PATH=$bin/:$PATH
+run install.sh
+ok
+if grep -q "still runs" "$work/out"; then fail "takes itself for another program"; fi
 
 for script in install.sh uninstall.sh; do
     start "$script refuses a wrong option, folder or name"
@@ -306,7 +342,7 @@ if [ -n "$real" ]; then
 fi
 
 if [ "$failed" != 0 ]; then
-    echo "$failed failed"
+    echo "$failed checks failed in $started tests"
     exit 1
 fi
-echo "ok"
+echo "ok: $started tests"
