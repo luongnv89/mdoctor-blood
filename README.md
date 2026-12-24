@@ -219,7 +219,7 @@ On Linux, crash reports and core dumps in `/var/crash` and `/var/lib/systemd/cor
 
 After you confirm, mdoctor plans again and deletes only what is in both plans. An app you opened in the meantime keeps its cache.
 
-To protect a path, add it to `~/.config/mdoctor/cleanup_whitelist`, one per line. This is the same file the original uses. Then check in a preview that the path is under "Left alone": a comment behind a path or a typing mistake gives no message, and the path isn't protected. If a line is not a full path, mdoctor refuses to clean anything.
+To protect a path, add it to `~/.config/mdoctor/cleanup_whitelist`, one per line. This is the same file the original uses. Then check in a preview that the path, or what is in it, is listed as "protected by your whitelist": a comment behind a path or a typing mistake gives no message, and the path isn't protected. If a line is not a full path, mdoctor refuses to clean anything.
 
 If something can't be deleted, mdoctor shows the reason and what to look at next, and goes on with the rest. A folder that could not be deleted may still have lost part of its contents.
 

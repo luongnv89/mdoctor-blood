@@ -40,7 +40,8 @@ These are previews. Before you add `--force` to one, read [what it deletes and h
 |---|---|---|
 | The machine is slow | `mdoctor diagnose` | all |
 | High CPU use or little free memory | `mdoctor check -m performance` | all |
-| It is hot, or the fans are loud | `mdoctor check -m hardware` | all |
+| It is hot or loud: what is busy? | `mdoctor check -m performance` | all |
+| Processor and memory, and on Linux the temperature | `mdoctor check -m hardware` | all |
 | Many programs start with the system | `mdoctor check -m startup` | all |
 | How fast are the disk and the network? | `mdoctor benchmark` | all |
 | Spotlight doesn't find files | `mdoctor fix spotlight` | Mac |

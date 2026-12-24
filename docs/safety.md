@@ -77,7 +77,7 @@ Add it to `~/.config/mdoctor/cleanup_whitelist`, one path per line. Create the f
 ~/.m2/repository
 ```
 
-Then look at a preview of the module that cleans it, here `caches` for the first path and `dev_caches` for the second. **Only this shows that a path is protected:**
+Then look at a preview of the module that cleans it, here `caches` for the first path and `dev_caches` for the second. A path is protected only if it, or what is in it, is listed with "protected by your whitelist":
 
 ```console
 $ mdoctor clean -m caches
@@ -93,6 +93,8 @@ Left alone
 Total: 1 item(s), about 8 KB.
 Nothing was deleted. Run again with --force to delete these items.
 ```
+
+Another reason, such as "is running", doesn't protect it: when the program is closed, its cache can be deleted.
 
 These mistakes give no message, and nothing is protected:
 
