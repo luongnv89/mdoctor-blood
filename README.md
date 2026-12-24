@@ -187,9 +187,9 @@ A value of the first two that can't be understood stops `clean` with status 2, a
 | Status | Meaning |
 |---|---|
 | 0 | Done. Also a preview, a cancelled menu, a "no" to the question whether to delete, and `check`, `diagnose` or `benchmark` whatever they find, also when a benchmark test failed or was skipped |
-| 1 | Something failed: a file could not be read or deleted, the whitelist can't be used, a benchmark could not remove its test files, or an update failed. Also `clean --force` when nobody answered the question or there was no terminal to ask it |
+| 1 | Something failed: a file could not be read or deleted, a tool could not clean its cache, the whitelist can't be used, a benchmark could not remove its test files, or an update failed. Also `clean --force` when nobody answered the question or there was no terminal to ask it |
 | 2 | Wrong command line, unknown command or module, wrong answer to the menu, or a variable that `clean` can't understand. Nothing was done |
-| 129, 130, 131, 143 | A HUP, INT (Ctrl-C), QUIT or TERM signal stopped `benchmark` or `update` |
+| 129, 130, 131, 143 | A HUP, INT (Ctrl-C), QUIT or TERM signal stopped `benchmark` or `update`, or `clean --force` while a tool cleaned its cache |
 
 ### Benchmark
 
@@ -208,16 +208,29 @@ The test files are in a private folder of their own. They are removed at the end
 
 ## How deleting is kept safe
 
-All deleting is done in [`src/safety.blood`](src/safety.blood). A benchmark and an update remove only the files they made. For everything else there is one function, and it removes a path only if:
+Where a tool has a command that cleans its own cache, and that command can be held to one folder, mdoctor runs it, such as `pip3 cache purge` for pip. It deletes files itself only for the rest. When a tool is missing or fails, mdoctor says so and never deletes the files instead.
 
-- it is strictly inside one of 20 known cache, log or trash folders in your home directory, after links in its parent folders are resolved
-- it is not a protected folder and not a symbolic link
+mdoctor's own deleting is all in [`src/safety.blood`](src/safety.blood). A benchmark and an update remove only the files they made. For everything else there is one function, and it removes a path only if:
+
+- it is strictly inside one of 15 known cache, log or trash folders in your home directory, after links in its parent folders are resolved
+- it is not a protected folder, not a symbolic link and not in a cache that only its tool may clean
 - your whitelist covers neither it nor anything inside it
 - you passed `--force` and confirmed
 
+A command of a tool follows the same rules, in [`src/tools.blood`](src/tools.blood):
+
+- The preview shows the whole command, the folders it cleans and their size.
+- The command names its folder itself, so it cleans the folder in the preview and no other, whatever the settings of the tool say.
+- It is not run if your whitelist covers the folder or anything inside it, or if the folder is outside the known ones.
+- It gets no option such as `--force` that turns off a check of the tool.
+- None needs `sudo`. One that does would have to say so, and would fail instead of asking for a password.
+- If it fails, takes more than 10 minutes or removes nothing, that is a failure.
+
+The [safety guide](docs/safety.md#caches-that-their-own-tool-cleans) lists the commands, and why npm, pnpm, conda and others have none here.
+
 On Linux, crash reports and core dumps in `/var/crash` and `/var/lib/systemd/coredump` are list-only: `clean` shows the ones older than 30 days with their size and never deletes them, also with `--force`. Core dumps in `~/.local/share/apport` are only listed too; old crash reports there are deleted. A folder that can't be read is reported, and `sudo` is not used.
 
-After you confirm, mdoctor plans again and deletes only what is in both plans. An app you opened in the meantime keeps its cache.
+After you confirm, mdoctor plans again and deletes only what is in both plans, and runs only the commands that are in both. An app you opened in the meantime keeps its cache.
 
 To protect a path, add it to `~/.config/mdoctor/cleanup_whitelist`, one per line. This is the same file the original uses. Then look for "protected by your whitelist" in a [preview](docs/safety.md#protect-a-path): a comment behind a path or a typing mistake gives no message, and the path isn't protected. If a line is not a full path, mdoctor refuses to clean anything.
 
@@ -234,13 +247,14 @@ The [safety and recovery guide](docs/safety.md) says what each module deletes, h
 
 ### Cleanup log
 
-A forced run adds one JSON object per line to `~/.mdoctor-blood/cleanup.jsonl`, right after each deletion:
+A forced run adds one JSON object per line to `~/.mdoctor-blood/cleanup.jsonl`, right after each deletion or command:
 
 ```json
-{"timestamp":"2026-01-02T03:04:05Z","module":"trash","path":"/home/ada/.local/share/Trash/files/old","outcome":"deleted","reason":""}
+{"timestamp":"2026-01-02T03:04:05Z","module":"trash","path":"/home/ada/.local/share/Trash/files/old","outcome":"deleted","reason":"","command":""}
+{"timestamp":"2026-01-02T03:04:06Z","module":"dev_caches","path":"/home/ada/.cache/pip","outcome":"cleaned","reason":"","command":"env PIP_CACHE_DIR=/home/ada/.cache/pip pip3 cache purge"}
 ```
 
-`outcome` is `deleted`, `failed` or `skipped`. For the last two, `reason` says why. Skipped is what mdoctor left alone, such as the cache of a running app, and what changed after the preview.
+`outcome` is `deleted`, `cleaned`, `failed` or `skipped`. For the last two, `reason` says why. `cleaned` means that the tool's own `command` removed files in the folder, which can still be there. A command has one line for each folder it cleans, and counts as one item. Skipped is what mdoctor left alone, such as the cache of a running app, and what changed after the preview.
 
 - A file holds at most 1 MiB. Then it becomes `cleanup.jsonl.1`, which replaces the one before, so there are never more than two.
 - The paths are private, so only you can read the files.
@@ -261,7 +275,8 @@ A forced run adds one JSON object per line to `~/.mdoctor-blood/cleanup.jsonl`, 
 
 Other differences:
 
-- **Nothing that deletes through another program.** Cleaning Docker, git worktrees, simulators, Homebrew or system packages is left out, because the path checks can't cover it. So are old `node_modules` and build output.
+- **Caches are cleaned by their own tool where that is safe.** The original deletes the folders of pip, uv and others itself. This version runs [the command of the tool](docs/safety.md#caches-that-their-own-tool-cleans), and leaves the caches of pnpm and conda alone.
+- **Some cleanups are left out.** Docker, git worktrees, simulators, Homebrew, system packages, old `node_modules` and build output.
 - **Exit status 2 for a wrong command line.** The original mostly uses 1.
 - **An answer from a pipe doesn't count.** `echo y | mdoctor clean --force` is refused with status 1. Use `--yes` or `MDOCTOR_ASSUME_YES=true`.
 - **An unclear `MDOCTOR_ASSUME_YES` stops the run.** The original warns and asks.

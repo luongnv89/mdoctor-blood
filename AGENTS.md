@@ -20,11 +20,12 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 | `src/checks/` | The health checks; `dispatch.blood` finds them by name |
 | `src/markdown.blood` | Writes the Markdown report of a full check, and saves it |
 | `src/clean.blood` | Plans a cleanup; only reads |
+| `src/tools.blood` | The commands of tools that clean their own cache, and the rules for them |
 | `src/cleanup_log.blood` | Records what a forced cleanup did, in a file of limited size |
 | `src/benchmark.blood` | The speed tests |
 | `src/info.blood` | The user, shell, CPU and tool versions in `mdoctor info` |
 | `src/update.blood` | Replaces the program with the latest release |
-| `src/safety.blood` | Decides whether a path may be deleted, and deletes it |
+| `src/safety.blood` | Decides whether a path may be deleted, or cleaned by a tool, and deletes it |
 | `src/view.blood` | Text and JSON output: the plain text for pipes and the styled one for terminals |
 | `src/layout.blood` | Boxes, tables, meters and line breaks of the styled output |
 | `docs/safety.md`, `docs/guidebook.md` | What a cleanup deletes and how to recover; which command fits which problem |
@@ -35,6 +36,8 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 ## Rules
 
 - Only `Guard.remove` in `src/safety.blood` may call `remove_tree`. CI checks this.
+- Clean through the tool's own command where it has one. Add it to `src/tools.blood` under the rules at the top of that file. `docs/safety.md` says why a cache has no command.
+- A test never starts a tool. Put a layer in place of `mdoctor.probe.Solo`, such as `Recorder` in `src/main_tests.blood`. Try a command by hand only with `env -i HOME=…` and a throw-away folder.
 - Never run `mdoctor clean --force` on a real home directory to test it. Use `std.sys.MemFs` in a test, or a container.
 - A change to `src/safety.blood` needs a test for what it refuses.
 - Checks only read. They must not change the machine, use `sudo` or start a process themselves.
