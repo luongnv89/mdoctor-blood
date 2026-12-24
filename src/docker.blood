@@ -139,9 +139,10 @@ priv fn volumes_probe(e: str) -> mdoctor.probe.Probe { query(e, ["volume", "ls",
 
 priv fn volume_sizes_probe(e: str) -> mdoctor.probe.Probe { query(e, ["system", "df", "--verbose"], "{{range .Volumes}}{{.Name}}|{{.Size}}{{println}}{{end}}", LIST_SECS) }
 
-/// The name of each container, what it was made from, and the images that it mounts. `index` also works
-/// when it has no mounts.
-priv fn users_probe(e: str, containers: Vec<str>) -> mdoctor.probe.Probe { inspect(e, "container", "{{.Id}}|{{.Name}}|{{.Image}}|{{with index .HostConfig \"Mounts\"}}{{range .}}{{if eq (index . \"Type\") \"image\"}}{{index . \"Source\"}},{{end}}{{end}}{{end}}", containers) }
+/// The name of each container, what it was made from, the images that it was told to mount, and a mark for
+/// each image that it really mounts. With `--volumes-from` it also has the mounts of another container,
+/// which are only in the second list. That has no IDs. `index` also works when there are no mounts.
+priv fn users_probe(e: str, containers: Vec<str>) -> mdoctor.probe.Probe { inspect(e, "container", "{{.Id}}|{{.Name}}|{{.Image}}|{{with index .HostConfig \"Mounts\"}}{{range .}}{{if eq (index . \"Type\") \"image\"}}{{index . \"Source\"}},{{end}}{{end}}{{end}}|{{with index . \"Mounts\"}}{{range .}}{{if eq (index . \"Type\") \"image\"}}+{{end}}{{end}}{{end}}", containers) }
 
 /// The ID of every image, also of those that others are only built on.
 priv fn every_image_probe(e: str) -> mdoctor.probe.Probe { query(e, ["image", "ls", "--all", "--no-trunc"], "{{.ID}}", LIST_SECS) }
@@ -286,20 +287,22 @@ priv struct User {
     name: str
     /// The ID of the one it was made from.
     image: str
-    /// Those that it mounts, as the user wrote them: a name, an ID or the start of one.
+    /// Those that it was told to mount, as the user wrote them: a name, an ID or the start of one.
     mounts: Vec<str>
+    /// How many it really mounts.
+    mounted: u64
 }
 
 /// The images that each container in `list` uses. The list holds IDs.
 priv fn image_users(e: str, list: Vec<str>) -> Result<Vec<User>, str> needs { mdoctor.probe.Batch } {
     if list.is_empty() { return .Ok([]) }
     let v: Vec<User> = []
-    for f in answer(users_probe(e, list), 4, USERS)? {
+    for f in answer(users_probe(e, list), 5, USERS)? {
         // There is a comma after each mount.
         let mounts = f[3].split(",")
         let rest = mounts.try_pop() ?? ""
-        if !hex_id(f[0]) || !image_id(f[2]) || !rest.is_empty() { return .Err(odd(USERS)) }
-        v.push(User { id: f[0].clone(), name: f[1].replace("/", ""), image: f[2].clone(), mounts })
+        if !hex_id(f[0]) || !image_id(f[2]) || !rest.is_empty() || f[4] != std.text.repeat("+", f[4].len()) { return .Err(odd(USERS)) }
+        v.push(User { id: f[0].clone(), name: f[1].replace("/", ""), image: f[2].clone(), mounts, mounted: f[4].len() })
     }
     if (list.any { id => !(v.any { u => u.id == id }) }) { return .Err(odd(USERS)) }
     .Ok(v)
@@ -338,25 +341,30 @@ priv fn lineage(m: Map<str, Image>, id: str) -> Vec<str> {
     v
 }
 
-/// The image in `m` that a container mounts as `source`, if that is an ID, or at least the first 12
-/// digits of one. Fewer can be a name, such as "db".
-priv fn mounted(m: Map<str, Image>, source: str) -> Option<str> {
-    if !image_id(source) && source.len() < 12 { return .None }
-    let id = if image_id(source) { source.clone() } else { "sha256:$source" }
-    let found = [k.clone() for k in m.keys() if k.starts_with(id)]
-    if found.len() == 1 { .Some(found[0].clone()) } else { .None }
+/// The ID of the image that a container mounts as `source`, if that is a full ID. Docker takes anything
+/// shorter as a name first, also if it looks like the start of an ID.
+priv fn mounted(source: str) -> Option<str> {
+    let id = if hex_id(source) { "sha256:$source" } else { source.clone() }
+    if image_id(id) { .Some(id) } else { .None }
 }
 
-/// Adds `users` to the images in `m` that they use, and to those that these are built on. `.Err` when
-/// one mounts an image by a name: Docker keeps only the name, which can belong to another image by now.
+/// Adds `users` to the images in `m` that they use, and to those that these are built on. `.Err` when it
+/// can't tell every image that one uses, because then that can be any image:
+/// - It mounts one by a name. Docker keeps only the name, which can belong to another image by now.
+/// - It has more image mounts than it was told to make, so they come from another container.
+/// - An image that it uses is not in `m`.
 priv fn add_users(users: Vec<User>, mut m: Map<str, Image>) -> Result<(), str> {
     for u in users {
+        let who = "container ${mdoctor.view.plain(u.name)}"
         let used: Vec<str> = [u.image.clone()]
         for s in u.mounts {
-            let .Some(id) = mounted(m, s) else { return .Err("container ${mdoctor.view.plain(u.name)} mounts an image as '${mdoctor.view.plain(s)}', and Docker doesn't say which image that is") }
+            let .Some(id) = mounted(s) else { return .Err("$who mounts an image as '${mdoctor.view.plain(s)}', and Docker doesn't say which image that is") }
             used.push(id)
         }
+        if u.mounted > u.mounts.len() { return .Err("$who has an image mount of another container, and Docker doesn't say which image that is") }
+        if u.mounted < u.mounts.len() { return .Err(odd(USERS)) }
         for id in used {
+            if !m.contains(id) { return .Err("$who uses the image ${short(id)}, which is not in Docker's list") }
             for up in lineage(m, id) {
                 let .Some(i) = m.lookup(up) else { continue }
                 if i.users.contains(u.id) { continue }
