@@ -45,6 +45,7 @@ The program is called `mdoctor`, like the original. If you use both, give this o
 | `mdoctor clean` | Lists what a cleanup would delete. Deletes nothing. |
 | `mdoctor clean --force` | Deletes those items, after asking. `--yes` skips the question. |
 | `mdoctor fix dns` | Prints the commands that fix a problem. Never runs them. |
+| `mdoctor diagnose` | Finds out why a machine is slow: CPU, memory, swap, disk, zombies, open files and connections. Prints remedies, critical ones first. Never runs them. |
 | `mdoctor info`, `list`, `history` | System overview, all modules, past scores. |
 
 A full check pings 1.1.1.1 and github.com, looks up google.com, and asks your package managers for updates. It saves the score in `~/.mdoctor-blood/history.jsonl`.
@@ -75,7 +76,8 @@ Deleted items don't go to the Trash and can't be restored. Caches are rebuilt wh
 | `check` | 20 modules on macOS, 18 on Debian and Arch | The same modules, with a few findings left out (see below) |
 | `clean` | 14 modules on macOS | 9: trash, caches, logs, downloads (lists only), crash_reports, ios_backups, browser, xcode, dev_caches |
 | `fix` | 9 targets on macOS | 6 |
-| `diagnose`, `benchmark`, `update`, `clean --interactive` | Yes | No |
+| `diagnose` | Yes | The same default limits. A signal that can't be read is shown as unavailable, never as healthy |
+| `benchmark`, `update`, `clean --interactive` | Yes | No |
 
 Other differences:
 
