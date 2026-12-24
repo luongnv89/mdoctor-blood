@@ -343,6 +343,12 @@ pub fn cleanup(p: Paint, force: bool, whitelist: str, entries: u64) -> str {
     "${p.bold(if force { "== Cleanup ==" } else { "== Cleanup preview: nothing will be deleted ==" })}\nWhitelist: $whitelist ($count)\n"
 }
 
+/// How many targets or items of a module are shown when the user doesn't ask for all.
+priv const SHOWN: u64 = 10
+
+/// The line in place of those of `n` that are not shown. Empty when all are.
+priv fn left_out(p: Paint, n: u64, all: bool) -> str { if all || n <= SHOWN { "" } else { p.own("… and ${n - SHOWN} more (--verbose lists them all)") } }
+
 /// One module's part of a cleanup plan: the largest targets first.
 pub fn targets(p: Paint, name: str, list: Vec<mdoctor.clean.Target>, sizes: Map<str, u64>, home: str, all: bool) -> str {
     let rows: Vec<(u64, str)> = []
@@ -356,8 +362,8 @@ pub fn targets(p: Paint, name: str, list: Vec<mdoctor.clean.Target>, sizes: Map<
     if rows.is_empty() { return "" }
     rows.sort_by { x, y => y.0.cmp(x.0) }
     let count = "${rows.len()} item(s), ${mdoctor.text.size(total)}"
-    let more = if all || rows.len() <= 10 { "" } else { p.own("… and ${rows.len() - 10} more (--verbose lists them all)") }
-    if !more.is_empty() { rows.truncate(10) }
+    let more = left_out(p, rows.len(), all)
+    if !more.is_empty() { rows.truncate(SHOWN) }
     if p.styled {
         let table = [sized(mdoctor.text.size(r.0), mdoctor.text.tilde(r.1, home)) for r in rows]
         return boxed(p, "$name: $count", ["Size", "Path"], table, if more.is_empty() { [] } else { [tinted(.Dim, more)] })
@@ -372,26 +378,35 @@ pub fn targets(p: Paint, name: str, list: Vec<mdoctor.clean.Target>, sizes: Map<
     out
 }
 
-/// The commands of other tools in one module's part of a cleanup plan. All of them are shown, in full,
-/// with the folders they clean.
-pub fn commands(p: Paint, name: str, list: Vec<mdoctor.tools.Command>, sizes: Map<str, u64>, home: str) -> str {
-    let mine = [x.clone() for x in list if x.module == name]
+/// The commands of other tools in one module's part of a cleanup plan, in full. First all that clean
+/// folders, with these, then those that remove an item, the largest first.
+pub fn commands(p: Paint, name: str, list: Vec<mdoctor.tools.Command>, sizes: Map<str, u64>, home: str, all: bool) -> str {
+    let mine = [x.clone() for x in list if x.module == name && x.item is .None]
+    let items = [x.clone() for x in list if x.module == name && x.item is .Some(_)]
+    let more = left_out(p, items.len(), all)
+    let hidden = if more.is_empty() { 0 } else { items.len() - SHOWN }
+    items.sort_by { x, y => mdoctor.clean.command_size(y, sizes).cmp(mdoctor.clean.command_size(x, sizes)) }
+    mine.append_move(items)
     if mine.is_empty() { return "" }
     let total: u64 = 0
     for x in mine { total += mdoctor.clean.command_size(x, sizes) }
     let count = "${mine.len()} item(s) cleaned by their own tools, ${mdoctor.text.size(total)}"
     let rows: Vec<Vec<mdoctor.layout.Cell>> = []
     let out = "\n${p.bold(name)}${p.own(" — ")}$count\n"
+    mine.truncate(mine.len() - hidden)
     for x in mine {
-        let kb = mdoctor.clean.command_size(x, sizes)
-        let covers = "${x.what} in ${std.text.join([plain(mdoctor.text.tilde(d, home)) for d in x.filled], " and ")}"
-        rows.push(sized(mdoctor.text.size(kb), covers))
+        let covers = if x.item is .Some(item) { plain(item.label) } else { "${x.what} in ${std.text.join([plain(mdoctor.text.tilde(d, home)) for d in x.filled], " and ")}" }
+        // Docker doesn't always know the size of an item.
+        let amount = if x.item is .Some(item) && !sizes.contains(item.label) { "unknown" } else { mdoctor.text.size(mdoctor.clean.command_size(x, sizes)) }
+        rows.push(sized(amount, covers))
         rows.push([words(""), path(plain(x.line()))])
         let size = ""
-        std.text.push_pad_start(mut size, mdoctor.text.size(kb), 11, std.text.Char(' '))
+        std.text.push_pad_start(mut size, amount, 11, std.text.Char(' '))
         out.push("  $size  $covers\n               ${plain(x.line())}\n")
     }
-    if p.styled { boxed(p, "$name: $count", ["Size", "What, and the command"], rows, []) } else { out }
+    if p.styled { return boxed(p, "$name: $count", ["Size", "What, and the command"], rows, if more.is_empty() { [] } else { [tinted(.Dim, more)] }) }
+    if !more.is_empty() { out.push("  ${p.dim(more)}\n") }
+    out
 }
 
 /// A row with a size, aligned at its end, and a path.
@@ -429,6 +444,9 @@ pub fn skipped(p: Paint, list: Vec<mdoctor.clean.Skipped>, home: str) -> str {
     for s in list { out.push("  ${plain(mdoctor.text.tilde(s.path, home))}${p.own(" — ")}${s.why}\n") }
     out
 }
+
+/// A sentence below the lists of a cleanup.
+pub fn aside(p: Paint, s: str) -> str { if p.styled { line(p, s) } else { "\n$s\n" } }
 
 /// How much a cleanup would delete.
 pub fn total(p: Paint, items: u64, kb: u64) -> str {
@@ -613,7 +631,7 @@ priv fn details(p: Paint, name: str, mods: Vec<mdoctor.registry.Module>) -> str 
     for m in mdoctor.registry.of_kind(mods, kind) { list.push(rated(p, m.name, m.risk, m.about)) }
     match kind {
         .Check => "\n${p.bold("Checks:")}\n$list\n${report_note()}",
-        .Clean => "\n${p.bold("Cleanup settings (environment variables):")}\n${entry("DAYS_OLD_OVERRIDE", "A number: the same as --days")}${entry("MDOCTOR_ASSUME_YES", "true: the same as --yes")}\n${p.bold("Cleanup modules:")}\n$list\nPaths in ~/.config/mdoctor/cleanup_whitelist are never deleted.\nMDOCTOR_CLEANUP_WHITELIST_FILE names another file to use instead.\nWhat 'clean --force' did is recorded in ${mdoctor.cleanup_log.file("~")}.\n",
+        .Clean => "\n${p.bold("Cleanup settings (environment variables):")}\n${entry("DAYS_OLD_OVERRIDE", "A number: the same as --days")}${entry("MDOCTOR_ASSUME_YES", "true: the same as --yes")}\n${p.bold("Cleanup modules:")}\n$list\nPaths in ~/.config/mdoctor/cleanup_whitelist are never deleted.\nMDOCTOR_CLEANUP_WHITELIST_FILE names another file to use instead.\nMDOCTOR_DOCKER_SAFE_PRUNE=false leaves all data of Docker alone.\nMDOCTOR_ALLOW_DOCKER_PRUNE=true also deletes the Docker volumes that no container uses (dev_caches).\nWhat 'clean --force' did is recorded in ${mdoctor.cleanup_log.file("~")}.\n",
         .Fix => "\n${p.bold("Fix targets:")}\n$list${entry(mdoctor.fix.ALL, "Print them for ${mdoctor.registry.names(mdoctor.fix.for_all(mods))}")}\nmdoctor only prints the commands.\nThe risk beside a target is that of running them.\n",
     }
 }

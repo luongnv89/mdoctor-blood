@@ -35,9 +35,15 @@ pub struct Plan {
     pub skipped: Vec<Skipped>
     /// The files that are only listed. Those with the same heading follow each other.
     pub notes: Vec<Note>
+    /// The size of each item of `commands` in kibibytes, by its label, if Docker gave one.
+    pub sizes: Map<str, u64>
+    /// Why kinds of items are not among the commands.
+    pub gaps: Vec<mdoctor.docker.Gap>
+    /// Why there is no Docker here. Then nothing of it is left alone either.
+    pub absent: Option<str>
 }
 
-pub fn Plan.new() -> Plan { Plan { targets: [], commands: [], skipped: [], notes: [] } }
+pub fn Plan.new() -> Plan { Plan { targets: [], commands: [], skipped: [], notes: [], sizes: Map.new(), gaps: [], absent: .None } }
 
 /// Leaves `path` alone. `plan` fills in the module.
 priv fn Plan.leave(mut p: Plan, path: str, why: str) { p.skipped.push(Skipped { module: "", path: path.clone(), why: why.clone() }) }
@@ -53,6 +59,9 @@ pub struct Context {
     pub programs: Map<str, str>
     /// The plan also covers `dev_caches`, which reports the folders of the tools.
     pub dev_caches: bool
+    /// The plan also covers `reclaim`, which lists the images and reports what Docker didn't say.
+    pub reclaim: bool
+    pub docker: mdoctor.docker.Found
     pub now_ns: i64
     /// Replaces each module's own age limit.
     pub days: Option<u64>
@@ -259,7 +268,10 @@ pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
                     .Some(limit) => old_dirs(module, d.dir, c.days ?? limit, c, mut p),
                 }
             }
-            if module == "dev_caches" { tool_caches(module, c, mut p) }
+            if module == "dev_caches" {
+                tool_caches(module, c, mut p)
+                docker_items(module, c, mut p)
+            }
         },
         "caches" => for d in places(module, c.host) { caches(d.dir, c, mut p) },
         "logs" => {
@@ -269,6 +281,7 @@ pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
             }
         },
         "crash_reports" => crash_reports(c, mut p),
+        "reclaim" => docker_items(module, c, mut p),
         "downloads" => downloads(c, mut p),
         "browser" => for b in browsers(c.host) {
             if in_use(c, b) is .Some(name) {
@@ -296,6 +309,25 @@ priv fn tool_caches(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
                 .Err(why) => if mdoctor.tools.removable([d.clone()], t.parts, 1) > 0 { p.leave(d, why) },
             }
         }
+    }
+}
+
+/// Plans what `module` removes from Docker. Each reason why something is not offered has one line, in
+/// the module that would remove it: `reclaim` for containers and images, if the plan covers it.
+priv fn docker_items(module: str, c: Context, mut p: Plan) {
+    for (x, kb) in c.docker.commands(module, c.reclaim) {
+        if kb is .Some(n) { p.sizes.insert(x.place(), n) }
+        p.commands.push(x.clone())
+    }
+    for g in c.docker.gaps {
+        let own = !c.reclaim || !(g.kinds.any { k => k == .Container || k == .Image })
+        if (module == "dev_caches") != own { continue }
+        p.gaps.push(g.clone())
+        if c.docker.missing { p.absent = .Some(g.why.clone()) } else { p.leave("Docker", g.why) }
+    }
+    if module != "dev_caches" { return }
+    for v in c.docker.volumes {
+        if v.driver != mdoctor.docker.LOCAL_DRIVER { p.leave(v.label(), "its driver '${mdoctor.view.plain(v.driver)}' can keep the data on another machine") }
     }
 }
 
@@ -517,10 +549,21 @@ pub fn dropped(a: Vec<Target>, b: Plan) -> Vec<Skipped> {
 /// The commands of `a` that `b` holds too, unchanged.
 pub fn commands_in_both(a: Vec<mdoctor.tools.Command>, b: Vec<mdoctor.tools.Command>) -> Vec<mdoctor.tools.Command> { [x.clone() for x in a if b.contains(x)] }
 
-/// The commands of `a` that `commands_in_both` drops, like `dropped`.
+/// The commands of `a` that `commands_in_both` drops, like `dropped`. The reason for an item is the one
+/// that `b` has for its kind.
 pub fn dropped_commands(a: Vec<mdoctor.tools.Command>, b: Plan) -> Vec<Skipped> {
-    dropped([Target { module: x.module.clone(), path: x.place() } for x in a if !b.commands.contains(x)], b)
+    let left = [x.clone() for x in a if !b.commands.contains(x)]
+    let v = dropped([Target { module: x.module.clone(), path: x.place() } for x in left if x.item is .None], b)
+    for x in left {
+        let .Some(item) = x.item else { continue }
+        let gap = b.gaps.find { g => g.kinds.contains(item.kind) }
+        v.push(Skipped { module: x.module.clone(), path: x.place(), why: if gap is .Some(g) { g.why.clone() } else { CHANGED.clone() } })
+    }
+    v
 }
+
+/// The reason for what a later plan doesn't hold and gives none for.
+pub const CHANGED: str = "changed since the preview"
 
 priv fn reason(reasons: Map<str, str>, t: Target) -> str {
     let end = t.path.len()
@@ -528,7 +571,7 @@ priv fn reason(reasons: Map<str, str>, t: Target) -> str {
         if reasons.lookup("${t.module}:${t.path[0..end]}") is .Some(why) { return why.clone() }
         end = std.text.rfind(t.path[0..end], "/") ?? 0
     }
-    "changed since the preview"
+    CHANGED.clone()
 }
 
 /// The folders that `commands` clean, to measure them like targets.
@@ -540,8 +583,8 @@ pub fn command_folders(commands: Vec<mdoctor.tools.Command>) -> Vec<Target> {
     v
 }
 
-/// The size of what `x` cleans in `sizes`.
-pub fn command_size(x: mdoctor.tools.Command, sizes: Map<str, u64>) -> u64 { x.filled.fold(0u64, { n, d => n + (sizes.lookup(d) ?? 0) }) }
+/// The size of what `x` cleans in `sizes`. One that isn't known counts as nothing.
+pub fn command_size(x: mdoctor.tools.Command, sizes: Map<str, u64>) -> u64 { x.places().fold(0u64, { n, d => n + (sizes.lookup(d) ?? 0) }) }
 
 /// What `x` freed, from the sizes `before` and `after` it ran. Something new can be there by then.
 pub fn freed(x: mdoctor.tools.Command, before: Map<str, u64>, after: Map<str, u64>) -> u64 {
