@@ -5,6 +5,7 @@ pub const VERSION: str = "0.1.0"
 
 /// What the user asked for.
 pub struct Args {
+    /// Empty when the command line names none.
     pub command: str
     pub operand: str
     pub module: str
@@ -23,7 +24,7 @@ pub fn parse(argv: Vec<str>) -> Result<Args, str> {
     let a = Args { command: "", operand: "", module: "", json: false, force: false, yes: false, verbose: false, no_color: false, check: false, interactive: false, days: .None }
     let i: u64 = 0
     let dry = false
-    let asked = false
+    let asked = ""
     while i < argv.len() {
         let w = argv[i].clone()
         i += 1
@@ -36,14 +37,8 @@ pub fn parse(argv: Vec<str>) -> Result<Args, str> {
             "--no-color" => a.no_color = true,
             "--check" => a.check = true,
             "--interactive" | "-i" => a.interactive = true,
-            "--help" | "-h" => {
-                a.command = "help"
-                asked = true
-            },
-            "--version" | "-v" => {
-                a.command = "version"
-                asked = true
-            },
+            "--help" | "-h" => asked = "help",
+            "--version" | "-v" => asked = "version",
             "-m" | "--module" | "--days" => {
                 if i == argv.len() { return .Err("$w needs a value") }
                 let v = argv[i].clone()
@@ -63,16 +58,20 @@ pub fn parse(argv: Vec<str>) -> Result<Args, str> {
         }
     }
     // --help and --version replace the command, so the other options have none to belong to.
-    if asked { return .Ok(a) }
+    if !asked.is_empty() {
+        // Help is about the command it replaces. "help check --help" already names that one.
+        if asked == "help" && a.command != "help" { a.operand = a.command.clone() }
+        a.command = asked
+        return .Ok(a)
+    }
     if dry && a.force { return .Err("use either --dry-run or --force, not both") }
-    if a.command.is_empty() { a.command = "help" }
     if a.command != "clean" && (a.force || a.yes || a.interactive || a.days is .Some(_)) { return .Err("--force, --yes, --days and --interactive belong to 'mdoctor clean'") }
     if a.interactive && !a.module.is_empty() { return .Err("use either --interactive or --module, not both") }
     if a.command == "update" && dry { return .Err("'mdoctor update' has no --dry-run. Use --check to see whether there is a newer release") }
     if a.command != "update" && a.check { return .Err("--check belongs to 'mdoctor update'") }
     if a.command != "check" && a.json { return .Err("--json belongs to 'mdoctor check'") }
     if a.command != "check" && a.command != "clean" && !a.module.is_empty() { return .Err("--module belongs to 'mdoctor check' and 'mdoctor clean'") }
-    if a.command != "fix" && a.command != "history" && !a.operand.is_empty() { return .Err("unexpected argument: ${a.operand}") }
+    if a.command != "fix" && a.command != "history" && a.command != "help" && !a.operand.is_empty() { return .Err("unexpected argument: ${a.operand}") }
     .Ok(a)
 }
 
@@ -111,6 +110,11 @@ priv fn unknown_module(name: str, mods: Vec<mdoctor.registry.Module>, kind: mdoc
     2
 }
 
+priv fn unknown_command(name: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("mdoctor: unknown command '$name'. Choose from: ${std.text.join([c.name.clone() for c in mdoctor.registry.commands()], ", ")}")
+    2
+}
+
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo } {
     match parse(std.os.args()) {
         .Err(why) => {
@@ -127,11 +131,17 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.St
 }
 
 priv fn run(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo } fails { std.sys.IoError } {
+    // A command that the table lacks would have no help, so it doesn't run either.
+    if !a.command.is_empty() && mdoctor.registry.command(a.command) is .None { return unknown_command(a.command) }
     let h = mdoctor.host.detect()
     let mods = mdoctor.registry.modules(h.os)
     let color = !a.no_color && (std.sys.Env.var("NO_COLOR") ?? "").is_empty() && std.sys.Stdio.is_tty(1)
     let p = mdoctor.view.Paint { on: color }
     match a.command {
+        "" => {
+            say(mdoctor.view.start(p))?
+            0
+        },
         "check" => check(a, h, mods, p)?,
         "clean" => clean(a, h, mods, p)?,
         "fix" => fix(a, h, mods, p)?,
@@ -157,15 +167,20 @@ priv fn run(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std
             say("mdoctor $VERSION (Blood)\n")?
             0
         },
-        "help" => {
-            say(mdoctor.view.help(mods))?
-            0
-        },
-        _ => {
-            std.sys.Stdio.eprintln("mdoctor: unknown command '${a.command}'. Run 'mdoctor help'.")
-            2
-        },
+        "help" => help(a, mods, p)?,
+        _ => unknown_command(a.command),
     }
+}
+
+/// The page of one command, or all help. The page of `help` itself is all help.
+priv fn help(a: Args, mods: Vec<mdoctor.registry.Module>, p: mdoctor.view.Paint) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if a.operand.is_empty() || a.operand == "help" {
+        say(mdoctor.view.help(p, mods))?
+        return 0
+    }
+    let .Some(c) = mdoctor.registry.command(a.operand) else { return unknown_command(a.operand) }
+    say(mdoctor.view.command(p, c, mods))?
+    0
 }
 
 /// Asks every module for its commands, runs them together, then again for those that depend on the
