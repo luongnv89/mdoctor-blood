@@ -126,7 +126,29 @@ test "updates on every system" {
     c.say("apt-get -s upgrade", "Inst vim [1] (2 Debian-Security:13/stable-security [amd64])\n")
     let s = updates(debian(), c)
     assert s.has(.Warn, "1 package update(s)") && s.has(.Warn, "1 security")
-    assert updates(arch(), mdoctor.probe.Answers.new()).has(.Ok, "up to date")
+    assert updates(arch(), mdoctor.probe.Answers.new()).has(.Info, "Package update status: could not determine")
+}
+
+test "a package list that can't be read is not up to date" {
+    for c in [(debian(), "apt list --upgradable"), (arch(), "pacman -Qu")] {
+        let a = mdoctor.probe.Answers.new()
+        a.say(c.1, "")
+        assert updates(c.0, a).has(.Ok, "up to date")
+        let failed = mdoctor.probe.Reply { started: true, code: 1, out: "foo/stable 2 amd64 [upgradable from: 1]\n", err: "error: could not read the database\n" }
+        for reply in [mdoctor.probe.Reply {}, failed] {
+            a.put(c.1, reply.clone())
+            let s = updates(c.0, a)
+            assert s.has(.Info, "Package update status: could not determine")
+            assert s.count(.Ok) == 0 && s.count(.Warn) == 0
+            assert s.actions.is_empty() && s.outputs.is_empty()
+        }
+    }
+    // Without updates, pacman ends with 1 and writes nothing. For apt, that is a failure.
+    let none = mdoctor.probe.Answers.new()
+    none.say_code("pacman -Qu", 1, "")
+    none.say_code("apt list --upgradable", 1, "")
+    assert updates(arch(), none).has(.Ok, "up to date")
+    assert updates(debian(), none).has(.Info, "Package update status: could not determine")
 }
 
 test "security on a Mac" {
@@ -905,6 +927,22 @@ test "package managers" {
     b.say("pacman -Qtdq", "b\n")
     let t = pacman(b)
     assert t.has(.Info, "Installed packages: 2") && t.has(.Info, "Orphan packages: 1")
+}
+
+test "an unreadable list of installed packages is not zero packages" {
+    let a = mdoctor.probe.Answers.new()
+    a.say("dpkg -l", "ii  a 1\n")
+    a.say("pacman -Q", "a 1\n")
+    for s in [apt(a), pacman(a)] { assert s.has(.Info, "Installed packages: 1") }
+    a.say_code("dpkg -l", 2, "ii  a 1\n")
+    a.say_code("pacman -Q", 1, "a 1\n")
+    for b in [a.clone(), mdoctor.probe.Answers.new()] {
+        for s in [apt(b), pacman(b)] { assert s.has(.Info, "Installed packages: could not determine") }
+    }
+    a.say_timeout("dpkg -l")
+    a.say_timeout("pacman -Q")
+    assert apt(a).has(.Info, "dpkg -l timed out") && !apt(a).has(.Info, "Installed packages")
+    assert pacman(a).has(.Info, "pacman -Q timed out") && !pacman(a).has(.Info, "Installed packages")
 }
 
 /// Stages one file for each CPU: the threads that share its core.
