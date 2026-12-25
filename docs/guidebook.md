@@ -33,6 +33,7 @@ A full `check` uses the network, and saves its score and a [report](../README.md
 | Old log files | `mdoctor clean -m logs` | all |
 | Old crash reports | `mdoctor clean -m crash_reports` | all |
 | Xcode builds and archives | `mdoctor clean -m xcode` | Mac |
+| Simulators that Xcode can't run, or on older runtimes | `mdoctor clean -m xcode` | Mac |
 | Old iPhone and iPad backups | `mdoctor clean -m ios_backups` | Mac |
 
 These are previews. Before you add `--force` to one, read [what it deletes and how to protect a path](safety.md). `downloads` never deletes.

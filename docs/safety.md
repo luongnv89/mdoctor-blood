@@ -23,12 +23,13 @@ This page is about this program, not about the original mdoctor, which cleans mo
 | `crash_reports` | `.crash`, `.ips` and `.diag` files in `~/Library/Logs/DiagnosticReports` | The same kinds of files in `~/.local/share/apport` | 30 days |
 | `xcode` | `DerivedData` and simulator caches | – | None |
 | `xcode` | `~/Library/Developer/Xcode/Archives` | – | 30 days |
+| `xcode` | [Simulators](#simulators) that Xcode can't run. Those on an older runtime only with `MDOCTOR_ALLOW_SIMULATOR_PRUNE=true` | – | None |
 | `ios_backups` | `~/Library/Application Support/MobileSync/Backup` | – | 90 days |
 | `downloads` | Never deletes. Lists files over 500 MB in `~/Downloads` | The same | 7 days |
 
 With an age limit, an item is deleted when its last change was more days ago. Without one, it is deleted however new it is.
 
-> **`--days N` replaces every limit in the table at once**, and so does `DAYS_OLD_OVERRIDE`. `mdoctor clean --force --days 1` also deletes iOS backups that are a few days old. Use `--days` together with `-m`.
+> **`--days N` replaces every limit in the table at once**, and so does `DAYS_OLD_OVERRIDE`. `mdoctor clean --force --days 1` also deletes iOS backups that are a few days old. Use `--days` together with `-m`. It changes nothing for simulators.
 
 ### Caches that their own tool cleans
 
@@ -121,6 +122,34 @@ If `brew` is on your `PATH`, `dev_caches` runs these two commands last, in this 
 - **The preview can make Homebrew download something.** If it has no package data or no matching Ruby yet, it gets them first, also for a dry run. No setting prevents that.
 - **No module deletes Homebrew's cache itself** as long as Homebrew is installed, also if you moved it with `HOMEBREW_CACHE`. mdoctor asks `brew --cache` where it is. If that gives no answer, only the folder called `Homebrew` among your caches is left alone.
 
+### Simulators
+
+> **A simulator goes with the apps and data in it, for good.** `mdoctor clean --force` also deletes the simulators that Xcode calls unavailable. Look for `Simulator` in the preview.
+
+On a Mac with Xcode, `xcode` asks Xcode's `simctl` for your simulators, of iPhones, iPads and Apple's other devices.
+
+| What goes | When |
+|---|---|
+| Each simulator that Xcode calls unavailable | Always |
+| Each simulator on an older runtime | Only with `MDOCTOR_ALLOW_SIMULATOR_PRUNE=true`. Without it, the preview lists them with their size and leaves them out of the total |
+
+The command for each is `xcrun simctl delete UDID`. The UDID is the ID of that one simulator. The preview shows each one with its name, its system, its size and its command, also without `--verbose`.
+
+- **Unavailable doesn't always mean useless.** Xcode also calls a simulator unavailable when its runtime is only missing or not loaded. If you still need it, install the runtime in Xcode, or [protect the simulator](#protect-a-path).
+- **Older** means older than the newest runtime of the same platform for which you have a simulator that works. With simulators on iOS 17.5 and iOS 18.2, the one on 17.5 is on an older runtime. A runtime whose name mdoctor can't compare, such as that of a beta, is never older. The runtimes themselves stay.
+- **What stays:** every simulator that isn't shut down, whatever its state is called. Also every simulator that isn't in the home folder of the user who runs mdoctor: its folder must be in `~/Library/Developer/CoreSimulator/Devices`, and its data in that folder.
+- **Only what you saw goes.** After you confirm, mdoctor asks for the list again, and once more right before each command. A simulator that runs by then, is gone, or is no longer unavailable or on an older runtime is left out. After each command, a new list says whether the simulator is really gone. Each list can take several seconds.
+- **When in doubt, nothing goes.** If `simctl` fails, takes more than 60 seconds, or gives an answer in which one simulator can't be understood, all simulators stay. The preview gives the reason, and the rest of the cleanup goes on. If that happens during a forced run, or a command is stopped after 10 minutes, mdoctor starts no other command for simulators in that run.
+- **Without Xcode, nothing is asked.** If `xcode-select -p` names no Xcode, `xcrun` would open a dialog to install one, so mdoctor doesn't start it. It says so only if you have simulators.
+- **The size** is the one that `simctl` gives, or what `du` measures if it gives none. If both fail, it is `unknown` and not in the total.
+
+**Your whitelist protects a simulator by its folder,** such as `~/Library/Developer/CoreSimulator/Devices/UDID`. An entry for something in that folder or for a folder above it does the same. The preview then shows the folder with "protected by your whitelist". `--days` doesn't matter here: a simulator has no age limit.
+
+No Mac was available to try this, so two things are not known:
+
+- What `simctl` does with a simulator that starts in the moment after the last list. mdoctor doesn't rely on `simctl` to refuse, so such a simulator can be deleted. Close Xcode and the Simulator app first.
+- Whether the simulators that the list marks as not available are exactly those that `simctl delete unavailable` takes.
+
 ### What comes back and what doesn't
 
 | | What | Comes back |
@@ -131,6 +160,7 @@ If `brew` is on your `PATH`, `dev_caches` runs these two commands last, in this 
 | **Gone for good** | Files that were written in a stopped container, and Docker volumes | Only from a backup |
 | **Gone for good** | Docker images that you built, also if they are the base of one in use | When you build them again, if you still have what they were made from |
 | **Gone for good** | Old versions of Homebrew packages | Homebrew usually installs only the current version |
+| **Gone for good** | Simulators with the apps and data in them | You can make a new, empty one in Xcode if you have its runtime |
 | **Slow** | Large downloads, such as AI models in `~/.cache/huggingface` and Docker images, and package caches | When they are downloaded again. Until then you can't work offline |
 | **Easy** | Other caches, `DerivedData` and Docker's build cache | When the program needs them |
 
@@ -144,7 +174,7 @@ A path is deleted only if it passes every check in [`src/safety.blood`](../src/s
 - otherwise what a symbolic link leads to. A link directly in one of the folders stays too. One deeper inside goes with its folder, but is never followed
 - what your [whitelist](#protect-a-path) protects
 
-What Docker keeps is in no folder that these checks know. It has [its own rules](#docker). So has [Homebrew](#homebrew), whose commands also delete in its own folders outside your home directory.
+What Docker keeps is in no folder that these checks know. It has [its own rules](#docker). So has [Homebrew](#homebrew), whose commands also delete in its own folders outside your home directory, and so have [simulators](#simulators), which only Xcode deletes.
 
 If your home directory is itself in a system folder, such as `/root` or `/var/home/ada`, nothing is deleted at all.
 
@@ -225,7 +255,7 @@ mdoctor can't restore anything. What you can do is find out what is gone, and ge
    Each line has the time, the module and the path. The README describes [the format](../README.md#cleanup-log). When you read it, keep in mind:
 
    - A deleted folder is one line. The files that were in it are not named.
-   - `cleaned` means that a tool removed files in that folder, or that thing in Docker, or that Homebrew's command ended well, with the `command` in the line.
+   - `cleaned` means that a tool removed files in that folder, or that thing in Docker, or deleted that simulator, or that Homebrew's command ended well, with the `command` in the line.
    - The log doesn't name what Homebrew removed. The list that the run showed before its question does.
    - `failed` can mean that a part of a folder is gone.
    - Older lines are in `cleanup.jsonl.1`. Lines older than those are lost, because each file holds at most 1 MiB.
@@ -239,7 +269,7 @@ mdoctor can't restore anything. What you can do is find out what is gone, and ge
    | `dev_caches` | Install or build your project again. For your own Maven packages, run `mvn install` in their projects |
    | `reclaim`, and Docker in `dev_caches` | Pull or build the image again, and start a new container from it. The log has the name of each. For files in a container or volume, use a backup |
    | Homebrew in `dev_caches` | Run `brew install NAME` for a package. It installs the current version |
-   | `xcode` | `DerivedData` comes back with the next build, an archive only from a backup |
+   | `xcode` | `DerivedData` comes back with the next build, an archive only from a backup. Make a new simulator in Xcode. For the data in the old one, use a backup |
    | `trash`, `ios_backups`, `logs`, `crash_reports` | Use a backup |
 
    Look in your backups soon, because old ones are often removed over time. Many backup programs leave out caches and the Trash.
@@ -260,3 +290,4 @@ If mdoctor deleted something that this page says is left alone, please [report i
 - You can get back less space than the sizes say, for example when files are shared by hard links. The size of a Docker image includes the layers that it shares with others, so the total for images is the most you can get back.
 - Removing things from Docker is tested only with a made-up Docker. With a real one, only the preview has been run.
 - The same goes for Homebrew, whose preview has been run only on Linux.
+- Xcode's `simctl` was never run on a real Mac by this project, also not for a preview. What mdoctor expects from it comes from public sources, and [some things are not known](#simulators).

@@ -13,6 +13,7 @@ The first version: [mdoctor](https://github.com/luongnv89/mdoctor) 5.0.0, rewrit
 - `clean` cleans the caches of pip, uv, pre-commit, Go, Yarn 1 and CocoaPods with [the command of the tool](docs/safety.md#caches-that-their-own-tool-cleans). A tool that is missing or fails is reported, and its files stay.
 - `clean` removes stopped containers and unused images of [Docker](docs/safety.md#docker), with the new module `reclaim`, and its build cache with `dev_caches`. Volumes go only with `MDOCTOR_ALLOW_DOCKER_PRUNE=true`, and `MDOCTOR_DOCKER_SAFE_PRUNE=false` leaves all of it alone.
 - `clean` lets [Homebrew](docs/safety.md#homebrew) remove old versions, old downloads and packages that nothing needs, with `dev_caches`. The preview shows what Homebrew lists.
+- `clean` deletes the [simulators](docs/safety.md#simulators) that Xcode can't run, with `xcode`. Those on older runtimes are only listed with their size, and go with `MDOCTOR_ALLOW_SIMULATOR_PRUNE=true`. A simulator that isn't shut down stays.
 - `fix` prints the commands that solve a problem, and never runs them.
 - `diagnose` finds out why a machine is slow.
 - `benchmark` measures disk, network and CPU speed.
