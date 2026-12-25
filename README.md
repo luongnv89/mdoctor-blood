@@ -205,7 +205,12 @@ A value of the first five that can't be understood stops `clean` with status 2, 
 | `MDOCTOR_BENCH_HOST` | Host to look up and to fetch over HTTPS. It can't start with `-` | `example.com` |
 | `MDOCTOR_BENCH_DIR` | Existing, writable folder for the test files | `~/.cache/mdoctor`, on a Mac `~/Library/Caches/mdoctor` |
 
-A disk test that would measure memory is skipped with the reason: the folder is on a file system in memory, or `dd` can't flush the file or read it past the page cache.
+A disk test that would measure memory is skipped with the reason: the folder is on a file system in memory, or `dd` can't flush the file or read it past the page cache. For an overlay, the file system that holds its upper folder counts. On ZFS the read test is always skipped, because ZFS can answer reads from its own cache in memory.
+
+Two cases can't be told apart from a disk:
+
+- An overlay whose upper folder is not in the mount table of this system, as in a container or on some live systems, is measured, even if that folder is in memory or on ZFS.
+- On a file system that compresses, such as ZFS or Btrfs, the write can look faster than the disk, because the test file is only zeros.
 
 The test files are in a private folder of their own. They are removed at the end, and also when you press Ctrl-C or the run gets a HUP, TERM or QUIT signal. Only `kill -9` or a crash can leave a `mdoctor-bench.*` folder behind; you can delete it.
 
