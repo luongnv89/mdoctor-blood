@@ -140,3 +140,132 @@ test "a command is one item, with a line for each folder it cleans" {
         assert seen == ["/a cleaned  tool clean 'x y'", "/b cleaned  tool clean 'x y'", "/c failed why other"]
     }
 }
+
+/// Lets another run overtake the next write. It is outside `FOLDER`, whose files are counted.
+priv const WAITING: str = "/waiting"
+
+/// Another run that starts a new file just after this one has opened the log, once: when `WAITING` is
+/// there. It has already written `records` to the new file, or not yet made it when they are empty.
+priv layer std.sys.Fs.Rotated(records: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        errdefer { std.sys.Fs.close(move fd) ?? () }
+        if std.sys.Fs.exists(WAITING)? {
+            std.sys.Fs.remove(WAITING)?
+            std.sys.Fs.rename(file(HOME), older_file(HOME))?
+            if !records.is_empty() { std.sys.write_text(file(HOME), records)? }
+        }
+        fd
+    }
+    ..
+}
+
+/// Whether the folder holds the log and the older file, each within the limit, and nothing else.
+priv fn two_files() -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in [file(HOME), older_file(HOME)] {
+        if std.sys.Fs.lstat(f)?.len > LIMIT { return false }
+    }
+    std.sys.Fs.list(FOLDER)?.len() == 2
+}
+
+test "two runs at the limit lose no record and give no warning" {
+    let full = std.text.repeat("x", LIMIT)
+    // A full file, and one that has room for the record of this run but not for a longer one.
+    for before in [full.clone(), std.text.repeat("x", LIMIT - line("/a").len())] {
+        // What the other run wrote to the new file. When that is full too, it becomes the older one.
+        for records in ["", line("/other"), "${line("/other")}${line("/é $$HOME")}", full.clone()] {
+            provide { std.sys.MemFs, std.sys.Fs.OnlyPrivate, std.sys.Stdio.Capture } {
+                fill(before.len())?
+                std.sys.write_text(WAITING, "")?
+                let l = Log.start(HOME, ["trash"])
+                provide { std.sys.Fs.Rotated(records) } { for p in ["/a", "/b"] { put(mut l, p) } }
+                let (older, newer) = if records == full { (full.clone(), "") } else { (before.clone(), records.clone()) }
+                assert std.sys.Stdio.Capture.stderr_text()? == "" && l.complete()
+                assert std.sys.Fs.read_text(older_file(HOME))? == older
+                assert std.sys.Fs.read_text(file(HOME))? == "$newer${line("/a")}${line("/b")}"
+                assert two_files()?
+            }
+        }
+    }
+}
+
+/// Fails to write to the log or rename it while another run could lock it.
+priv layer std.sys.Fs.LogHeld: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        locked()?
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        locked()?
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+priv fn locked() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file(HOME)), .ReadWriteNoFollow, 384)?
+    defer std.sys.Fs.close(move fd)?
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Ok(_) { fail std.sys.io_of(std.os.EBUSY, "not locked") }
+}
+
+test "the log is written and renamed only while it is locked" {
+    for overtaken in [false, true] {
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            fill(LIMIT)?
+            if overtaken { std.sys.write_text(WAITING, "")? }
+            let l = Log.start(HOME, ["trash"])
+            provide { std.sys.Fs.Rotated(line("/other")), std.sys.Fs.LogHeld } { put(mut l, "/a") }
+            assert std.sys.Stdio.Capture.stderr_text()? == "" && l.complete()
+            assert std.sys.Fs.read_text(file(HOME))?.ends_with(line("/a")) && two_files()?
+        }
+    }
+}
+
+/// A disk that lacks locks, or ids for open files or for paths.
+priv layer std.sys.Fs.Lacking(locks: bool, open_ids: bool, path_ids: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if locks { fail std.sys.io_of(std.os.ENOSYS, "") }
+        std.sys.Fs.lock(fd, how)?
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if open_ids { st.inode = 0 }
+        st
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if path_ids { st.inode = 0 }
+        st
+    }
+    ..
+}
+
+test "records are logged and a full file renamed where files have no locks or no ids" {
+    for (locks, open_ids, path_ids) in [(true, true, false), (false, false, true), (true, true, true)] {
+        provide { std.sys.MemFs, std.sys.Fs.Lacking(locks, open_ids, path_ids), std.sys.Stdio.Capture } {
+            fill(LIMIT)?
+            let l = Log.start(HOME, ["trash"])
+            for p in ["/a", "/b"] { put(mut l, p) }
+            assert l.complete() && two_files()?
+            assert std.sys.Fs.read_text(file(HOME))? == "${line("/a")}${line("/b")}"
+        }
+    }
+}
+
+/// Doesn't let anyone look at the log.
+priv layer std.sys.Fs.Unseen: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == file(HOME) { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+test "a log that can't be looked at gives one warning, and the counts go on" {
+    provide { std.sys.MemFs, std.sys.Fs.Unseen, std.sys.Stdio.Capture } {
+        let l = Log.start(HOME, ["trash"])
+        for p in ["/a", "/b"] { put(mut l, p) }
+        assert !l.complete() && l.counts[0].deleted == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == "mdoctor: could not write the cleanup log ${file(HOME)}: Permission denied. The cleanup goes on without it.\n"
+    }
+}

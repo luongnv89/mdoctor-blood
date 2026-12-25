@@ -111,7 +111,7 @@ priv fn replace(home: str, text: str) -> bool needs { std.sys.Fs } fails { std.s
 
 /// Whether `path` still names the file open as `fd`. Where files have no id there is no way to tell,
 /// and the answer is yes: a no would make the caller try for ever.
-priv fn still_at(path: str, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn still_at(path: str, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let now = try { std.sys.Fs.lstat(path)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => return false,
         e => fail e,
