@@ -102,8 +102,8 @@ The [guidebook](docs/guidebook.md) says which command fits which problem.
 | `mdoctor update` | Installs the latest release after verifying it. `--check` only says whether there is a newer one. |
 | `mdoctor info` | Shows the user, the shell, the CPU, the system, memory and disk, and the versions of installed tools such as Git, pip and Java. |
 | `mdoctor list` | Lists all modules. |
-| `mdoctor history` | Shows the last 10 scores, `mdoctor history 30` the last 30: how each differs from the run before, its rating, and whether the newest one dropped. |
-| `mdoctor help` | Shows the commands with their options, and the risk of each cleanup module and fix target. |
+| `mdoctor history` | Shows the last 10 scores, `mdoctor history 30` the last 30: how each differs from the run before, its rating (left out on a narrow terminal), and whether the newest one dropped. |
+| `mdoctor help` | Shows the commands with their options, the risk of each cleanup module and fix target, and what the [risk levels](#risk-levels) mean. |
 | `mdoctor help clean` | Shows the help for one command, like `mdoctor clean --help`. |
 
 `--debug` works with every command. It writes a line to stderr for each program mdoctor ran, so `--json` output stays valid:
@@ -115,7 +115,20 @@ $ mdoctor check -m disk --json --debug > report.json
 
 `result` is `exit:` with the exit status, `timed-out`, `not-started` or `stopped` (by a signal to mdoctor). Programs that run together are listed when all of them have ended.
 
-A full check pings 1.1.1.1 and github.com, looks up google.com, and asks your package managers for updates. It saves the score in `~/.mdoctor-blood/history.jsonl` and a [report](#report).
+A full check pings 1.1.1.1 and github.com, looks up google.com, and asks your package managers for updates. It saves the score in `~/.mdoctor-blood/history.jsonl` and a [report](#report). If the score can't be saved, mdoctor says why and what to do on stderr. The earlier scores and the exit status don't change.
+
+### Risk levels
+
+The level beside a command or module says how much it can change:
+
+| Level | Meaning |
+|---|---|
+| `SAFE` | only shows information; writes nothing but mdoctor's own files |
+| `LOW` | a small step, such as clearing a cache or restarting a service |
+| `MED` | a bigger step, such as emptying the Trash or rebuilding an index |
+| `HIGH` | can delete things that can't be made again |
+
+No level promises that a deleted file comes back. The [safety guide](docs/safety.md#risk-levels) says more.
 
 ### Report
 
@@ -146,7 +159,7 @@ A folder that can't be measured within 2 minutes is named and is not in the tota
 
 ### Output on a terminal and in a pipe
 
-On a terminal, `check`, `clean`, `list`, `history`, `info`, `fix`, `diagnose` and `benchmark` draw boxes, tables and meters that fit its width. Below 30 columns there are no frames. The commands that `fix` prints are never framed or wrapped, so you can copy them.
+On a terminal, `check`, `clean`, `list`, `history`, `info`, `fix`, `diagnose` and `benchmark` draw boxes, tables and meters that fit its width. Below 30 columns there are no frames. When the table of `history` doesn't fit, it leaves out the rating, then also the warnings and failures, so that the other values stay under their headings. If even that doesn't fit, each run takes several lines with all its values. The commands that `fix` prints are never framed or wrapped, so you can copy them.
 
 In a pipe or a file the output is plain text: no boxes, no colors unless `FORCE_COLOR` is on, and the same lines whatever the width. `list` and `history` are then separated by tabs. `--json` is never styled.
 
@@ -157,6 +170,8 @@ $ mdoctor history 2 2> /dev/null | cut -f 2,3
 81	up
 74	down
 ```
+
+If the history can't be read, mdoctor says why on stderr, with the path of the file. It then writes nothing to stdout, also on a terminal, and ends with status 1.
 
 ### Environment variables
 
@@ -190,7 +205,7 @@ A value of the first five that can't be understood stops `clean` with status 2, 
 | Status | Meaning |
 |---|---|
 | 0 | Done. Also a preview, a cancelled menu, a "no" to the question whether to delete, and `check`, `diagnose` or `benchmark` whatever they find, also when a benchmark test failed or was skipped |
-| 1 | Something failed: a file could not be read or deleted, a tool could not clean its cache, Docker, Homebrew or Xcode could not remove something, the whitelist can't be used, a benchmark could not remove its test files, or an update failed. Also `clean --force` when nobody answered the question or there was no terminal to ask it |
+| 1 | Something failed: a file could not be read or deleted, `history` could not read the saved scores, a tool could not clean its cache, `sudo` refused, Docker, Homebrew or Xcode could not remove something, the whitelist can't be used, a benchmark could not remove its test files, or an update failed. Also `clean --force` when nobody answered the question or there was no terminal to ask it |
 | 2 | Wrong command line, unknown command or module, wrong answer to the menu, or a variable that `clean` can't understand. Nothing was done |
 | 129, 130, 131, 143 | A HUP, INT (Ctrl-C), QUIT or TERM signal stopped `benchmark` or `update`, or `clean --force` while a tool cleaned its cache |
 
@@ -203,7 +218,12 @@ A value of the first five that can't be understood stops `clean` with status 2, 
 | `MDOCTOR_BENCH_HOST` | Host to look up and to fetch over HTTPS. It can't start with `-` | `example.com` |
 | `MDOCTOR_BENCH_DIR` | Existing, writable folder for the test files | `~/.cache/mdoctor`, on a Mac `~/Library/Caches/mdoctor` |
 
-A disk test that would measure memory is skipped with the reason: the folder is on a file system in memory, or `dd` can't flush the file or read it past the page cache.
+A disk test that would measure memory is skipped with the reason: the folder is on a file system in memory, or `dd` can't flush the file or read it past the page cache. For an overlay, the file system that holds its upper folder counts. On ZFS the read test is always skipped, because ZFS can answer reads from its own cache in memory.
+
+Two cases can't be told apart from a disk:
+
+- An overlay whose upper folder is not in the mount table of this system, as in a container or on some live systems, is measured, even if that folder is in memory or on ZFS.
+- On a file system that compresses, such as ZFS or Btrfs, the write can look faster than the disk, because the test file is only zeros.
 
 The test files are in a private folder of their own. They are removed at the end, and also when you press Ctrl-C or the run gets a HUP, TERM or QUIT signal. Only `kill -9` or a crash can leave a `mdoctor-bench.*` folder behind; you can delete it.
 
@@ -226,7 +246,7 @@ A command of a tool follows the same rules, in [`src/tools.blood`](src/tools.blo
 - The command names its folder itself, so it cleans the folder in the preview and no other, whatever the settings of the tool say.
 - It is not run if your whitelist covers the folder or anything inside it, or if the folder is outside the known ones.
 - It gets no option such as `--force` that turns off a check of the tool.
-- None needs `sudo`. One that does would have to say so, and would fail instead of asking for a password.
+- Only the two for the [package caches](docs/safety.md#system-package-caches) of apt and pacman use `sudo`. They start as `sudo -n`, which fails instead of asking for a password.
 - If it fails, takes more than 10 minutes or removes nothing, that is a failure.
 
 Docker's containers, images, build cache and volumes are in no folder of yours, so other checks take the place of the whitelist. mdoctor offers only what no running container uses, which can include the base of an image in use. It names each thing in a command of its own, keeps Docker from removing more than that, and never forces it. It talks only to a Docker on this machine. [What goes and what stays](docs/safety.md#docker).
@@ -234,6 +254,10 @@ Docker's containers, images, build cache and volumes are in no folder of yours, 
 Homebrew's commands can't be held to one folder either. The preview shows what Homebrew itself says that it would remove. mdoctor runs a command only if that list is still the same right before, and if your whitelist protects nothing in Homebrew's folders. Homebrew also removes a few kinds of files that it doesn't list. [What goes and how to keep it](docs/safety.md#homebrew).
 
 Xcode's simulators are deleted by Xcode's own `simctl`, on a Mac only. mdoctor names each one in a command of its own. It leaves alone every simulator that isn't shut down, isn't in your home folder or is protected by your whitelist, and looks again right before each command. Those on an older runtime are only listed, unless you set `MDOCTOR_ALLOW_SIMULATOR_PRUNE=true`. [What goes and what stays](docs/safety.md#simulators).
+
+The package caches of apt and pacman belong to root. `apt` empties `/var/cache/apt/archives`, and `pacman` lets `paccache` remove old versions from `/var/cache/pacman/pkg`. Each command names its folder, so it leaves another one alone, also when root's settings name that. mdoctor uses `sudo` only in a forced run and after you confirmed, and never asks for your password: run `sudo -v` in the same terminal right before. If `sudo` refuses, that is a failure of this one module, and the others go on. [What goes and what can go wrong](docs/safety.md#system-package-caches).
+
+**mdoctor never removes an installed package of your system**, also with `--force`. `apt` and `pacman` list those that nothing needs, with the command for you to run. [Why it doesn't remove them](docs/safety.md#why-packages-are-only-listed).
 
 The [safety guide](docs/safety.md#caches-that-their-own-tool-cleans) lists the commands, and why npm, pnpm, conda and others have none here.
 
@@ -253,6 +277,7 @@ Deleted items don't go to the Trash and can't be restored. Most caches are made 
 - your own packages that `mvn install` put in `~/.m2/repository`
 - stopped Docker containers with the files that were written in them, images that you built yourself, and Docker volumes if you allowed them
 - old versions of Homebrew packages
+- old versions of packages in the cache of pacman, and packages in the cache of apt that no repository has any more
 - simulators, with the apps and data in them
 
 The [safety and recovery guide](docs/safety.md) says what each module deletes, how to protect a path, and what to do when something you need is gone.
@@ -266,7 +291,7 @@ A forced run adds one JSON object per line to `~/.mdoctor-blood/cleanup.jsonl`, 
 {"timestamp":"2026-01-02T03:04:06Z","module":"dev_caches","path":"/home/ada/.cache/pip","outcome":"cleaned","reason":"","command":"env PIP_CACHE_DIR=/home/ada/.cache/pip pip3 cache purge"}
 ```
 
-`outcome` is `deleted`, `cleaned`, `failed` or `skipped`. For the last two, `reason` says why. `cleaned` means that the tool's own `command` removed files in the folder, which can still be there, or that Docker, Homebrew or Xcode removed something. A command has one line for each folder it cleans, and counts as one item. For something in Docker, `path` is its name, such as `Docker container web (0123456789ab)`. For Homebrew it is `Homebrew cleanup` or `Homebrew packages that nothing needs`. For a simulator it is its name, such as `Simulator Test Phone (iOS 17.5, 0A1B2C3D)`. Skipped is what mdoctor left alone, such as the cache of a running app, and what changed after the preview.
+`outcome` is `deleted`, `cleaned`, `failed` or `skipped`. For the last two, `reason` says why. `cleaned` means that the tool's own `command` removed files in the folder, which can still be there, or that Docker, Homebrew, Xcode or a command with `sudo` removed something. A command has one line for each folder it cleans, and counts as one item. For something in Docker, `path` is its name, such as `Docker container web (0123456789ab)`. For Homebrew it is `Homebrew cleanup` or `Homebrew packages that nothing needs`. For a simulator it is its name, such as `Simulator Test Phone (iOS 17.5, 0A1B2C3D)`. For a package cache it is `Everything in /var/cache/apt/archives` or `Old packages in /var/cache/pacman/pkg`. Skipped is what mdoctor left alone, such as the cache of a running app, and what changed after the preview.
 
 - A file holds at most 1 MiB. Then it becomes `cleanup.jsonl.1`, which replaces the one before, so there are never more than two.
 - The paths are private, so only you can read the files.
@@ -277,7 +302,7 @@ A forced run adds one JSON object per line to `~/.mdoctor-blood/cleanup.jsonl`, 
 | | Original (Bash) | This version |
 |---|---|---|
 | `check` | 20 modules on macOS, 18 on Debian and Arch | The same modules, with a few findings left out (see below) |
-| `clean` | 14 modules on macOS | 10: trash, caches, logs, downloads (lists only), crash_reports (lists only in the Linux system folders), ios_backups, browser, xcode, dev_caches, reclaim (Docker only) |
+| `clean` | 14 modules on macOS | 10: trash, caches, logs, downloads (lists only), crash_reports (lists only in the Linux system folders), ios_backups, browser, xcode, dev_caches, reclaim (Docker only). On Debian also apt and on Arch also pacman (the cache only) |
 | `fix` | 9 targets on macOS | The same targets. `wifi` says when it finds no Wi-Fi interface instead of assuming `en0`, and `pacman` doesn't list unmerged configuration files |
 | `diagnose` | Yes | The same default limits. A signal that can't be read is shown as unavailable, never as healthy |
 | `benchmark` | Yes | The same tests and sizes. `/tmp` is refused also when `MDOCTOR_BENCH_DIR` names it, and a failed `dd` is shown as failed, not as a speed |
@@ -291,7 +316,8 @@ Other differences:
 - **Docker is cleaned one thing at a time.** With `MDOCTOR_ALLOW_DOCKER_PRUNE=true` the original runs `docker system prune`, which can also delete what no preview showed. This version removes each unused volume by its name, and leaves a Docker on another machine alone.
 - **Homebrew's list comes first.** The preview shows what `brew cleanup -s` and `brew autoremove` would remove, and a list that changes after it stops the command.
 - **Simulators are deleted one at a time.** The original runs `simctl delete unavailable`, which chooses itself what goes. This version names each simulator, and shows it first.
-- **Some cleanups are left out.** Git worktrees, system packages, old `node_modules` and build output.
+- **Unused system packages are only listed.** The original removes them with `apt` or `pacman`. This version only cleans the caches, and [says why](docs/safety.md#why-packages-are-only-listed). It never asks for your password, so an unattended `clean --force --yes` without the right to use `sudo` ends with status 1 when there is something in the package cache to clean.
+- **Some cleanups are left out.** Git worktrees, old `node_modules` and build output.
 - **Exit status 2 for a wrong command line.** The original mostly uses 1.
 - **An answer from a pipe doesn't count.** `echo y | mdoctor clean --force` is refused with status 1. Use `--yes` or `MDOCTOR_ASSUME_YES=true`.
 - **An unclear `MDOCTOR_ASSUME_YES` stops the run.** The original warns and asks.
@@ -299,7 +325,7 @@ Other differences:
 - **`FORCE_COLOR` draws no boxes in a pipe.** The original draws them there too. This version only adds colors to the plain text.
 - **Scores can differ.** The formula is the same, but a large folder counts once instead of once more for each large folder inside it, and the applications over 1 GB are one warning that names them all. Docker that is installed but can't be reached is a warning in both `devtools` and `containers`, as in the original, so it costs 8 points in a full check. Pending updates on Arch are a warning only in `updates`; `pacman` just gives their number, where the original warns a second time.
 - **The network check tells a little more.** Dropped packets are also counted on Linux, and proxies set in environment variables are also reported on macOS: the names of the variables, never their values.
-- **Less is collected.** Public IP address and Wi-Fi signal are not looked up, and no `sudo` is used. So firewall rules that only root can read are not counted.
+- **Less is collected.** Public IP address and Wi-Fi signal are not looked up, and no check uses `sudo`. So firewall rules that only root can read are not counted.
 
 ### Speed
 
@@ -319,8 +345,8 @@ Checks that mostly wait for other programs gain little: `updates` takes about 20
 
 | | macOS (Apple Silicon) | Ubuntu 24.04 (arm64) | Arch |
 |---|---|---|---|
-| Tests, build, `check`, `clean` preview | Run | Run | Not run |
-| `clean --force` on real files | **Not run yet** | Run in a container | Not run |
+| Tests, build, `check`, `clean` preview | Run | Run | Only the preview of `pacman`, in an emulated container |
+| `clean --force` on real files | **Not run yet** | Run in a container | Only `pacman`, in an emulated container |
 | `benchmark` | **Not run yet** | Run | Not run |
 | Install and uninstall scripts, `update` | **Not run yet** | Run with a made-up release | Not run |
 

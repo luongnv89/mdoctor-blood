@@ -81,6 +81,7 @@ start() {
     mkdir -p "$work/home" "$work/release"
     export HOME="$work/home" RELEASE="$work/release" SYSTEM=Linux MACHINE=x86_64 PATH="$work/fake:$clean_path"
     unset MDOCTOR_BIN_DIR MDOCTOR_BINARY_NAME
+    locale=
     bin=$HOME/.local/bin
     release 1.2.3
 }
@@ -91,12 +92,12 @@ fail() {
     sed 's/^/      /' "$work/out"
 }
 
-# Runs script $1 with the other arguments and keeps its output and exit status.
+# Runs script $1 with the other arguments and keeps its output and exit status. In the language setting $locale, if set.
 run() {
     script=$1
     shift
     status=0
-    sh "$root/$script" "$@" >"$work/out" 2>&1 </dev/null || status=$?
+    env ${locale:+"LC_ALL=$locale"} sh "$root/$script" "$@" >"$work/out" 2>&1 </dev/null || status=$?
 }
 
 ok() { [ "$status" = 0 ] || fail "exit status $status instead of 0"; }
@@ -243,6 +244,14 @@ ok
 [ -d "$HOME/my tools" ] || fail "removes the folder"
 [ -z "$(ls -A "$HOME/my tools")" ] || fail "does not remove the program"
 
+start "a name may have every kind of allowed character"
+run install.sh --name My_tool-1.2
+ok
+prints "$bin/My_tool-1.2" "mdoctor 1.2.3 (Blood)"
+run uninstall.sh --name My_tool-1.2
+ok
+[ ! -e "$bin/My_tool-1.2" ] || fail "does not remove the program"
+
 start "the variables choose too, and an option wins"
 export MDOCTOR_BIN_DIR="$HOME/a" MDOCTOR_BINARY_NAME=blood
 run install.sh
@@ -306,6 +315,14 @@ for script in install.sh uninstall.sh; do
         refused 2
         says "the name may only have"
     done
+    # Here a range such as a-z can hold accented letters. A machine without this setting uses plain ones.
+    locale=en_US.UTF-8
+    for n in é É ñ; do
+        run "$script" --name "$n"
+        refused 2
+        says "the name may only have"
+    done
+    locale=
     run "$script" --help
     ok
     says "--name NAME"

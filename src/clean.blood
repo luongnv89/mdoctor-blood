@@ -19,7 +19,7 @@ pub struct Skipped {
 pub struct Note {
     pub heading: str
     pub size: str
-    /// The file, or the name of something that isn't a file.
+    /// The file, or the name of something that isn't a file. That can have no size.
     pub path: str
     /// What is said about it. It is the same for all notes under a heading.
     pub remark: str = LISTED_ONLY
@@ -29,7 +29,7 @@ pub struct Note {
 pub const LISTED_ONLY: str = "(listed only — delete it yourself)"
 
 /// One line about the file, which ends with `remark`.
-pub fn Note.text(n: Note, remark: str) -> str { "${n.size}  ${n.path} $remark" }
+pub fn Note.text(n: Note, remark: str) -> str { "${if n.size.is_empty() { "" } else { "${n.size}  " }}${n.path} $remark" }
 
 pub struct Plan {
     pub targets: Vec<Target>
@@ -39,7 +39,7 @@ pub struct Plan {
     /// The files that are only listed. Those with the same heading follow each other.
     pub notes: Vec<Note>
     /// The size of each item of `commands` in kibibytes, by its label, and of what it lists, by
-    /// `Item.part`. Only those that the tool gave.
+    /// `Item.part`. Only those that the tool gave. For a package cache, also that of its folder, by the path.
     pub sizes: Map<str, u64>
     /// Why kinds of items of Docker are not among the commands.
     pub gaps: Vec<mdoctor.docker.Gap>
@@ -70,6 +70,8 @@ pub struct Context {
     pub docker: mdoctor.docker.Found
     /// Empty without a Mac, or when the plan doesn't cover `xcode`.
     pub simulators: mdoctor.simulators.Found
+    /// `.None` when the plan covers no package manager.
+    pub packages: Option<mdoctor.packages.Found>
     pub now_ns: i64
     /// Replaces each module's own age limit.
     pub days: Option<u64>
@@ -293,6 +295,7 @@ pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
         },
         "crash_reports" => crash_reports(c, mut p),
         "reclaim" => docker_items(module, c, mut p),
+        "apt" | "pacman" => package_items(c, mut p),
         "downloads" => downloads(c, mut p),
         "browser" => for b in browsers(c.host) {
             if in_use(c, b) is .Some(name) {
@@ -316,11 +319,17 @@ priv fn tool_caches(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
             if (seen.any { s => mdoctor.safety.covers(s, real) }) { continue }
             seen.push(real)
             match t.command(module, c.programs.lookup(t.name), d) {
-                .Ok(x) => if !x.filled.is_empty() { p.commands.push(x.clone()) },
+                .Ok(x) => if x.filled.is_empty() { () } else if at_work(c, t) is .Some(why) { p.leave(d, why) } else { p.commands.push(x.clone()) },
                 .Err(why) => if mdoctor.tools.removable([d.clone()], t.parts, 1) > 0 { p.leave(d, why) },
             }
         }
     }
+}
+
+/// Why the folders of `t` must be left alone right now.
+priv fn at_work(c: Context, t: mdoctor.tools.Tool) -> Option<str> {
+    let .Some(name) = t.busy.find { b => runs(c, b) } else { return .None }
+    .Some(if c.running is .None { "can't tell whether $name is running" } else { "$name is running" })
 }
 
 /// Plans what `module` removes from Docker. Each reason why something is not offered has one line, in
@@ -350,6 +359,18 @@ priv fn homebrew_items(c: Context, mut p: Plan) {
         p.commands.push(o.command.clone())
     }
     for g in c.homebrew.gaps { p.leave(g.kind.label(), g.why) }
+}
+
+/// Plans the command that empties the cache of the package manager, or leaves it alone with the reason. Packages that
+/// nothing needs are only notes, so nothing can remove them.
+priv fn package_items(c: Context, mut p: Plan) {
+    let .Some(f) = c.packages else { return }
+    if f.offer is .Some(o) {
+        o.sizes.for_each { part, kb => p.sizes.insert(part.clone(), kb) }
+        p.commands.push(o.command.clone())
+    }
+    for l in f.left { p.leave(l.label, l.why) }
+    for name in f.unused { p.notes.push(Note { heading: mdoctor.packages.UNUSED, size: "", path: name.clone(), remark: f.kind.remark() }) }
 }
 
 /// What is said about a simulator on an older runtime.
@@ -538,10 +559,12 @@ priv fn list_crash(c: Context, path: str, mut p: Plan) needs { std.sys.Fs } {
     if old_crash(c, path, mut p) is .Some(bytes) { p.list_only("Crash reports and core dumps", path, bytes, c.host.home) }
 }
 
-/// Shows a file of `bytes` bytes under `heading`. A small file counts as 1 KB, not as nothing.
+/// `bytes` in kibibytes. A small file counts as 1 KB, not as nothing.
+pub fn kb(bytes: u64) -> u64 { bytes / 1024 + (if bytes % 1024 > 0 { 1 } else { 0 }) }
+
+/// Shows a file of `bytes` bytes under `heading`.
 priv fn Plan.list_only(mut p: Plan, heading: str, path: str, bytes: u64, home: str) {
-    let kb = bytes / 1024 + (if bytes % 1024 > 0 { 1 } else { 0 })
-    p.notes.push(Note { heading: heading.clone(), size: mdoctor.text.size(kb), path: mdoctor.text.tilde(path, home) })
+    p.notes.push(Note { heading: heading.clone(), size: mdoctor.text.size(kb(bytes)), path: mdoctor.text.tilde(path, home) })
 }
 
 /// Large old files in Downloads are only listed. mdoctor never deletes there.
@@ -606,7 +629,7 @@ pub fn dropped_commands(a: Vec<mdoctor.tools.Command>, b: Plan) -> Vec<Skipped> 
         let .Some(item) = x.item else { continue }
         let why: Option<str> = match item.kind {
             .Docker(kind) => if (b.gaps.find { g => g.kinds.contains(kind) }) is .Some(g) { .Some(g.why.clone()) } else { .None },
-            .Homebrew(_) => b.why_left(item.label),
+            .Homebrew(_) | .Package(_) => b.why_left(item.label),
             .Simulator(_) => if b.why_left(item.label) is .Some(own) { .Some(own) } else { b.no_simulators.clone() },
         }
         v.push(Skipped { module: x.module.clone(), path: x.place(), why: why ?? CHANGED.clone() })

@@ -99,6 +99,18 @@ test "memory is never measured as a disk" {
     for kind in ["ext4", "apfs", "btrfs"] { assert not_a_disk(kind) is .None }
 }
 
+test "reads on ZFS are never measured, not even past the page cache" {
+    let a = good()
+    let out = provide { Fakes, Canned(a.clone(), "") } { output("zfs", false, .Ok("example.com"), false)? }
+    assert out.contains("Write: 512.0 MB/s") && out.contains("Read: skipped, ZFS can answer reads from its own cache in memory") && !out.contains("Read: 1024")
+    // On a Mac, `purge` doesn't help either.
+    failed(mut a, TRY_DIRECT, 1, "dd: unknown iflag direct")
+    took(mut a, "purge", 10)
+    took(mut a, READ, 250)
+    let on_mac = provide { Fakes, Canned(a.clone(), "") } { output("zfs", true, .Ok("example.com"), false)? }
+    assert on_mac.contains("Write: 512.0 MB/s") && on_mac.contains("Read: skipped, ZFS ") && !on_mac.contains("Read: 1024")
+}
+
 test "without a flush there is no disk result, without a cache bypass no read result" {
     let a = good()
     for way in ["fdatasync", "fsync", "osync"] { failed(mut a, "$PROBE$way", 1, "dd: unknown conversion $way\nmore") }
@@ -256,6 +268,51 @@ test "file system types on Linux" {
     assert kind(linux(), "/data", "", mounts) == "xfs"
     assert kind(linux(), "/mnt/a b", "", mounts) == "tmpfs"
     assert kind(linux(), "/x", "", "") == "" && kind(linux(), "/x", head, "junk\n") == ""
+}
+
+/// The type of `/x` on an overlay with these mount options, next to these other mounts.
+priv fn over(options: str, others: str) -> str { kind(linux(), "/x", "", "/dev/sda1 / ext4 rw 0 0\n$others\noverlay /x overlay $options 0 0\n") }
+
+test "an overlay has the type of the file system that holds its upper folder" {
+    let df = "Filesystem     Type  1024-blocks      Used Available Capacity Mounted on\noverlay        overlay     1024         0      1024       0% /x\n"
+    let mounts = "/dev/sda1 / ext4 rw 0 0\ntmpfs /run tmpfs rw 0 0\noverlay /x overlay rw,lowerdir=/a:/b,upperdir=/run/up,workdir=/run/work 0 0\n"
+    for out in [df, ""] {
+        let k = kind(linux(), "/x/cache", out, mounts)
+        assert k == "tmpfs"
+        assert not_a_disk(k) is .Some(why) && why.contains("in memory (tmpfs)")
+    }
+    assert over("rw,upperdir=/home/up,workdir=/home/work", "tmpfs /run tmpfs rw 0 0") == "ext4"
+    assert over("rw,upperdir=/tank/up,workdir=/tank/work", "tank /tank zfs rw 0 0") == "zfs"
+}
+
+test "an overlay whose upper folder can't be found is measured" {
+    let id = "3f1c"
+    let layers = "/var/lib/docker/overlay2"
+    let container = "overlay / overlay rw,relatime,lowerdir=$layers/l/AB:$layers/l/CD,upperdir=$layers/$id/diff,workdir=$layers/$id/work 0 0\nproc /proc proc rw 0 0\ntmpfs /dev tmpfs rw 0 0\n"
+    assert kind(linux(), DIR, "", container) == "overlay"
+    let df = "Filesystem     Type  1024-blocks      Used Available Capacity Mounted on\noverlay        overlay     1024         0      1024       0% /\n"
+    for mounts in ["", container, "/dev/sda1 / ext4 rw,upperdir=/ 0 0\n", "overlay / overlay\n", "overlay /home overlay rw,upperdir=/up 0 0\n"] { assert kind(linux(), DIR, df, mounts) == "overlay" }
+    // Only an absolute `upperdir` counts, and no option that ends the same way.
+    for options in ["ro,lowerdir=/a:/b", "rw,upperdir=up", "rw,upperdir=", "rw,xupperdir=/run/up"] { assert over(options, "tmpfs /run tmpfs rw 0 0") == "overlay" }
+    let out = provide { Fakes, Canned(good(), "") } { output("overlay", false, .Ok("example.com"), false)? }
+    assert out.contains("Write: 512.0 MB/s") && out.contains("Read: 1024.0 MB/s")
+}
+
+test "escaped characters in mounts" {
+    // The folder of a tmpfs, and the same folder in `upperdir`.
+    for pair in [
+        ("/m/a\\040b", "/m/a\\040b"),
+        ("/m/a\\040", "/m/a\\040"),
+        ("/m/a,b", "/m/a\\054b"),
+        ("/m/é\\040ü", "/m/é\\040ü"),
+        ("/m/a=b", "/m/a=b"),
+        // An escaped backslash doesn't start another escape.
+        ("/m/a\\134040b", "/m/a\\134040b"),
+    ] { assert over("rw,upperdir=${pair.1}/up,workdir=/w", "tmpfs ${pair.0} tmpfs rw 0 0") == "tmpfs" }
+    assert kind(linux(), "/m/a\\040b", "", "tmpfs /m/a\\134040b tmpfs rw 0 0\n") == "tmpfs"
+    assert kind(linux(), "/m/a b", "", "tmpfs /m/a\\134040b tmpfs rw 0 0\n") == ""
+    // What is not an escape, or not text when decoded, stays as it is.
+    for at in ["/m/\\400", "/m/\\048", "/m/\\9", "/m/\\04", "/m/\\", "/m/\\é", "/m/\\377"] { assert kind(linux(), at, "", "tmpfs $at tmpfs rw 0 0\n") == "tmpfs" }
 }
 
 test "file system types on a Mac" {

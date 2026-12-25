@@ -1,7 +1,7 @@
 /// Speed tests for the disk, the network and the processor, with the original's programs and sizes.
 ///
-/// A number that might be the speed of memory is never shown as the speed of a disk: the test is
-/// skipped, with the reason.
+/// A number that might be the speed of memory is not shown as the speed of a disk: the test is
+/// skipped, with the reason. The README names the cases that can't be told apart.
 namespace mdoctor.benchmark
 
 pub const DISK_MB: u64 = 256
@@ -44,7 +44,7 @@ pub struct Row {
 pub struct Place {
     /// The folder for the scratch folder, or why there is none.
     pub base: Result<str, str>
-    /// The type of its file system, or `""` when it is unknown.
+    /// The type of its file system as `kind` tells it, or `""` when it is unknown.
     pub kind: str
     pub mac: bool
 }
@@ -89,11 +89,13 @@ pub fn kind_probe(h: mdoctor.host.Host, dir: str) -> mdoctor.probe.Probe {
 }
 
 /// The file system type of `dir` from the output of `kind_probe` and, on Linux, `/proc/mounts`.
-/// `""` when neither tells.
+/// For an overlay it is the type of the file system that gets the files, or `"overlay"` when that
+/// one can't be found. `""` when nothing tells.
 pub fn kind(h: mdoctor.host.Host, dir: str, out: str, mounts: str) -> str {
     if h.mac() { return mount_kind(out, dir) }
     let k = df_kind(out)
-    if k.is_empty() { mounts_kind(mounts, dir) } else { k }
+    if k.is_empty() { k = mount_of(mounts, dir).0 }
+    if k == "overlay" { upper_kind(mounts, dir) } else { k }
 }
 
 /// The second column of `df -PT`. The first may hold spaces, so look for the three sizes after it.
@@ -107,21 +109,56 @@ priv fn df_kind(out: str) -> str {
     ""
 }
 
-/// The type of the deepest mount that holds `dir`. Of two on the same folder, the later one counts.
-priv fn mounts_kind(mounts: str, dir: str) -> str {
+/// The type and the options of the deepest mount that holds `dir`. Of two on the same folder, the
+/// later one counts.
+priv fn mount_of(mounts: str, dir: str) -> (str, str) {
     let best: u64 = 0
-    let kind = ""
+    let found = ("", "")
     for l in mounts.lines() {
         let w = mdoctor.text.words(l)
         if w.len() < 3 { continue }
-        let at = w[1].replace("\\040", " ")
+        let at = unescape(w[1])
         if (at == "/" || dir == at || dir.starts_with("$at/")) && at.len() >= best {
             best = at.len()
-            kind = w[2].clone()
+            found = (w[2].clone(), if w.len() > 3 { w[3].clone() } else { "" })
         }
     }
-    kind
+    found
 }
+
+/// The type of the file system that holds the upper folder of the overlay at `dir`, where new files
+/// go. `"overlay"` when `mounts` doesn't show it. In a container the folder is one of the host, so
+/// the search ends at the overlay of the container: an overlay can't be the upper folder of another.
+priv fn upper_kind(mounts: str, dir: str) -> str {
+    let (kind, options) = mount_of(mounts, dir)
+    if kind != "overlay" { return "overlay" }
+    for o in options.split(",") {
+        if !o.starts_with("upperdir=/") { continue }
+        let upper = mount_of(mounts, unescape(o["upperdir=".len()..].clone())).0
+        return if upper.is_empty() { "overlay" } else { upper }
+    }
+    "overlay"
+}
+
+/// `s` from `/proc/mounts` with its escapes decoded, such as `\040` for a space. The result is `s`
+/// itself when it would not be UTF-8 text.
+priv fn unescape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\\' && i + 3 < s.len() && octal(s.byte(i + 1), '3') && octal(s.byte(i + 2), '7') && octal(s.byte(i + 3), '7') {
+            out.push_byte((s.byte(i + 1) - '0') * 64 + (s.byte(i + 2) - '0') * 8 + (s.byte(i + 3) - '0'))
+            i += 4
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Whether `b` is a digit from 0 to `last`.
+priv fn octal(b: u8, last: u8) -> bool { b >= '0' && b <= last }
 
 /// The type in `/dev/disk3s1 on /Volumes/x (apfs, local)` for the deepest folder that is a mount.
 priv fn mount_kind(out: str, dir: str) -> str {
@@ -134,7 +171,8 @@ priv fn mount_kind(out: str, dir: str) -> str {
     ""
 }
 
-/// Why files on a file system of type `kind` don't show the speed of a disk.
+/// Why files on a file system of type `kind` don't show the speed of a disk. ZFS is not one of them:
+/// only its reads can come from memory, so `disk` skips those.
 pub fn not_a_disk(kind: str) -> Option<str> {
     match kind {
         "" => .Some("the file system type of the test folder is unknown, so it could be memory"),
@@ -169,7 +207,8 @@ priv fn dd(args: Vec<str>, secs: u64) -> mdoctor.probe.Probe {
     mdoctor.probe.Probe { argv, secs }
 }
 
-/// The disk tests: write, then read. `dd` flushes the file itself, so the time covers the disk.
+/// The disk tests: write, then read. `dd` flushes the file itself, so the time covers the disk. The
+/// read is skipped when nothing keeps memory out of it.
 priv fn disk(place: Place, s: mdoctor.safety.Scratch, signals: std.sys.SignalWatcher) -> (Outcome, Outcome) needs { mdoctor.probe.Solo } fails { std.sys.IoError, mdoctor.probe.Interrupted } {
     let file = s.path(.Disk)
     let flush = ""
@@ -189,6 +228,9 @@ priv fn disk(place: Place, s: mdoctor.safety.Scratch, signals: std.sys.SignalWat
     let w = mdoctor.probe.Solo.run(write, signals)?
     let written = outcome(write, w, rate(DISK_MB, w.ms), "$DISK_MB MB in ${seconds(w.ms)}")
     if !w.ok() { return (written, .Skipped("the test file was not written")) }
+    // Also ZFS 2.3, which knows direct reads, takes cached blocks and holes from memory, and the test
+    // file is new and only zeros.
+    if place.kind == "zfs" { return (written, .Skipped("ZFS can answer reads from its own cache in memory, and nothing bypasses that for sure")) }
     let read = dd(["if=$file", "of=/dev/null"], DATA_SECS)
     if mdoctor.probe.Solo.run(dd(["if=$file", "of=/dev/null", "count=1", "iflag=direct"], TRY_SECS), signals)?.ok() {
         read.argv.push("iflag=direct")

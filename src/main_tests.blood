@@ -160,11 +160,22 @@ test "help for an unknown command names the valid ones" {
 }
 
 test "an unknown command is named as it was typed" {
-    for name in ["d'où", "\"check\"", "vérifier", "日本", "a\x1b[31mb"] {
+    for name in ["d'où", "\"check\"", "vérifier", "日本"] {
         for line in ["help $name", "$name --help", name.clone()] {
             let r = said(line)?
             assert r.status == 2 && r.out == ""
             assert r.err == "mdoctor: unknown command '$name'. Choose from: check, clean, fix, diagnose, benchmark, update, info, list, history, version, help\n"
+        }
+    }
+}
+
+test "what was typed can't control the terminal in an error" {
+    for bad in ["a\x1b[31mb", "a\u{9b}31mb"] {
+        let shown = mdoctor.view.plain(bad)
+        assert shown != bad
+        for line in [bad.clone(), "help $bad", "check -m $bad", "fix $bad", "history $bad"] {
+            let r = said(line)?
+            assert r.status == 2 && r.err.contains(shown) && !r.err.contains(bad)
         }
     }
 }
@@ -192,6 +203,31 @@ test "the help lists the risk of each cleanup module and fix target of this mach
     for name in ["", "fix"] { assert page(name, .Debian, false).contains("\n  dns            [LOW]  Flush DNS cache\n") && page(name, .Debian, false).contains("The risk beside a target is that of running them.") }
     // On two lines: together they are wider than 80 columns.
     for name in ["", "fix"] { assert page(name, .Debian, false).contains("\nmdoctor only prints the commands.\nThe risk beside a target is that of running them.\n") }
+}
+
+test "a help page with more than one level of risk explains the levels it shows, once" {
+    let head = "\nRisk levels say how much a command or module can change:\n"
+    let safe = "  [SAFE]  only shows information; writes nothing but mdoctor's own files\n"
+    let low = "  [LOW]   a small step, such as clearing a cache or restarting a service\n"
+    let med = "  [MED]   a bigger step, such as emptying the Trash or rebuilding an index\n"
+    let high = "  [HIGH]  can delete things that can't be made again\n"
+    let foot = "No level promises that a deleted file comes back.\n"
+    for os in [mdoctor.host.Os.MacOs, mdoctor.host.Os.Debian, mdoctor.host.Os.Arch, mdoctor.host.Os.OtherLinux] {
+        let all = "$head$safe$low$med$high$foot"
+        let fix = if os == .MacOs { "$head$safe$low$med$foot" } else { "$head$safe$low$foot" }
+        for (name, want) in [("", all.clone()), ("clean", all.clone()), ("fix", fix)] {
+            let text = page(name, os, false)
+            assert text.contains(want) && text.split("Risk levels").len() == 2
+            for l in want.lines() { assert l.len() <= 80 }
+        }
+        for c in mdoctor.registry.commands() {
+            if c.name != "clean" && c.name != "fix" { assert !page(c.name, os, false).contains("Risk levels") && !page(c.name, os, false).contains("No level promises") }
+        }
+    }
+}
+
+test "the help names the size of the file that the benchmark writes" {
+    for name in ["", "benchmark"] { assert page(name, .Debian, false).contains("\nThe disk test writes a ${mdoctor.benchmark.DISK_MB} MB file, then removes it.\n") }
 }
 
 test "options and notes are in all help and on the page of their command" {
@@ -272,7 +308,7 @@ test "the menu lists this machine's cleanup modules and says what the run does" 
         }
     }
     let linux = mdoctor.view.menu(plain, select(mdoctor.registry.modules(.Debian), .Clean, ""), false)
-    assert linux.contains("   7  dev_caches     Developer package caches, Homebrew, unused Docker data\n   8  reclaim        Stopped Docker containers, unused images\n") && !linux.contains("xcode")
+    assert linux.contains("   7  dev_caches     Developer package caches, Homebrew, unused Docker data\n   8  reclaim        Stopped Docker containers, unused images\n   9  apt            Package cache of APT; only lists unused packages\n") && !linux.contains("xcode")
 }
 
 /// What one run of `mdoctor clean` did.
@@ -342,7 +378,7 @@ test "an empty answer cancels, also at the end of the input" {
 }
 
 test "a wrong number stops the run before it looks for files" {
-    for typed in ["1,9\n", "0\n", "1,x\n", "+1\n", ",\n"] {
+    for typed in ["1,10\n", "0\n", "1,x\n", "+1\n", ",\n"] {
         let r = provide { Machine } { cleaned("clean -i --force --yes", typed, true)? }
         assert r.status == 2 && r.trash && r.npm
         assert r.err.contains("Nothing was deleted") && !r.out.contains("== Cleanup ==")
@@ -1877,6 +1913,289 @@ test "without Homebrew nothing is asked, said or left alone" {
     }
 }
 
+/// The two folders of package caches, and the commands that clean them.
+priv const APT_CACHE: str = "/var/cache/apt/archives"
+priv const PACMAN_CACHE: str = "/var/cache/pacman/pkg"
+priv const CLEAN_APT: str = "sudo -n /usr/bin/apt-get -o APT::Get::Simulate=false -o RootDir= -o Dir::Cache::archives=/var/cache/apt/archives -o Dir::State::lists=/proc/mdoctor-none -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= clean"
+priv const CLEAN_PACMAN: str = "sudo -n /usr/bin/timeout 600 /usr/bin/env -i PATH=/usr/bin LIBRARY=/usr/share/makepkg /usr/bin/paccache -r -k 3 --nocolor -c /var/cache/pacman/pkg"
+priv const ASK_SUDO: str = "mdoctor never asks for your password. If sudo needs it, run 'sudo -v' in this terminal right before the cleanup, or the command with sudo fails."
+/// The packages that nothing needs, one per line.
+priv const ORPHANS: str = "/orphans"
+
+/// Both package managers with sudo and uv. Each has 3 KB to clean, with a file beside that stays.
+priv fn package_managers() needs { std.sys.Fs } fails { std.sys.IoError } {
+    install(["sudo", "uv"])?
+    for d in ["/proc/self", "/usr/bin", "$APT_CACHE/partial", PACMAN_CACHE.clone()] { std.sys.Fs.make_dir_all(d)? }
+    for f in ["/usr/bin/apt-get", "/usr/bin/pacman", "/usr/bin/paccache", "$APT_CACHE/lock"] { std.sys.write_text(f, "x")? }
+    std.sys.write_text("$APT_CACHE/a.deb", std.text.repeat("x", 2048))?
+    std.sys.write_text("$APT_CACHE/my notes \"é\"", "x")?
+    std.sys.write_text("$PACMAN_CACHE/old-1.pkg.tar.zst", std.text.repeat("x", 2048))?
+    std.sys.write_text("$PACMAN_CACHE/old-1.pkg.tar.zst.sig", "x")?
+    std.sys.write_text("$PACMAN_CACHE/new-4.pkg.tar.zst", std.text.repeat("x", 4096))?
+    std.sys.write_text(ORPHANS, "libfoo\nzlib\n")?
+}
+
+/// The files in `dir` that its package manager would clean.
+priv fn stale(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let v = ["$dir/${e.name}" for e in std.sys.Fs.list(dir) ?? [] if !(e.kind is .Dir) && (dir == APT_CACHE && e.name != "lock" || e.name.starts_with("old-"))]
+    v.sort()
+    v
+}
+
+/// Answers for apt-get, paccache and pacman, and starts nothing.
+priv layer Packaging: mdoctor.probe.Batch needs { mdoctor.probe.Batch, std.sys.Fs } {
+    fn ask(probes: Vec<mdoctor.probe.Probe>, mut into: mdoctor.probe.Answers) {
+        for p in probes {
+            std.sys.write_text(ASKED, "${asked()}${p.key()}\n") ?? ()
+            let names = (std.sys.Fs.read_text(ORPHANS) ?? "").lines()
+            if p.argv.contains("autoremove") {
+                into.put(p.key(), ok(["Remv $n [1.0]" for n in names]))
+            } else if p.argv.contains("-Qtdq") {
+                into.put(p.key(), if names.is_empty() { mdoctor.probe.Reply { started: true, code: 1 } } else { ok(names) })
+            } else if p.argv.contains("/usr/bin/paccache") {
+                let old = stale(PACMAN_CACHE)
+                into.put(p.key(), ok(if old.is_empty() { ["==> no candidate packages found for pruning"] } else { ["==> Candidate packages:\n${std.text.join(old, "\n")}\n", "==> finished dry run: ${old.filter { f => !f.ends_with(".sig") }.len()} candidates (disk space saved: 2 KiB)"] }))
+            }
+        }
+    }
+}
+
+/// How a command with sudo ends.
+@derive(Copy, Eq)
+priv enum Sudo {
+    Cleans
+    /// It wants a password.
+    Refuses
+    /// It ends well and removes nothing.
+    Idles
+    /// It doesn't end, neither in time nor when it is told to.
+    Hangs
+    /// The same after Ctrl-C.
+    Stays
+    /// It ends when Ctrl-C comes.
+    Stops
+}
+
+/// Stands in for sudo, which is never started.
+priv layer Root(how: Sudo): mdoctor.probe.Solo needs { mdoctor.probe.Solo, std.sys.Fs } {
+    fn run(p: mdoctor.probe.Probe, signals: std.sys.SignalWatcher) -> mdoctor.probe.Reply fails { std.sys.IoError, mdoctor.probe.Interrupted } {
+        if p.argv[0] != "sudo" { return mdoctor.probe.Solo.run(p, signals)? }
+        std.sys.write_text(STARTED, "${started()}${p.cwd} ${p.key()}\n")?
+        match how {
+            .Cleans => {
+                for f in stale(if p.argv.contains("clean") { APT_CACHE } else { PACMAN_CACHE }) { std.sys.Fs.remove(f)? }
+                ok([])
+            },
+            .Idles => ok([]),
+            .Refuses => mdoctor.probe.Reply { started: true, code: 1, err: "sudo: a password is required\n" },
+            .Hangs => mdoctor.probe.Reply { started: true, timed_out: true, may_run: true },
+            .Stays => { fail mdoctor.probe.Interrupted { signal: .Int, may_run: true } },
+            .Stops => { fail mdoctor.probe.Interrupted { signal: .Int } },
+        }
+    }
+}
+
+/// Runs `line` on a machine with both package managers and the system `os`.
+priv fn managed(os: mdoctor.host.Os, line: str, typed: str, terminal: bool) -> Ran needs { std.test.Asserts, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Batch, mdoctor.probe.Trace } fails { std.sys.IoError, std.Malformed } {
+    package_managers()?
+    cleaned_on(os, mdoctor.view.Paint { on: false }, line, typed, terminal)?
+}
+
+priv const MANAGERS: [(mdoctor.host.Os, str, str, str); 2] = [(mdoctor.host.Os.Debian, "apt", CLEAN_APT, "Everything in /var/cache/apt/archives"), (mdoctor.host.Os.Arch, "pacman", CLEAN_PACMAN, "Old packages in /var/cache/pacman/pkg")]
+
+test "a preview shows the package cache with its size and command, only lists unused packages, and never asks sudo" {
+    let (r, ran, questions) = provide { Machine, Recorder(.Cleans), Packaging, Root(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } { (managed(.Debian, "clean -m apt", "", false)?, started(), asked()) }
+    let listed_only = "(listed only — after a review, remove them with 'sudo apt-get autoremove')"
+    assert r.status == 0 && ran == "" && r.log == ""
+    assert r.out.contains("\napt — 1 item(s) cleaned by their own tools, 3 KB\n         3 KB  Everything in $APT_CACHE\n               $CLEAN_APT\n\nPackages that nothing needs\n  libfoo $listed_only\n  zlib $listed_only\n\napt-get also deletes unfinished downloads in $APT_CACHE/partial. Only root can see them, so the size leaves them out.\n\n$ASK_SUDO\n\nTotal: 1 item(s), about 3 KB.\n")
+    assert questions == "env LC_ALL=C apt-get -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= -s autoremove\n"
+    let (s, ran2, more) = provide { Machine, Recorder(.Cleans), Packaging, Root(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } { (managed(.Arch, "clean -m pacman", "", false)?, started(), asked()) }
+    let remark = "(listed only — after a review, remove them with 'sudo pacman -Rs $$(pacman -Qtdq)')"
+    assert s.status == 0 && ran2 == "" && s.log == ""
+    assert s.out.contains("\npacman — 1 item(s) cleaned by their own tools, 3 KB\n         3 KB  Old packages in $PACMAN_CACHE\n               $CLEAN_PACMAN\n         2 KB  - $PACMAN_CACHE/old-1.pkg.tar.zst\n         1 KB  - $PACMAN_CACHE/old-1.pkg.tar.zst.sig\n\nPackages that nothing needs\n  libfoo $remark\n  zlib $remark\n\npaccache keeps the three newest versions of each package. All of $PACMAN_CACHE holds 7 KB.\n\n$ASK_SUDO\n\nTotal: 1 item(s), about 3 KB.\n")
+    assert more == "/usr/bin/env -i PATH=/usr/bin LIBRARY=/usr/share/makepkg LC_ALL=C /usr/bin/paccache -d -vv -k 3 --nocolor -c $PACMAN_CACHE\npacman -Qtdq\n"
+}
+
+test "a preview leaves every file of a package cache where it is" {
+    for (os, module, _, _) in MANAGERS {
+        provide { Machine, Recorder(.Cleans), Packaging, Root(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            package_managers()?
+            for line in ["clean", "clean -m $module"] {
+                assert cleaned_on(os, mdoctor.view.Paint { on: false }, line, "", false)?.status == 0
+                assert stale(APT_CACHE).len() == 2 && stale(PACMAN_CACHE).len() == 2 && std.sys.Fs.read_text(ORPHANS)? == "libfoo\nzlib\n" && started() == "" && !asked().contains("sudo")
+            }
+        }
+    }
+}
+
+test "the unused packages have no column for sizes in the boxes" {
+    provide { Machine, Recorder(.Cleans), Packaging, Root(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        package_managers()?
+        let r = cleaned_as(drawn(80), "clean -m apt", "", true)?
+        assert r.out.contains("│ What ") && r.out.contains("│ libfoo ") && r.out.contains("│ zlib ") && squeezed(r.out).contains(squeezed(CLEAN_APT))
+        for l in r.out.lines() { assert mdoctor.layout.width(l) <= 80 }
+    }
+}
+
+/// Keeps what had started when the user was asked.
+priv layer std.sys.Stdio.Witness: std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.write_text("/before", "asked, started: '${started()}', questions about sudo: ${mdoctor.text.count_with(asked(), "sudo")}")?
+        std.sys.Stdio.read_in(mut into)?
+    }
+    ..
+}
+
+test "sudo is started only by a forced run, after a yes, and once" {
+    for (os, module, command, label) in MANAGERS {
+        provide { Machine, Recorder(.Cleans), Packaging, Root(.Cleans), std.sys.Stdio.Witness, std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            package_managers()?
+            let r = cleaned_on(os, mdoctor.view.Paint { on: false }, "clean --force -m $module", "y\n", true)?
+            assert r.status == 0 && started() == "/ $command\n" && (std.sys.Fs.read_text("/before") ?? "") == "asked, started: '', questions about sudo: 0" && !asked().contains("sudo")
+            assert stale(if module == "apt" { APT_CACHE } else { PACMAN_CACHE }).is_empty() && std.sys.Fs.exists("$APT_CACHE/lock")? && std.sys.Fs.exists("$PACMAN_CACHE/new-4.pkg.tar.zst")?
+            assert r.out.contains("Delete these 1 item(s) for good? [y/N]") && r.out.contains("Deleted 1 item(s), about 3 KB.\n")
+            assert logged(r)? == ["1970-01-01T00:00:00Z $module $label cleaned: "] && std.json.decode<mdoctor.cleanup_log.Entry>(r.log.lines()[0])?.command == command
+        }
+        for (typed, terminal) in [("n\n", true), ("", true), ("y\n", false)] {
+            provide { Machine, Recorder(.Cleans), Packaging, Root(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+                let _ = managed(os, "clean --force -m $module", typed, terminal)?
+                assert started() == "" && !asked().contains("sudo")
+            }
+        }
+    }
+}
+
+test "without the right to use sudo the module says so, and the others go on" {
+    for (os, module, command, label) in MANAGERS {
+        let (r, ran) = provide { Machine, Recorder(.Cleans), Packaging, Root(.Refuses), std.sys.Env.Overlay(one("PATH", "/tools")?) } { (managed(os, "clean --force --yes", "", false)?, started()) }
+        assert r.status == 1 && !r.trash && !r.npm && ran == "/ $UV\n/ $command\n"
+        assert r.out.contains("  not cleaned: $label — the command failed: sudo: a password is required\n    Command: $command\n    Next step: If sudo refused, run 'sudo -v' in this terminal first, then the cleanup again.")
+        assert r.out.contains("0 deleted, 1 failed, 0 skipped\n") && logged(r)?.contains("1970-01-01T00:00:00Z $module $label failed: the command failed: sudo: a password is required")
+        // There is no sudo at all.
+        provide { Machine, Recorder(.Cleans), Packaging, Root(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            package_managers()?
+            std.sys.Fs.remove("/tools/sudo")?
+            let s = cleaned_on(os, mdoctor.view.Paint { on: false }, "clean --force --yes", "", false)?
+            assert s.status == 0 && !s.trash && !s.npm && started() == "/ $UV\n" && s.out.contains("  $label — only root may clean it, and 'sudo' was not found (the folder holds ") && !s.out.contains(ASK_SUDO)
+        }
+    }
+}
+
+test "a package cache that is still full after its command is a failure" {
+    for (os, module, _, label) in MANAGERS {
+        let r = provide { Machine, Recorder(.Cleans), Packaging, Root(.Idles), std.sys.Env.Overlay(one("PATH", "/tools")?) } { managed(os, "clean --force --yes -m $module", "", false)? }
+        assert r.status == 1 && r.out.contains("  not cleaned: $label — the command ended without an error, but removed nothing\n") && r.out.contains("Deleted 0 item(s), about 0 KB.\n")
+    }
+}
+
+/// What another program does to the two caches.
+@derive(Copy, Eq)
+priv enum Mess {
+    /// A link takes the place of the folder, or of the one above it.
+    Link
+    LinkAbove
+    /// Another file could go.
+    More
+    /// Nothing is left.
+    Gone
+}
+
+priv fn mess(how: Mess) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in [APT_CACHE.clone(), PACMAN_CACHE] {
+        let from = if how == .LinkAbove { std.path.parent(dir) ?? "/" } else { dir.clone() }
+        match how {
+            .Link | .LinkAbove => {
+                std.sys.Fs.make_dir_all("/srv")?
+                let to = "/srv/${from.replace("/", "-")}"
+                std.sys.Fs.rename(from, to)?
+                std.sys.Fs.symlink(to, from)?
+            },
+            .More => std.sys.write_text("$dir/old-2.pkg.tar.zst", "x")?,
+            .Gone => for f in stale(dir) { std.sys.Fs.remove(f)? },
+        }
+    }
+}
+
+priv layer std.sys.Stdio.Messy(how: Mess): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        mess(how)?
+        std.sys.Stdio.read_in(mut into)?
+    }
+    ..
+}
+
+/// It happens while uv cleans its cache, after the second plan.
+priv layer Messing(how: Mess): mdoctor.probe.Solo needs { mdoctor.probe.Solo, std.sys.Fs } {
+    fn run(p: mdoctor.probe.Probe, signals: std.sys.SignalWatcher) -> mdoctor.probe.Reply fails { std.sys.IoError, mdoctor.probe.Interrupted } {
+        if p.argv.contains("uv") { mess(how)? }
+        mdoctor.probe.Solo.run(p, signals)?
+    }
+}
+
+priv const LINKED: str = "a link stands in its place or above it"
+
+test "a package cache that changed since the preview keeps its command from starting" {
+    // apt takes every file there, so for it one more changes nothing. The reasons are those of the second plan and of the last look.
+    for (os, how, says, says_late) in [
+        (mdoctor.host.Os.Debian, Mess.Link, LINKED, LINKED), (.Debian, .LinkAbove, LINKED, LINKED), (.Debian, .Gone, "changed since the preview", "already gone"),
+        (.Arch, .Link, LINKED, LINKED), (.Arch, .LinkAbove, LINKED, LINKED), (.Arch, .Gone, "nothing to clean", "changed since the preview"), (.Arch, .More, "changed since the preview", "changed since the preview"),
+    ] {
+        provide { Machine, Recorder(.Cleans), Packaging, Root(.Cleans), std.sys.Stdio.Messy(how), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            package_managers()?
+            let r = cleaned_on(os, mdoctor.view.Paint { on: false }, "clean --force", "y\n", true)?
+            assert r.status == 0 && started() == "/ $UV\n" && !r.trash && (logged(r)?.any { l => l.contains("/var/cache/") && l.contains(" skipped: $says") })
+        }
+        provide { Machine, Recorder(.Cleans), Packaging, Root(.Cleans), Messing(how), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            package_managers()?
+            let r = cleaned_on(os, mdoctor.view.Paint { on: false }, "clean --force --yes", "", false)?
+            assert r.status == 0 && started() == "/ $UV\n" && !r.trash && (logged(r)?.any { l => l.contains("/var/cache/") && l.contains(" skipped: $says_late") })
+        }
+    }
+}
+
+test "a forced run never removes an unused package, and asks nothing when there is nothing else" {
+    for (os, module, command, _) in MANAGERS {
+        let (r, ran) = provide { Machine, Recorder(.Cleans), Packaging, Root(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } { (managed(os, "clean --force --yes", "", false)?, started()) }
+        assert ran == "/ $UV\n/ $command\n" && r.out.contains("\nPackages that nothing needs\n  libfoo (listed only")
+        provide { Machine, Recorder(.Cleans), Packaging, Root(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            package_managers()?
+            for d in [APT_CACHE.clone(), PACMAN_CACHE] { std.sys.Fs.remove_tree(d)? }
+            let s = cleaned_on(os, mdoctor.view.Paint { on: false }, "clean --force -m $module", "", false)?
+            assert s.status == 0 && started() == "" && s.err.is_empty() && s.log == "" && !s.out.contains("[y/N]") && s.out.contains("  zlib (listed only") && s.out.ends_with("Total: 0 item(s), about 0 KB.\n")
+        }
+    }
+}
+
+test "one whitelist entry in, on or above a package cache stops its command" {
+    for (os, module, command, _) in MANAGERS {
+        let dir = if module == "apt" { APT_CACHE } else { PACMAN_CACHE }
+        for (entry, stops) in [("$dir/a.deb", true), ("$dir/partial/x", true), (dir.clone(), true), ("/var/cache", true), ("/", true), ("${dir}2", false), ("/var/lib", false)] {
+            provide { Machine, Recorder(.Cleans), Packaging, Root(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+                package_managers()?
+                std.sys.Fs.make_dir_all("/home/ada/.config/mdoctor")?
+                std.sys.write_text("/home/ada/.config/mdoctor/cleanup_whitelist", "$entry\n")?
+                let r = cleaned_on(os, mdoctor.view.Paint { on: false }, "clean --force --yes -m $module", "", false)?
+                assert r.status == 0 && started() == (if stops { "" } else { "/ $command\n" })
+                assert r.out.contains("  $dir — protected by your whitelist, so '$command' is not run\n") == stops
+            }
+        }
+    }
+}
+
+test "a command with sudo that doesn't end is reported as one that may still run" {
+    for (os, _, command, label) in MANAGERS {
+        let late = provide { Machine, Recorder(.Cleans), Packaging, Root(.Hangs), std.sys.Env.Overlay(one("PATH", "/tools")?) } { managed(os, "clean --force --yes", "", false)? }
+        assert late.status == 1 && !late.trash && late.out.contains("  not cleaned: $label — the command did not end within 10 minutes and was told to stop, but it may still run as root\n    Command: $command\n    Next step: Wait until it has ended.")
+        // Nothing of mdoctor itself follows after a signal.
+        let stays = provide { Machine, Recorder(.Cleans), Packaging, Root(.Stays), std.sys.Env.Overlay(one("PATH", "/tools")?) } { managed(os, "clean --force --yes", "", false)? }
+        assert stays.status == 130 && stays.trash && stays.npm && stays.out.contains(" — the command was interrupted, but it may still run as root\n") && !stays.err.contains("Nothing more was deleted")
+        assert stays.err == "mdoctor: interrupted. '$command' was told to stop, but it may still run as root and delete more. mdoctor itself deletes nothing more.\n"
+        assert logged(stays)?.any { l => l.ends_with("$label failed: the command was interrupted, but it may still run as root") }
+        let stops = provide { Machine, Recorder(.Cleans), Packaging, Root(.Stops), std.sys.Env.Overlay(one("PATH", "/tools")?) } { managed(os, "clean --force --yes", "", false)? }
+        assert stops.status == 130 && stops.trash && stops.err == "mdoctor: interrupted. Nothing more was deleted.\n" && !stops.out.contains("may still run")
+    }
+}
+
 /// Where the fake simctl keeps its simulators, one per line: "UDID|runtime|state|available|size|path of its
 /// data|name". Without a size or a path, its list doesn't have that field.
 priv const SIMULATORS: str = "/sim/devices"
@@ -2275,11 +2594,79 @@ test "a full check saves its score and its report, and one check alone saves nei
             keep(a, mdoctor.host.Host { os: .MacOs, name: "", home: home.clone() }, mdoctor.view.Paint { on: false }, [s.clone()], score, answers, "2026-01-02T03:04:05Z", "host")?
             assert std.sys.Stdio.Capture.stderr_text()? == ""
             if full {
-                assert mdoctor.history.load(home) == [mdoctor.history.Entry { timestamp: "2026-01-02T03:04:05Z", score: score.score, rating: score.rating.clone(), warnings: 1, failures: 0 }]
+                assert mdoctor.history.load(home)? == [mdoctor.history.Entry { timestamp: "2026-01-02T03:04:05Z", score: score.score, rating: score.rating.clone(), warnings: 1, failures: 0 }]
                 assert std.sys.Fs.read_text(mdoctor.markdown.file(home))? == mdoctor.markdown.render([s.clone()], score, answers, "2026-01-02T03:04:05Z", "host")
             } else {
                 assert std.sys.Stdio.Capture.stdout_text()? == ""
                 assert !std.sys.Fs.exists("$home/.mdoctor-blood")?
+            }
+        }
+    }
+}
+
+/// Why a score can't be saved.
+@derive(Copy, Eq)
+priv enum Trouble { Private, NotText, Full, Broken }
+
+/// A disk that is full after one more byte.
+priv layer std.sys.Fs.Full: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[0..1])?
+        fail std.sys.io_of(std.os.ENOSPC, "")
+    }
+    ..
+}
+
+/// Ends a full check in `home` as `line` does, when an earlier score is there and `trouble` keeps the
+/// new one from being saved. Returns what it wrote to stdout and stderr, and whether the history file
+/// is still the same.
+priv fn unsaved(line: str, home: str, trouble: Trouble) -> (str, str, bool) needs { std.test.Asserts, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let .Ok(a) = parse(mdoctor.text.words(line)) else {
+        assert false
+        return ("", "", false)
+    }
+    mdoctor.history.save(home, mdoctor.history.Entry { timestamp: "2026-01-01T03:04:05Z", score: 80, rating: "Good", warnings: 1, failures: 2 })?
+    let file = mdoctor.history.file(home)
+    let before = std.sys.Fs.read(file)?
+    if trouble == .NotText {
+        before.push(0xff)
+        std.sys.Fs.write(file, before)?
+    }
+    let h = mdoctor.host.Host { os: .Debian, name: "", home: home.clone() }
+    let s = mdoctor.report.Section.new("disk", "Disk")
+    s.ok("fine")
+    let p = mdoctor.view.Paint { on: false }
+    let score = mdoctor.report.score([s.clone()])
+    let answers = mdoctor.probe.Answers.new()
+    match trouble {
+        .Private => provide { std.sys.Fs.Private(home) } { keep(a, h, p, [s.clone()], score, answers, "2026-01-02T03:04:05Z", "host")? },
+        .NotText => keep(a, h, p, [s.clone()], score, answers, "2026-01-02T03:04:05Z", "host")?,
+        .Full => provide { std.sys.Fs.Full } { keep(a, h, p, [s.clone()], score, answers, "2026-01-02T03:04:05Z", "host")? },
+        .Broken => provide { std.sys.Fs.Unreadable } { keep(a, h, p, [s.clone()], score, answers, "2026-01-02T03:04:05Z", "host")? },
+    }
+    // The report doesn't need the history.
+    assert std.sys.Fs.exists(mdoctor.markdown.file(home))? == (trouble != .Full)
+    (std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?, std.sys.Fs.read(file)? == before)
+}
+
+test "a score that can't be saved is reported on stderr with its file, the reason and a safe next step" {
+    let cases: Vec<(Trouble, str, str)> = [
+        (.Private, "Permission denied", "Make sure that your user can read and write this file and the folder that holds it, then run 'mdoctor check' again."),
+        (.NotText, "not UTF-8 text", "Move this file to another folder to keep the earlier runs. The next full check starts a new one."),
+        (.Full, "No space left on device", "Free some space on this disk, then run 'mdoctor check' again."),
+        (.Broken, "Input/output error", "The earlier runs were not changed. Look at this file, the folder that holds it and the disk, then run 'mdoctor check' again."),
+    ]
+    for (trouble, why, step) in cases {
+        for word in ["sudo", "rm ", "chmod", "chown", "`"] { assert !step.contains(word) }
+        for (home, shown) in [("/home/ada", "/home/ada"), ("/home/zoé\x1b[2J", "/home/zoé?[2J")] {
+            for line in ["check", "check --json"] {
+                let (out, err, same) = provide { std.sys.MemFs, std.sys.Stdio.Capture } { unsaved(line, home, trouble)? }
+                assert same
+                let said = "mdoctor: could not save the score history $shown/.mdoctor-blood/history.jsonl: $why. $step\n"
+                // A full disk has no room for the report either.
+                let more = if trouble == .Full { "mdoctor: could not save the report $shown/.mdoctor-blood/report.md: $why.\n" } else { "" }
+                assert err == "$said$more"
+                assert out == if trouble == .Full || line == "check --json" { "" } else { "Report: ~/.mdoctor-blood/report.md\n" }
             }
         }
     }
@@ -2309,6 +2696,9 @@ test "JSON gives a check its own category, not that of a fix with the same name"
 
 test "text from other programs can't control the terminal" {
     assert mdoctor.view.plain("a\x1b[31mb\nc é") == "a?[31mb?c é"
+    // One character that some terminals take as the start of a command, like ESC with "[".
+    assert mdoctor.view.plain("a\u{9b}31mb") == "a?31mb"
+    assert mdoctor.view.plain("\u{7f}\u{80}\u{9f}\u{a0}¡") == "???\u{a0}¡"
 }
 
 test "no box lets text from other programs control the terminal" {
@@ -2335,7 +2725,7 @@ test "history keeps the newest entries and skips broken lines" {
             e.score = i % 101
             mdoctor.history.save("/h", e)?
         }
-        let all = mdoctor.history.load("/h")
+        let all = mdoctor.history.load("/h")?
         assert all.len() == mdoctor.history.KEEP
         assert all[all.len() - 1].score == (mdoctor.history.KEEP + 4) % 101
         assert mdoctor.history.parse("junk\n{}\n").is_empty()
@@ -2355,11 +2745,13 @@ test "a history that can't be read is not overwritten" {
         mdoctor.history.save("/h", e)?
         let file = mdoctor.history.file("/h")
         let damaged = std.sys.Fs.read(file)?
-        provide { std.sys.Fs.Unreadable } { assert (try mdoctor.history.save("/h", e)) is .Err(_) }
+        let unread: Option<()> = provide { std.sys.Fs.Unreadable } { try mdoctor.history.save("/h", e) }
+        assert unread is .None
         assert std.sys.Fs.read(file)? == damaged
         damaged.push(0xff)
         std.sys.Fs.write(file, damaged)?
-        assert (try mdoctor.history.save("/h", e)) is .Err(_)
+        let not_text: Option<()> = try mdoctor.history.save("/h", e)
+        assert not_text is .None
         assert std.sys.Fs.read(file)? == damaged
     }
 }
@@ -2400,6 +2792,54 @@ test "history in a pipe is one record of six fields per run, oldest first, and n
     }
 }
 
+/// Doesn't let anyone read the score history in `home`.
+priv layer std.sys.Fs.Private(home: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path == mdoctor.history.file(home) { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+/// What `history` says after a full check in `home`, when `tail` was added to the file and, if it is
+/// `private`, nobody may read it. Also whether the file is still the same.
+priv fn looked_up(home: str, tail: [u8], private: bool, terminal: bool) -> (Said, bool) needs { std.test.Asserts, std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.apply(std.sys.EnvMap.empty(), vars([("HOME", home.clone()), ("LANG", "C.UTF-8"), ("NO_COLOR", "1")])?)), std.sys.Clock.Fixed, std.sys.Stdio.Capture, mdoctor.probe.Trace.Off, std.sys.Signals.Test, Unstarted, Silent } {
+        mdoctor.history.save(home, mdoctor.history.Entry { timestamp: "2026-01-02T03:04:05Z", score: 80, rating: "Good", warnings: 1, failures: 2 })?
+        let file = mdoctor.history.file(home)
+        let before = std.sys.Fs.read(file)?
+        for b in tail { before.push(b) }
+        std.sys.Fs.write(file, before)?
+        let said = if private { provide { std.sys.Fs.Private(home) } { ran_on("history", terminal, 80)? } } else { ran_on("history", terminal, 80)? }
+        (said, std.sys.Fs.read(file)? == before)
+    }
+}
+
+test "a history that can't be read is reported with its path and status 1, not as an empty one" {
+    provide { std.sys.SystemProcess } {
+        let cases: Vec<(Vec<u8>, bool, str)> = [([], true, "Permission denied"), ([0xff], false, "not UTF-8 text"), ([0xc3, 0x0a], false, "not UTF-8 text")]
+        for (tail, private, why) in cases {
+            for (home, shown) in [("/h", "/h"), ("/home/zoé\x1b[2J", "/home/zoé?[2J")] {
+                for terminal in [false, true] {
+                    let (r, same) = provide { std.sys.MemFs } { looked_up(home, tail, private, terminal)? }
+                    assert r.err == "mdoctor: could not read the history $shown/.mdoctor-blood/history.jsonl: $why.\n"
+                    assert r.status == 1 && r.out.is_empty() && same
+                }
+            }
+        }
+    }
+}
+
+test "showing the history doesn't change its file" {
+    provide { std.sys.SystemProcess } {
+        // A line that is not an entry stays in the file too.
+        for tail in ["", "junk\n"] {
+            let (r, same) = provide { std.sys.MemFs } { looked_up("/h", std.bytes.of_str(tail), false, false)? }
+            assert r.status == 0 && r.out == "2026-01-02T03:04:05Z\t80\t-\tGood\t1\t2\n" && same
+        }
+    }
+}
+
 test "history on a terminal shows each change, the ratings and a drop, all on stdout" {
     provide { std.sys.SystemProcess } {
         let r = after([48, 81, 81, 74], "history 3", true, 80)?
@@ -2412,6 +2852,114 @@ test "history on a terminal shows each change, the ratings and a drop, all on st
         assert one.contains("  down 7  ") && one.contains("│ Score dropped from 81 to 74 ") && !one.contains("Trend")
         let none = after([], "history", true, 80)?
         assert none.out == "No history yet. Run 'mdoctor check' first.\n" && none.err.is_empty()
+    }
+}
+
+/// The lines that `history` writes on a terminal of `cols` columns after full checks with these scores.
+priv fn drawn_history(scores: [u64], line: str, cols: u16) -> Vec<str> needs { std.test.Asserts, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let r = after(scores, line, true, cols)?
+    assert r.status == 0 && r.err.is_empty()
+    [l.clone() for l in r.out.lines()]
+}
+
+test "history at 80 columns has every column, and only a long rating wraps" {
+    provide { std.sys.SystemProcess } {
+        assert drawn_history([48, 81, 81, 74], "history", 80)? == [
+            "╭─ Score history (last 4 of 4) ────────────────────────────────────────────────╮",
+            "│ Time                  Score  Change  Findings        Rating                  │",
+            "│ 2026-01-01T03:04:05Z  48     -       0 warn, 2 fail  Critical – fix issues   │",
+            "│                                                      ASAP                    │",
+            "│ 2026-01-02T03:04:05Z  81     up 33   1 warn, 2 fail  Good                    │",
+            "│ 2026-01-03T03:04:05Z  81     same    2 warn, 2 fail  Good                    │",
+            "│ 2026-01-04T03:04:05Z  74     down 7  3 warn, 2 fail  Needs attention         │",
+            "│ Trend over these 4 runs: up 26                                               │",
+            "│ Score dropped from 81 to 74 (down 7 points) since last run.                  │",
+            "╰──────────────────────────────────────────────────────────────────────────────╯",
+        ]
+    }
+}
+
+test "history at 60 columns has one line per run under the headings, without the rating" {
+    provide { std.sys.SystemProcess } {
+        assert drawn_history([48, 81, 81, 74], "history", 60)? == [
+            "╭─ Score history (last 4 of 4) ────────────────────────────╮",
+            "│ Time                  Score  Change  Findings            │",
+            "│ 2026-01-01T03:04:05Z  48     -       0 warn, 2 fail      │",
+            "│ 2026-01-02T03:04:05Z  81     up 33   1 warn, 2 fail      │",
+            "│ 2026-01-03T03:04:05Z  81     same    2 warn, 2 fail      │",
+            "│ 2026-01-04T03:04:05Z  74     down 7  3 warn, 2 fail      │",
+            "│ Trend over these 4 runs: up 26                           │",
+            "│ Score dropped from 81 to 74 (down 7 points) since last   │",
+            "│ run.                                                     │",
+            "╰──────────────────────────────────────────────────────────╯",
+        ]
+    }
+}
+
+test "history at 40 columns keeps the time, the score and its change" {
+    provide { std.sys.SystemProcess } {
+        assert drawn_history([48, 81, 81, 74], "history", 40)? == [
+            "╭─ Score history (last 4 of 4) ────────╮",
+            "│ Time                  Score  Change  │",
+            "│ 2026-01-01T03:04:05Z  48     -       │",
+            "│ 2026-01-02T03:04:05Z  81     up 33   │",
+            "│ 2026-01-03T03:04:05Z  81     same    │",
+            "│ 2026-01-04T03:04:05Z  74     down 7  │",
+            "│ Trend over these 4 runs: up 26       │",
+            "│ Score dropped from 81 to 74 (down 7  │",
+            "│ points) since last run.              │",
+            "╰──────────────────────────────────────╯",
+        ]
+    }
+}
+
+test "history leaves out the rating, then the findings, only when the columns don't fit" {
+    provide { std.sys.SystemProcess } {
+        let three = "Time                  Score  Change"
+        let four = "$three  Findings      "
+        let cases: Vec<(u16, str)> = [(72, "$four  Rating"), (71, four.clone()), (55, four.clone()), (54, three.clone()), (39, three.clone()), (38, "Time  Score  Change  Findings")]
+        for (cols, head) in cases {
+            assert drawn_history([48, 81, 81, 74], "history 3", cols)?[1] == "│ $head${std.text.repeat(" ", cols.to_u64() - 4 - head.len())} │"
+        }
+    }
+}
+
+test "a very long value on a wide terminal hides neither the score nor its change" {
+    let time = "日本é${std.text.repeat("x", 55)}"
+    let entries = [mdoctor.history.Entry { timestamp: time.clone(), score, rating: "Good", warnings: 1, failures: 2 } for score in [48u64, 76]]
+    let lines: Vec<str> = [l.clone() for l in mdoctor.view.history(drawn(110), entries, 2).lines()]
+    let space = std.text.repeat(" ", 9)
+    assert lines[1..4] == [
+        "│ Time${std.text.repeat(" ", 58)}Score                        Change$space │",
+        "│ $time  48     █████████░░░░░░░░░░░  -     $space │",
+        "│ $time  76     ███████████████░░░░░  up 28 $space │",
+    ]
+    // Time, score and meter alone would still fit here. All values are shown instead.
+    let longer = std.text.repeat("x", 72)
+    for e in 0..entries.len() { entries[e].timestamp = longer.clone() }
+    assert mdoctor.view.history(drawn(110), entries, 2).contains("│ $longer  76  ███████████████░░░░░  up 28  │\n│ 1 warn, 2 fail ")
+}
+
+test "history on a terminal too narrow for time, score and change shows all values of a run below each other" {
+    provide { std.sys.SystemProcess } {
+        assert drawn_history([48, 81, 81, 74], "history 3", 38)? == [
+            "╭─ Score history (last 3 of 4) ──────╮",
+            "│ Time  Score  Change  Findings      │",
+            "│   Rating                           │",
+            "│ 2026-01-02T03:04:05Z  81  up 33    │",
+            "│ 1 warn, 2 fail                     │",
+            "│   Good                             │",
+            "│ 2026-01-03T03:04:05Z  81  same     │",
+            "│ 2 warn, 2 fail                     │",
+            "│   Good                             │",
+            "│ 2026-01-04T03:04:05Z  74  down 7   │",
+            "│ 3 warn, 2 fail                     │",
+            "│   Needs attention                  │",
+            "│ Trend over these 3 runs: down 7    │",
+            "│ Score dropped from 81 to 74 (down  │",
+            "│ 7 points) since last run.          │",
+            "╰────────────────────────────────────╯",
+        ]
     }
 }
 
@@ -2533,13 +3081,6 @@ test "without a UTF-8 locale a terminal gets only ASCII" {
     }
 }
 
-priv fn only_ascii(s: str) -> bool {
-    for i in 0..s.len() {
-        if s.byte(i) > 127 { return false }
-    }
-    true
-}
-
 test "names from the machine are never changed to ASCII, only mdoctor's own words are" {
     let s = mdoctor.report.Section.new("m", "M")
     s.wrote("  └─ ")
@@ -2598,6 +3139,26 @@ test "every status, risk and severity is a word, also without colors" {
     p.ascii = true
     p.on = false
     for part in ["| + ok    one ", "| - info  two ", "| ! warn  three ", "| x FAIL  four ", "x critical  five "] { assert graded(p).contains(part) }
+}
+
+test "a score and a meter change color exactly at their limits" {
+    let boxes = drawn(80)
+    boxes.on = true
+    let plain = mdoctor.view.Paint { on: true }
+    // The code must stand right before the value: an empty list of steps has a green mark too.
+    let scores: Vec<(u64, str)> = [(49, "31"), (50, "33"), (74, "33"), (75, "32")]
+    for (score, color) in scores {
+        let x = mdoctor.report.Score { score, rating: "R", warnings: 0, failures: 0 }
+        assert mdoctor.view.summary(boxes, [], x).contains("\x1b[${color}m${mdoctor.layout.meter(score, 20)} $score/100 (R)\x1b[0m")
+        assert mdoctor.view.summary(plain, [], x).contains("\nHealth score: \x1b[${color}m$score/100 (R)\x1b[0m\n")
+    }
+    let shares: Vec<(u64, str)> = [(79, "32"), (80, "33"), (89, "33"), (90, "31")]
+    for (share, color) in shares {
+        let s = mdoctor.report.Section.new("m", "M")
+        s.info("one")
+        s.meter(.Some(share))
+        assert mdoctor.view.section(boxes, s, 1, 1).contains("\x1b[${color}m${mdoctor.layout.meter(share, 20)} $share%\x1b[0m")
+    }
 }
 
 test "a pipe and JSON get no boxes and don't depend on the width" {
@@ -2692,6 +3253,48 @@ test "a forced cleanup does the same in boxes, and its questions end the line" {
     }
     let r = provide { Machine } { cleaned_as(drawn(80), "clean --force", "", true)? }
     assert r.status == 1 && r.trash && r.out.ends_with("╯\nDelete these 2 item(s) for good? [y/N] \n")
+}
+
+test "in boxes a cleanup says whether it deletes, in green or in yellow" {
+    let preview = "Preview: nothing will be deleted."
+    let forced = "Forced run: files will be deleted."
+    let cases = [("clean", false, preview.clone(), forced.clone(), "32"), ("clean --force --yes", true, forced, preview, "33")]
+    let mods = select(mdoctor.registry.modules(.Debian), .Clean, "")
+    let colors = drawn(80)
+    colors.on = true
+    for (line, force, says, other, color) in cases {
+        let r = provide { Machine } { cleaned_as(drawn(80), line, "", false)? }
+        assert r.status == 0 && r.trash != force && r.out.contains("│ Mode       $says ") && !r.out.contains(other)
+        let menu = mdoctor.view.menu(drawn(80), mods, force)
+        assert menu.contains("╮\n│ $says ") && !menu.contains(other)
+        for text in [mdoctor.view.cleanup(colors, force, "~/list", 1), mdoctor.view.menu(colors, mods, force)] { assert text.contains("\x1b[${color}m$says\x1b[0m") }
+    }
+}
+
+test "in boxes the menu numbers every module from 1" {
+    for os in [mdoctor.host.Os.MacOs, mdoctor.host.Os.Debian] {
+        let mods = select(mdoctor.registry.modules(os), .Clean, "")
+        let menu = mdoctor.view.menu(drawn(80), mods, false)
+        assert menu.contains("\n│ No.  Name ") && menu.contains("\n│ 1    trash ")
+        for i in 0..mods.len() {
+            let number = ""
+            std.text.push_pad_end(mut number, "${i + 1}", 5, std.text.Char(' '))
+            assert menu.contains("\n│ $number${mods[i].name} ")
+        }
+        assert !menu.contains("\n│ ${mods.len() + 1} ")
+    }
+}
+
+test "the boxes of a preview name what is left alone and why, and the total" {
+    let r = provide { Machine } {
+        trash([])?
+        std.sys.Fs.symlink("/home/ada/Documents", "$TRASH/link")?
+        cleaned_as(drawn(80), "clean", "", false)?
+    }
+    assert r.status == 0
+    // The items are the file in the Trash and the one in the npm cache.
+    for part in ["╭─ Left alone ─", "│ a symbolic link  ~/.local/share/Trash/files/link ", "╭─ Total ─", "│ 2 item(s), about 0 KB. "] { assert r.out.contains(part) }
+    assert mdoctor.view.total(drawn(36), 3, 2048) == "╭─ Total ──────────────────────────╮\n│ 3 item(s), about 2.00 MB.        │\n╰──────────────────────────────────╯\n"
 }
 
 test "the boxes of a forced run show each failure, the counts and the log" {

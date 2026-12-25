@@ -65,16 +65,19 @@ pub fn ascii(s: str) -> str {
 /// Text from another program must not move the cursor or change colors: control characters become `?`.
 pub fn plain(s: str) -> str {
     let clean = true
-    for i in 0..s.len() {
-        if s.byte(i) < 32 || s.byte(i) == 127 { clean = false }
+    for c in s.chars() {
+        if control(c) { clean = false }
     }
     if clean { return s.clone() }
     let out = ""
     for c in s.chars() {
-        if c < 32 || c == 127 { out.push("?") } else { std.text.push_scalar(mut out, c) }
+        if control(c) { out.push("?") } else { std.text.push_scalar(mut out, c) }
     }
     out
 }
+
+/// Whether a terminal can take `c` as a command. Some also do that with those from 128 to 159.
+priv fn control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
 
 priv fn badge(p: Paint, l: mdoctor.report.Level) -> str {
     match l {
@@ -340,7 +343,7 @@ pub fn menu(p: Paint, mods: Vec<mdoctor.registry.Module>, force: bool) -> str {
 pub fn cleanup(p: Paint, force: bool, whitelist: str, entries: u64) -> str {
     let count = "$entries ${if entries == 1 { "entry" } else { "entries" }}"
     if p.styled { return boxed(p, "Cleanup", [], [[words("Mode"), mode(force)], [words("Whitelist"), path(plain(whitelist))], [words(""), words(count)]], []) }
-    "${p.bold(if force { "== Cleanup ==" } else { "== Cleanup preview: nothing will be deleted ==" })}\nWhitelist: $whitelist ($count)\n"
+    "${p.bold(if force { "== Cleanup ==" } else { "== Cleanup preview: nothing will be deleted ==" })}\nWhitelist: ${plain(whitelist)} ($count)\n"
 }
 
 /// One module's part of a cleanup plan: the largest targets first.
@@ -386,6 +389,7 @@ priv fn rank(x: mdoctor.tools.Command) -> u64 {
         .Homebrew(.Autoremove) => 6,
         .Simulator(.Unavailable) => 7,
         .Simulator(.OldRuntime) => 8,
+        .Package(_) => 9,
     }
 }
 
@@ -445,8 +449,11 @@ pub fn notes(p: Paint, list: Vec<mdoctor.clean.Note>) -> str {
         let to = from
         while to < list.len() && list[to].heading == heading { to += 1 }
         let remark = p.own(list[from].remark)
-        if p.styled {
-            out.push(boxed(p, heading, ["Size", if is_path(list[from].path) { "Path" } else { "What" }], [[aligned(list[i].size), named(list[i].path)] for i in from..to], [tinted(.Dim, remark)]))
+        let what = if is_path(list[from].path) { "Path" } else { "What" }
+        if p.styled && list[from].size.is_empty() {
+            out.push(boxed(p, heading, [what], [[named(list[i].path)] for i in from..to], [tinted(.Dim, remark)]))
+        } else if p.styled {
+            out.push(boxed(p, heading, ["Size", what], [[aligned(list[i].size), named(list[i].path)] for i in from..to], [tinted(.Dim, remark)]))
         } else {
             out.push("\n${p.bold(heading)}\n")
             for i in from..to { out.push("  ${plain(list[i].text(remark))}\n") }
@@ -466,7 +473,7 @@ pub fn skipped(p: Paint, list: Vec<mdoctor.clean.Skipped>, home: str) -> str {
     if list.is_empty() { return "" }
     if p.styled { return boxed(p, "Left alone", ["Reason", "What"], [[words(plain(s.why)), named(mdoctor.text.tilde(s.path, home))] for s in list], []) }
     let out = "\n${p.bold("Left alone")}\n"
-    for s in list { out.push("  ${plain(mdoctor.text.tilde(s.path, home))}${p.own(" — ")}${s.why}\n") }
+    for s in list { out.push("  ${plain(mdoctor.text.tilde(s.path, home))}${p.own(" — ")}${plain(s.why)}\n") }
     out
 }
 
@@ -492,6 +499,23 @@ pub fn simulators(p: Paint, list: Vec<mdoctor.tools.Command>) -> str {
     if kinds.is_empty() { return "" }
     let unavailable = if kinds.contains(.Unavailable) { " Xcode also calls a simulator unavailable when its runtime is only missing or not loaded. If you still need one, install its runtime in Xcode instead." } else { "" }
     aside(p, "A simulator goes with the apps and data in it, for good.$unavailable")
+}
+
+/// What the user has to know about the command for a package cache, if one is in `list`: what isn't in its size or its
+/// list, and what it needs.
+pub fn packages(p: Paint, list: Vec<mdoctor.tools.Command>, sizes: Map<str, u64>) -> str {
+    let out = ""
+    for x in list {
+        let .Some(item) = x.item else { continue }
+        let .Package(kind) = item.kind else { continue }
+        let folder = kind.folder()
+        out.push(aside(p, match kind {
+            .Apt => "apt-get also deletes unfinished downloads in $folder/partial. Only root can see them, so the size leaves them out.",
+            .Pacman => "paccache keeps the three newest versions of each package. All of $folder holds ${mdoctor.text.size(sizes.lookup(folder) ?? 0)}.",
+        }))
+    }
+    if (list.any { x => x.root }) { out.push(aside(p, "mdoctor never asks for your password. If sudo needs it, run 'sudo -v' in this terminal right before the cleanup, or the command with sudo fails.")) }
+    out
 }
 
 /// How much a cleanup would delete.
@@ -546,7 +570,7 @@ pub fn info(p: Paint, hostname: str, sections: Vec<mdoctor.report.Section>, tool
         let versions: Vec<Vec<mdoctor.layout.Cell>> = [[words(t.0), words(plain(t.1))] for t in tools]
         return "${boxed(p, "System information", [], rows, [])}${boxed(p, "Tools", [], versions, [])}"
     }
-    let out = "${p.bold("== System information ==")}\n  Hostname: $hostname\n"
+    let out = "${p.bold("== System information ==")}\n  Hostname: ${plain(hostname)}\n"
     for s in sections {
         for f in s.findings { out.push("  ${worded(p, s, f.text)}\n") }
     }
@@ -559,7 +583,8 @@ pub fn info(p: Paint, hostname: str, sections: Vec<mdoctor.report.Section>, tool
 priv const METERS_FROM: u64 = 110
 
 /// The newest `n` runs, oldest first. In a pipe each is one record of six fields separated by tabs;
-/// what else there is to say is up to the caller, so that nothing but records goes there.
+/// what else there is to say is up to the caller, so that nothing but records goes there. A terminal
+/// that is too narrow for the table gets it without the ratings, then also without the findings.
 pub fn history(p: Paint, all: Vec<mdoctor.history.Entry>, n: u64) -> str {
     let from = all.len() - std.num.min(n, all.len())
     if !p.styled {
@@ -587,7 +612,16 @@ pub fn history(p: Paint, all: Vec<mdoctor.history.Entry>, n: u64) -> str {
     // One run has no trend: "same" would contradict its change.
     if from + 1 < all.len() { notes.push(words("Trend over these ${all.len() - from} runs: ${moved(mdoctor.history.change(all[from].score, all[all.len() - 1].score)).text}")) }
     if mdoctor.history.dropped(all) is .Some(drop) { notes.push(tinted(.Yellow, drop)) }
-    boxed(p, "Score history (last ${all.len() - from} of ${all.len()})", head, rows, notes)
+    let title = "Score history (last ${all.len() - from} of ${all.len()})"
+    let fewer: Vec<Vec<str>> = [[], ["Rating"], ["Rating", "Findings"]]
+    for without in fewer {
+        // By heading, not by position: only a wide terminal has the column of the meters.
+        let kept: Vec<u64> = [i for i in 0..head.len() if !without.contains(head[i])]
+        let names: Vec<str> = [head[i].clone() for i in kept]
+        let cells: Vec<Vec<mdoctor.layout.Cell>> = [[r[i].clone() for i in kept] for r in rows]
+        if mdoctor.layout.fits(p, names, cells) { return boxed(p, title, names, cells, notes) }
+    }
+    boxed(p, title, head, rows, notes)
 }
 
 /// A change of the score, in words.
@@ -621,6 +655,14 @@ priv fn rated(p: Paint, name: str, r: mdoctor.registry.Risk, about: str) -> str 
     std.text.push_pad_end(mut out, name, 15, std.text.Char(' '))
     out.push("${risk(p, r, 7)}$about\n")
     out
+}
+
+/// What the levels in `shown` mean, for a page with more than one. Otherwise empty.
+priv fn legend(p: Paint, shown: Vec<mdoctor.registry.Risk>) -> str {
+    let levels: Vec<mdoctor.registry.Risk> = [.Safe, .Low, .Med, .High]
+    let rows = ["  ${risk(p, r, 8)}${r.meaning()}\n" for r in levels if shown.contains(r)]
+    if rows.len() < 2 { return "" }
+    "\n${p.bold("Risk levels say how much a command or module can change:")}\n${std.text.join(rows, "")}No level promises that a deleted file comes back.\n"
 }
 
 /// One line of a list in the help without a risk. The text starts in the same column as in `rated`.
@@ -662,22 +704,27 @@ priv fn common_options() -> str {
 /// Where a full check leaves its report.
 priv fn report_note() -> str { "A full check saves a report in ${mdoctor.markdown.file("~")}, which only you can read.\nIt has the complete output of the package managers that reported something.\nThe report before it is kept in ${mdoctor.markdown.older_file("~")}.\n" }
 
+/// The kind of modules that the page of the command called `name` lists.
+priv fn kind_of(name: str) -> Option<mdoctor.registry.Kind> {
+    match name {
+        "check" => .Some(.Check),
+        "clean" => .Some(.Clean),
+        "fix" => .Some(.Fix),
+        _ => .None,
+    }
+}
+
 /// What there is to know about the command called `name` besides its options. Often empty.
 priv fn details(p: Paint, name: str, mods: Vec<mdoctor.registry.Module>) -> str {
-    let list = ""
-    let kind: mdoctor.registry.Kind = match name {
-        "check" => .Check,
-        "clean" => .Clean,
-        "fix" => .Fix,
-        "benchmark" => {
-            // The host that an empty setting stands for.
-            let fallback = if mdoctor.benchmark.host("") is .Ok(known) { known.clone() } else { "" }
-            let host = entry("MDOCTOR_BENCH_HOST", "Host to look up and fetch (default $fallback)")
-            let dir = entry("MDOCTOR_BENCH_DIR", "Existing folder for the test files, never in /tmp (default: mdoctor's cache folder)")
-            return "\n${p.bold("Benchmark settings (environment variables):")}\n$host$dir\nThe disk test writes a 256 MB file, then removes it.\n"
-        },
-        _ => return "",
+    if name == "benchmark" {
+        // The host that an empty setting stands for.
+        let fallback = if mdoctor.benchmark.host("") is .Ok(known) { known.clone() } else { "" }
+        let host = entry("MDOCTOR_BENCH_HOST", "Host to look up and fetch (default $fallback)")
+        let dir = entry("MDOCTOR_BENCH_DIR", "Existing folder for the test files, never in /tmp (default: mdoctor's cache folder)")
+        return "\n${p.bold("Benchmark settings (environment variables):")}\n$host$dir\nThe disk test writes a ${mdoctor.benchmark.DISK_MB} MB file, then removes it.\n"
     }
+    let .Some(kind) = kind_of(name) else { return "" }
+    let list = ""
     for m in mdoctor.registry.of_kind(mods, kind) { list.push(rated(p, m.name, m.risk, m.about)) }
     match kind {
         .Check => "\n${p.bold("Checks:")}\n$list\n${report_note()}",
@@ -711,13 +758,15 @@ pub fn start(p: Paint) -> str {
 pub fn help(p: Paint, mods: Vec<mdoctor.registry.Module>) -> str {
     let out = "${title(p)}\nUsage: mdoctor <command> [options]\n\n${p.bold("Commands:")}\n"
     let more = ""
+    let shown = [m.risk for m in mods if m.kind != .Check]
     for c in mdoctor.registry.commands() {
+        shown.push(c.risk)
         out.push(rated(p, usage(c), c.risk, c.about))
         for o in options(c.name) { out.push(entry("  ${o.0}", o.1)) }
         // All checks have the same risk, so their names are enough here.
         more.push(if c.name == "check" { "\n${p.bold("Checks:")} ${mdoctor.registry.names(mdoctor.registry.of_kind(mods, .Check))}\n${report_note()}" } else { details(p, c.name, mods) })
     }
-    out.push("\n${p.bold("Options for every command:")}\n${common_options()}$more")
+    out.push("\n${p.bold("Options for every command:")}\n${common_options()}${legend(p, shown)}$more")
     p.own(out)
 }
 
@@ -725,6 +774,8 @@ pub fn help(p: Paint, mods: Vec<mdoctor.registry.Module>) -> str {
 pub fn command(p: Paint, c: mdoctor.registry.Command, mods: Vec<mdoctor.registry.Module>) -> str {
     let out = "${p.bold("mdoctor ${c.name}")} — ${c.about}\n\nUsage: mdoctor ${usage(c)} [options]\nRisk:  ${risk(p, c.risk, 0)}\n\n${p.bold("Options:")}\n"
     for o in options(c.name) { out.push(entry(o.0, o.1)) }
-    out.push("${common_options()}${details(p, c.name, mods)}")
+    let shown = if kind_of(c.name) is .Some(kind) { [m.risk for m in mods if m.kind == kind] } else { [] }
+    shown.push(c.risk)
+    out.push("${common_options()}${legend(p, shown)}${details(p, c.name, mods)}")
     p.own(out)
 }

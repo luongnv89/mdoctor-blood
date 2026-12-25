@@ -88,10 +88,37 @@ priv fn clean(s: str) -> str {
 /// two. The old reports stay as they are until all of `text` is on the disk.
 pub fn save(home: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$home/.mdoctor-blood")?
+    while !replace(home, text)? {}
+}
+
+/// Saves `text` as the newest report, or returns false when another run has just made the file that
+/// both write first its own report. That one must stay as it is, so the caller starts again.
+priv fn replace(home: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let fresh = "${file(home)}.new"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh), .ReadWriteCreateNoFollow, 384)?
+    defer std.sys.Fs.close(move fd)?
+    // Two runs at once must not write the same file. Where a file can't be locked, that is unlikely
+    // enough to go on.
+    std.sys.Fs.lock(fd, .Exclusive) ?? ()
+    if !still_at(fresh, fd)? { return false }
+    // This opens the file a second time, so that an error on closing it comes before the old reports
+    // are replaced. The lock stays until `fd` is closed.
     write(fresh, text)?
     if std.sys.Fs.exists(file(home))? { std.sys.Fs.rename(file(home), older_file(home))? }
     std.sys.Fs.rename(fresh, file(home))?
+    true
+}
+
+/// Whether `path` still names the file open as `fd`. Where files have no id there is no way to tell,
+/// and the answer is yes: a no would make the caller try for ever.
+pub fn still_at(path: str, fd: std.os.Fd) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        e => fail e,
+    }
+    let .Some(named) = now.file_id() else { return true }
+    let .Some(opened) = std.sys.Fs.stat_fd(fd)?.file_id() else { return true }
+    named == opened
 }
 
 /// Writes `text` to `path`. Tool output can hold private details, so only the user may read a new

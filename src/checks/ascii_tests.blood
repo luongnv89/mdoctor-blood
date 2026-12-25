@@ -1,0 +1,88 @@
+namespace mdoctor.checks
+
+/// The report of every check on `h`.
+priv fn all_reports(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Vec<mdoctor.report.Section> needs { std.sys.Fs, std.sys.Env } {
+    [s for m in mdoctor.registry.of_kind(mdoctor.registry.modules(h.os), .Check) if report(m.name, h, a) is .Some(s)]
+}
+
+/// What a terminal without UTF-8 shows of `s`, plain and in boxes, with a score that is critical.
+priv fn on_ascii(s: mdoctor.report.Section) -> str {
+    let x = mdoctor.report.Score { score: 49, rating: mdoctor.report.rating(49), warnings: 0, failures: 0 }
+    let out = ""
+    for styled in [false, true] {
+        let p = mdoctor.view.Paint { on: false, styled, ascii: true }
+        out.push("${mdoctor.view.section(p, s, 1, 1)}${mdoctor.view.summary(p, [s.clone()], x)}")
+    }
+    out
+}
+
+/// The findings and steps of `all`, each after the name of its check.
+priv fn texts(all: Vec<mdoctor.report.Section>) -> Vec<str> {
+    let v: Vec<str> = []
+    for s in all {
+        for f in s.findings { v.push("${s.module}: ${f.text}") }
+        for step in s.actions { v.push("${s.module}: $step") }
+    }
+    v
+}
+
+test "a check whose commands are too slow writes only ASCII where the terminal needs it" {
+    assert mdoctor.report.rating(49) == "Critical – fix issues ASAP"
+    // The checks that say so with a dash.
+    let everywhere = ["disk", "updates", "security", "network", "node", "python", "devtools", "shell", "git_config", "containers"]
+    let cases: Vec<(mdoctor.host.Host, Vec<str>)> = [(mac(), ["battery", "bluetooth", "usb", "startup", "homebrew"]), (debian(), ["apps", "apt"]), (arch(), ["pacman"])]
+    for (h, more) in cases {
+        provide { std.sys.MemFs, std.sys.Env.Empty } {
+            std.sys.Fs.make_dir_all(h.home)?
+            // Without a file there is no syntax to check.
+            std.sys.write_text("${h.home}/.zshrc", "x")?
+            let a = mdoctor.probe.Answers.new()
+            for m in mdoctor.registry.of_kind(mdoctor.registry.modules(h.os), .Check) {
+                for p in probes(m.name, h) { a.say_timeout(p.key()) }
+                for p in follow_up(m.name, h, a) { a.say_timeout(p.key()) }
+            }
+            let all = all_reports(h, a)
+            let said = texts(all)
+            let names = more.clone()
+            for name in everywhere { names.push(name.clone()) }
+            for name in names { assert said.any { t => t.starts_with("$name: ") && t.contains(" timed out — ") } }
+            assert said.contains("network: DNS resolution timed out — check resolver and network configuration.")
+            assert said.contains("updates: softwareupdate -l timed out — update status unknown.") == h.mac()
+            for s in all { assert mdoctor.only_ascii(on_ascii(s)) }
+        }
+    }
+}
+
+test "what a check finds is written in ASCII where the terminal needs it" {
+    // The answers hold only ASCII, so every other character is one of mdoctor's own.
+    let six = "a 1\nb 1\nc 1\nd 1\ne 1\nf 1\n"
+    for h in [mac(), debian(), arch()] {
+        provide { std.sys.MemFs, std.sys.Env.Empty } {
+            let a = mdoctor.probe.Answers.new()
+            a.say(SP_POWER, "Battery Information:\n  Cycle Count: 1204\n")
+            std.sys.Fs.make_dir_all("$POWER_SUPPLY/BAT0")?
+            std.sys.write_text("$POWER_SUPPLY/BAT0/type", "Battery\n")?
+            std.sys.write_text("$POWER_SUPPLY/BAT0/cycle_count", "1204\n")?
+            a.say_code(NSLOOKUP, 1, "")
+            a.say(ps_cpu(h), "  PID  %CPU COMM\n   12  93.6 Some App\n")
+            a.say(ps_mem(h), "  PID   RSS COMM\n   12  2048 Some App\n")
+            a.say(PS_ZOMBIES, "  PID  PPID STAT COMM\n   77    12 Z    dead\n")
+            for tool in ["brew --version", "npm -v", "pip3 --version"] { a.say(tool, "1.0") }
+            a.say(BREW_OUTDATED, six)
+            a.say(NPM_OUTDATED, "Package Current\n$six")
+            a.say(PIP_OUTDATED, "Package Version\n------- -------\n$six")
+            sized(mut a, [("${h.home}/.cache/uv", GB), ("/Applications/Half.app", APP_KB)])?
+            a.say(DOCKER_DF, "Images|2GB|1GB (50%)\n")
+            let all = all_reports(h, a)
+            let said = texts(all)
+            let want: Vec<str> = [
+                "battery: Battery cycle count: 1204 (high — above 1000)", "network: DNS resolution failed — check resolver and network configuration.",
+                "performance:   PID 12: 93.6% — Some App", "performance:   PID 12: 2.00 MB — Some App", "performance:   PID 77 → parent 12 — dead",
+                "node:   … and 1 more", "python:   … and 1 more", "storage:   └─ uv: 1.00 GB", "storage:   └─ Images: 2GB (reclaimable 1GB (50%))",
+            ]
+            if h.mac() { want.append_move(["homebrew:   … and 1 more", "storage:   └─ Half.app: 512.00 MB"]) }
+            for text in want { assert said.contains(text) }
+            for s in all { assert mdoctor.only_ascii(on_ascii(s)) }
+        }
+    }
+}

@@ -8,14 +8,12 @@ pub enum Kind {
     Fix
 }
 
-/// How much a command or module can change.
+/// How much a command or module can change. `meaning` explains each level.
 @derive(Copy, Eq)
 pub enum Risk {
-    /// Reads only.
     Safe
     Low
     Med
-    /// Deletes what can't be made again.
     High
 }
 
@@ -25,6 +23,18 @@ pub fn Risk.name(r: Risk) -> str {
         .Low => "LOW",
         .Med => "MED",
         .High => "HIGH",
+    }
+}
+
+/// What the level stands for. README.md and docs/safety.md repeat these words.
+///
+/// None of them may suggest that a deleted file comes back: also some Low and Med modules delete for good.
+pub fn Risk.meaning(r: Risk) -> str {
+    match r {
+        .Safe => "only shows information; writes nothing but mdoctor's own files",
+        .Low => "a small step, such as clearing a cache or restarting a service",
+        .Med => "a bigger step, such as emptying the Trash or rebuilding an index",
+        .High => "can delete things that can't be made again",
     }
 }
 
@@ -87,6 +97,8 @@ pub fn modules(os: mdoctor.host.Os) -> Vec<Module> {
     if mac { add(mut m, .Clean, "xcode", "Software", .High, "Xcode DerivedData, old archives, simulator caches, unavailable simulators") }
     add(mut m, .Clean, "dev_caches", "Software", .Med, "Developer package caches, Homebrew, unused Docker data")
     add(mut m, .Clean, "reclaim", "Software", .High, "Stopped Docker containers, unused images")
+    if os == mdoctor.host.Os.Debian { add(mut m, .Clean, "apt", "Software", .Low, "Package cache of APT; only lists unused packages") }
+    if os == mdoctor.host.Os.Arch { add(mut m, .Clean, "pacman", "Software", .Med, "Old versions in the cache of pacman; only lists unused packages") }
 
     add(mut m, .Fix, "dns", "System", .Low, "Flush DNS cache")
     if mac {

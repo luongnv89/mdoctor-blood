@@ -1,0 +1,277 @@
+/// Finds what the package manager of a Linux system keeps in its cache, and names the command that empties it.
+/// A forced cleanup starts the command, under the rules of `mdoctor.tools`. Packages that nothing needs are only
+/// listed: nothing here can start their removal.
+///
+/// Every question runs as the user. An answer that is missing, late or odd means that the command is not offered,
+/// with the reason.
+namespace mdoctor.packages
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Apt
+    Pacman
+}
+
+/// The package manager of a system, if mdoctor can clean its cache.
+pub fn manager(os: mdoctor.host.Os) -> Option<Kind> {
+    match os {
+        .Debian => .Some(.Apt),
+        .Arch => .Some(.Pacman),
+        .MacOs | .OtherLinux => .None,
+    }
+}
+
+/// The module that cleans its cache.
+pub fn Kind.module(k: Kind) -> str {
+    match k {
+        .Apt => "apt",
+        .Pacman => "pacman",
+    }
+}
+
+/// The only folder that the command cleans, whatever root's settings say.
+pub fn Kind.folder(k: Kind) -> str {
+    match k {
+        .Apt => "/var/cache/apt/archives",
+        .Pacman => "/var/cache/pacman/pkg",
+    }
+}
+
+/// The program that cleans it.
+priv fn Kind.program(k: Kind) -> str {
+    match k {
+        .Apt => "/usr/bin/apt-get",
+        .Pacman => "/usr/bin/paccache",
+    }
+}
+
+/// The words of the command, which needs root. Options on the command line win over apt's settings files. An empty
+/// folder for apt's lists would mean `/`, whose `partial` it then empties, so they are in a folder that nobody can
+/// make: `IN_PROC` must be there. paccache is a script that reads others from LIBRARY, so it gets a clean
+/// environment, and `timeout` passes a signal on to the programs that it starts.
+pub fn Kind.words(k: Kind) -> Vec<str> {
+    mdoctor.text.words(match k {
+        .Apt => "/usr/bin/apt-get -o APT::Get::Simulate=false -o RootDir= -o Dir::Cache::archives=/var/cache/apt/archives -o Dir::State::lists=/proc/mdoctor-none -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= clean",
+        .Pacman => "/usr/bin/timeout 600 /usr/bin/env -i PATH=/usr/bin LIBRARY=/usr/share/makepkg /usr/bin/paccache -r -k 3 --nocolor -c /var/cache/pacman/pkg",
+    })
+}
+
+/// It is there when `/proc` is what it should be.
+priv const IN_PROC: str = "/proc/self"
+
+/// What the preview and the log call it. apt deletes every file there, also one that is no package.
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .Apt => "Everything in ${k.folder()}",
+        .Pacman => "Old packages in ${k.folder()}",
+    }
+}
+
+/// What the packages that nothing needs are called.
+pub const UNUSED: str = "Packages that nothing needs"
+
+/// What is said about them.
+pub fn Kind.remark(k: Kind) -> str {
+    let command = match k {
+        .Apt => "sudo apt-get autoremove",
+        .Pacman => "sudo pacman -Rs $$(pacman -Qtdq)",
+    }
+    "(listed only — after a review, remove them with '$command')"
+}
+
+/// A command that a cleanup may offer.
+pub struct Offer {
+    pub command: mdoctor.tools.Command
+    /// In kibibytes: what goes by the label of the item, each file that is listed by `Item.part`, and all files
+    /// in the folder by its path.
+    pub sizes: Map<str, u64>
+}
+
+/// Something that is left alone, and why.
+pub struct Left {
+    pub label: str
+    pub why: str
+}
+
+/// What there is on this machine.
+pub struct Found {
+    pub kind: Kind
+    pub offer: Option<Offer> = .None
+    pub left: Vec<Left> = []
+    /// The names of the packages that nothing needs.
+    pub unused: Vec<str> = []
+}
+
+/// A file in the folder of the cache.
+priv struct Entry {
+    path: str
+    bytes: u64
+}
+
+/// How long a question may take.
+priv const ANSWER_SECS: u64 = 60
+
+/// Looks at the cache of `k` and asks for the packages that nothing needs.
+pub fn look(k: Kind, g: mdoctor.safety.Guard) -> Found needs { std.sys.Env, std.sys.Fs, mdoctor.probe.Batch } {
+    let f = Found { kind: k }
+    match entries(k) {
+        .Err(why) => f.left.push(Left { label: k.label(), why: why.clone() }),
+        .Ok(all) => if !all.is_empty() {
+            let kb = size(all)
+            match offered(k, all, g) {
+                .Ok(o) => { f.offer = .Some(o.clone()) },
+                .Err(why) => f.left.push(Left { label: k.label(), why: "$why (the folder holds ${mdoctor.text.size(kb)})" }),
+            }
+        },
+    }
+    match unused(k) {
+        .Err(why) => f.left.push(Left { label: UNUSED, why: why.clone() }),
+        .Ok(names) => { f.unused = names.clone() },
+    }
+    f
+}
+
+/// The files that count in the folder of `k`. A folder that isn't there has none. apt keeps `lock` and `auxfiles`,
+/// and neither command removes a folder.
+priv fn entries(k: Kind) -> Result<Vec<Entry>, str> needs { std.sys.Fs } {
+    let v: Vec<Entry> = []
+    try {
+        for e in std.sys.Fs.list(k.folder())? {
+            if e.kind is .Dir || k == .Apt && (e.name == "lock" || e.name == "auxfiles") { continue }
+            let path = "${k.folder()}/${e.name}"
+            let bytes = std.sys.Fs.lstat(path)?.len
+            v.push(Entry { path, bytes })
+        }
+        .Ok(v)
+    } catch {
+        std.sys.IoError { kind: .NotFound, path } if path == k.folder() => .Ok([]),
+        std.sys.IoError { kind, .. } => .Err("can't be read (${kind.message()})"),
+    }
+}
+
+/// All of `v` together, in kibibytes.
+priv fn size(v: Vec<Entry>) -> u64 { mdoctor.clean.kb(v.fold(0u64, { n, e => n + e.bytes })) }
+
+/// The command for `k`, which has the files `all` in its folder, or why it can't run.
+priv fn offered(k: Kind, all: Vec<Entry>, g: mdoctor.safety.Guard) -> Result<Offer, str> needs { std.sys.Env, std.sys.Fs, mdoctor.probe.Batch } {
+    if g.allows_item() is .Some(r) { return .Err(r.why_nothing()) }
+    if !there(k.program()) { return .Err("'${k.program()}' was not found${if k == .Pacman { ". It is in the package pacman-contrib" } else { "" }}") }
+    if std.sys.which("sudo", .BinaryOnly) is .None { return .Err("only root may clean it, and 'sudo' was not found") }
+    let going = goes(k, all)?
+    if going.is_empty() { return .Err("nothing to clean: paccache keeps the three newest versions of each package") }
+    let item = mdoctor.tools.Item { kind: .Package(k), id: "", label: k.label(), holds: listed(k, going), paths: [k.folder()] }
+    let sizes: Map<str, u64> = Map.new()
+    sizes.insert(k.folder(), size(all))
+    if k == .Pacman {
+        for e in going { sizes.insert(item.part(e.path), mdoctor.clean.kb(e.bytes)) }
+    }
+    sizes.insert(item.label.clone(), size(going))
+    .Ok(Offer { command: mdoctor.tools.Command { module: k.module(), argv: k.words(), root: true, what: "", folders: [], filled: [], item: .Some(item) }, sizes })
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// What the item lists of `going`: apt takes every file, so its label says it all.
+priv fn listed(k: Kind, going: Vec<Entry>) -> Vec<str> { if k == .Apt { [] } else { [e.path.clone() for e in going] } }
+
+/// Those of `all` that the command for `k` would remove right now, or why it must not run.
+priv fn goes(k: Kind, all: Vec<Entry>) -> Result<Vec<Entry>, str> needs { std.sys.Fs, mdoctor.probe.Batch } {
+    let dir = k.folder()
+    if (std.sys.Fs.resolve(dir) ?? "") != dir { return .Err("a link stands in its place or above it") }
+    if k == .Pacman { return candidates(all) }
+    if (try std.sys.Fs.lstat("$dir/partial")).ok() is .Some(st) && st.kind is .Symlink { return .Err("'partial' in it is a link") }
+    if !there(IN_PROC) { return .Err("'$IN_PROC' was not found, and without it apt-get could clean another folder too") }
+    .Ok(all.clone())
+}
+
+/// What `who` answers to the command line `argv` right now. `quiet` is an exit status that means an empty answer
+/// when nothing else is said.
+priv fn answer(argv: Vec<str>, who: str, quiet: i64) -> Result<str, str> needs { mdoctor.probe.Batch } {
+    let p = mdoctor.probe.Probe { argv: argv.clone(), secs: ANSWER_SECS, cwd: "/" }
+    let a = mdoctor.probe.Answers.new()
+    mdoctor.probe.Batch.ask([p.clone()], mut a)
+    let r = a.get(p.key())
+    if r.ok() || r.started && !r.timed_out && r.code == quiet && r.out.is_empty() && r.err.is_empty() { return .Ok(r.out.clone()) }
+    .Err(if !r.started { "'$who' could not be started" } else if r.timed_out { "$who did not answer within ${p.secs} seconds" } else { "$who gave an error: ${mdoctor.view.plain(mdoctor.probe.complaint(p, r))}" })
+}
+
+/// What paccache would remove of `all`. One line that isn't known, or a file that isn't in `all`, spoils it all.
+priv fn candidates(all: Vec<Entry>) -> Result<Vec<Entry>, str> needs { mdoctor.probe.Batch } {
+    let out = answer(mdoctor.text.words("/usr/bin/env -i PATH=/usr/bin LIBRARY=/usr/share/makepkg LC_ALL=C /usr/bin/paccache -d -vv -k 3 --nocolor -c ${Kind.Pacman.folder()}"), "paccache", 0)?
+    let lines = [l.clone() for l in out.lines() if !l.is_empty()]
+    if lines == ["==> no candidate packages found for pruning"] { return .Ok([]) }
+    if lines.len() < 3 || lines[0] != "==> Candidate packages:" { return .Err(odd("paccache", if lines.is_empty() { "" } else { lines[0].clone() })) }
+    let by: Map<str, Entry> = Map.new()
+    for e in all { by.insert(e.path.clone(), e.clone()) }
+    let v: Vec<Entry> = []
+    // It doesn't count signatures.
+    let packages: u64 = 0
+    for l in lines[1..lines.len() - 1] {
+        let .Some(e) = by.remove(l) else { return .Err(odd("paccache", l)) }
+        if !l.ends_with(".sig") { packages += 1 }
+        v.push(e)
+    }
+    let last = lines[lines.len() - 1].clone()
+    if !last.starts_with("==> finished dry run: $packages candidates (disk space saved: ") { return .Err(odd("paccache", last)) }
+    v.sort_by { x, y => x.path.cmp(y.path) }
+    .Ok(v)
+}
+
+priv fn odd(who: str, line: str) -> str { "the answer of $who can't be understood: '${mdoctor.view.plain(line)}'" }
+
+/// The packages that nothing needs. Without the program of the package manager there is nobody to ask.
+priv fn unused(k: Kind) -> Result<Vec<str>, str> needs { std.sys.Fs, mdoctor.probe.Batch } {
+    let v: Vec<str> = []
+    match k {
+        .Apt => {
+            if !there(k.program()) { return .Ok(v) }
+            // Without the names of these two files it would write them when root asks.
+            let out = answer(mdoctor.text.words("env LC_ALL=C apt-get -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= -s autoremove"), "apt-get", 0)?
+            for l in out.lines() {
+                // It says "Purg" when root's settings make it delete the configuration too.
+                if !l.starts_with("Remv ") && !l.starts_with("Purg ") { continue }
+                let words = mdoctor.text.words(l)
+                if words.len() < 2 { return .Err(odd("apt-get", l)) }
+                v.push(words[1].clone())
+            }
+        },
+        .Pacman => {
+            if !there("/usr/bin/pacman") { return .Ok(v) }
+            for l in answer(["pacman", "-Qtdq"], "pacman", 1)?.lines() {
+                if mdoctor.text.words(l).len() != 1 { return .Err(odd("pacman", l)) }
+                v.push(l.trim())
+            }
+        },
+    }
+    .Ok(v)
+}
+
+/// Why the command for `k` must not run although it was offered with the list `holds`, asked right before it does.
+pub fn why_kept(k: Kind, holds: Vec<str>) -> Option<str> needs { std.sys.Fs, mdoctor.probe.Batch } {
+    match entries(k) {
+        .Err(why) => .Some(why.clone()),
+        .Ok(all) => if all.is_empty() { .Some("already gone") } else {
+            match goes(k, all) {
+                .Err(why) => .Some(why.clone()),
+                .Ok(going) => if listed(k, going) == holds { .None } else { .Some(mdoctor.clean.CHANGED.clone()) },
+            }
+        },
+    }
+}
+
+/// What is still there of what the command for `k` removes.
+@derive(Copy)
+pub struct Rest {
+    pub files: u64
+    /// In kibibytes.
+    pub kb: u64
+}
+
+/// Looks for the files `holds`, or for all files of apt. A folder that can't be read is as if nothing went.
+pub fn rest(k: Kind, holds: Vec<str>) -> Rest needs { std.sys.Fs } {
+    let .Ok(all) = entries(k) else { return Rest { files: UNKNOWN, kb: UNKNOWN } }
+    let v = [e.clone() for e in all if k == .Apt || holds.contains(e.path)]
+    Rest { files: v.len(), kb: size(v) }
+}
+
+priv const UNKNOWN: u64 = 18_446_744_073_709_551_615
