@@ -173,6 +173,42 @@ test "a report is saved where files have no locks and no ids" {
     }
 }
 
+/// A disk that can lock files and has ids for open ones, but none for a path.
+priv layer std.sys.Fs.Unnamed: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        st.inode = 0
+        st
+    }
+    ..
+}
+
+test "a report is saved where a path has no id" {
+    provide { std.sys.MemFs, std.sys.Fs.Unnamed } {
+        save(HOME, "one")?
+        save(HOME, "two")?
+        assert std.sys.Fs.read_text(file(HOME))? == "two" && std.sys.Fs.read_text(older_file(HOME))? == "one"
+    }
+}
+
+/// Doesn't let anyone look at the file that is written first.
+priv layer std.sys.Fs.Hidden: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == "${file(HOME)}.new" { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+test "a report whose file can't be looked at leaves the old ones" {
+    provide { std.sys.MemFs } {
+        save(HOME, "one")?
+        save(HOME, "two")?
+        provide { std.sys.Fs.Hidden } { assert (try save(HOME, "three")) is .Err(std.sys.IoError { kind: .Denied, .. }) }
+        assert std.sys.Fs.read_text(file(HOME))? == "two" && std.sys.Fs.read_text(older_file(HOME))? == "one"
+    }
+}
+
 test "nothing of a longer report that was cut off is left" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all(FOLDER)?
