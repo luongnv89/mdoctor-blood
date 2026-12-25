@@ -152,7 +152,7 @@ test "a package list that can't be read is not up to date" {
 }
 
 test "pending apt updates count the same in every language" {
-    // The status in brackets in English, German, Japanese and Russian.
+    // Made-up translations of the status. Its words are not read.
     for status in ["upgradable from: 2.0-1", "aktualisierbar von: 2.0-1", "2.0-1 からアップグレード可", "может быть обновлён с: 2.0-1"] {
         let a = mdoctor.probe.Answers.new()
         a.say(APT_LIST, "Listing...\nfoo/stable 2.1-1 amd64 [$status]\nlibbar/stable,stable-security 1:3-1 all [$status]\n")
@@ -169,12 +169,18 @@ test "the list of apt updates is asked for without a translation" {
 }
 
 test "an apt list with only its header is up to date" {
-    for header in ["Listing...\n", "Listing... Done\n"] {
+    for header in ["Listing...\n", "Listing... Done\n", "Listing...\n\n"] {
         let a = mdoctor.probe.Answers.new()
         a.put(APT_LIST, mdoctor.probe.Reply { started: true, code: 0, out: header.clone(), err: "WARNING: apt does not have a stable CLI interface.\n" })
         let s = updates(debian(), a)
         assert s.has(.Ok, "up to date") && s.count(.Warn) == 0
     }
+}
+
+test "a line that nobody recognises doesn't hide apt updates" {
+    let a = mdoctor.probe.Answers.new()
+    a.say(APT_LIST, "Auflistung…\nfoo/stable 2 amd64 [upgradable from: 1]\n")
+    assert updates(debian(), a).has(.Warn, "1 package update(s) available")
 }
 
 test "an apt list that nobody recognises is not up to date" {
