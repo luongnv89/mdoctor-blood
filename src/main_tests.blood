@@ -2557,6 +2557,67 @@ test "history at 80 columns has every column, and only a long rating wraps" {
     }
 }
 
+test "history at 60 columns has one line per run under the headings, without the rating" {
+    provide { std.sys.SystemProcess } {
+        assert drawn_history([48, 81, 81, 74], "history", 60)? == [
+            "╭─ Score history (last 4 of 4) ────────────────────────────╮",
+            "│ Time                  Score  Change  Findings            │",
+            "│ 2026-01-01T03:04:05Z  48     -       0 warn, 2 fail      │",
+            "│ 2026-01-02T03:04:05Z  81     up 33   1 warn, 2 fail      │",
+            "│ 2026-01-03T03:04:05Z  81     same    2 warn, 2 fail      │",
+            "│ 2026-01-04T03:04:05Z  74     down 7  3 warn, 2 fail      │",
+            "│ Trend over these 4 runs: up 26                           │",
+            "│ Score dropped from 81 to 74 (down 7 points) since last   │",
+            "│ run.                                                     │",
+            "╰──────────────────────────────────────────────────────────╯",
+        ]
+    }
+}
+
+test "history at 40 columns keeps the time, the score and its change" {
+    provide { std.sys.SystemProcess } {
+        assert drawn_history([48, 81, 81, 74], "history", 40)? == [
+            "╭─ Score history (last 4 of 4) ────────╮",
+            "│ Time                  Score  Change  │",
+            "│ 2026-01-01T03:04:05Z  48     -       │",
+            "│ 2026-01-02T03:04:05Z  81     up 33   │",
+            "│ 2026-01-03T03:04:05Z  81     same    │",
+            "│ 2026-01-04T03:04:05Z  74     down 7  │",
+            "│ Trend over these 4 runs: up 26       │",
+            "│ Score dropped from 81 to 74 (down 7  │",
+            "│ points) since last run.              │",
+            "╰──────────────────────────────────────╯",
+        ]
+    }
+}
+
+test "history leaves out the rating, then the findings, only when the columns don't fit" {
+    provide { std.sys.SystemProcess } {
+        let three = "Time                  Score  Change"
+        let four = "$three  Findings      "
+        let cases: Vec<(u16, str)> = [(72, "$four  Rating"), (71, four.clone()), (55, four.clone()), (54, three.clone()), (39, three.clone()), (38, "Time  Score  Change  Findings")]
+        for (cols, head) in cases {
+            assert drawn_history([48, 81, 81, 74], "history 3", cols)?[1] == "│ $head${std.text.repeat(" ", cols.to_u64() - 4 - head.len())} │"
+        }
+    }
+}
+
+test "a very long value on a wide terminal hides neither the score nor its change" {
+    let time = "日本é${std.text.repeat("x", 55)}"
+    let entries = [mdoctor.history.Entry { timestamp: time.clone(), score, rating: "Good", warnings: 1, failures: 2 } for score in [48u64, 76]]
+    let lines: Vec<str> = [l.clone() for l in mdoctor.view.history(drawn(110), entries, 2).lines()]
+    let space = std.text.repeat(" ", 9)
+    assert lines[1..4] == [
+        "│ Time${std.text.repeat(" ", 58)}Score                        Change$space │",
+        "│ $time  48     █████████░░░░░░░░░░░  -     $space │",
+        "│ $time  76     ███████████████░░░░░  up 28 $space │",
+    ]
+    // Time, score and meter alone would still fit here. All values are shown instead.
+    let longer = std.text.repeat("x", 72)
+    for e in 0..entries.len() { entries[e].timestamp = longer.clone() }
+    assert mdoctor.view.history(drawn(110), entries, 2).contains("│ $longer  76  ███████████████░░░░░  up 28  │\n│ 1 warn, 2 fail ")
+}
+
 test "history on a terminal too narrow for time, score and change shows all values of a run below each other" {
     provide { std.sys.SystemProcess } {
         assert drawn_history([48, 81, 81, 74], "history 3", 38)? == [
