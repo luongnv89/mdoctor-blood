@@ -777,7 +777,7 @@ test "a step names a cleanup module only for what that module cleans" {
         ])?
         let s = storage(mac(), a)
         assert s.actions == [
-            "~/Library/Developer/CoreSimulator/Devices (9.00 GB): 'xcrun simctl delete unavailable' deletes the simulators that your Xcode can't run, with the data in them",
+            "~/Library/Developer/CoreSimulator/Devices (9.00 GB): preview which simulators can go with 'mdoctor clean -m xcode'",
             "~/Library/Developer/Xcode/Archives (8.00 GB): preview what can go with 'mdoctor clean -m xcode'; it only cleans what is older than 30 days",
             "~/.ollama (7.00 GB): see your models with 'ollama list' and delete one with 'ollama rm NAME'",
             "~/.gradle (6.00 GB): preview what can go with 'mdoctor clean -m dev_caches'; it only cleans what is in ~/.gradle/caches",

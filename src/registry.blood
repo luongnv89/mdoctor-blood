@@ -84,7 +84,7 @@ pub fn modules(os: mdoctor.host.Os) -> Vec<Module> {
     add(mut m, .Clean, "crash_reports", "System", .Med, "Old crash reports")
     if mac { add(mut m, .Clean, "ios_backups", "System", .High, "Old iOS device backups") }
     add(mut m, .Clean, "browser", "Software", .Low, "Browser caches")
-    if mac { add(mut m, .Clean, "xcode", "Software", .Med, "Xcode DerivedData, old archives, simulator caches") }
+    if mac { add(mut m, .Clean, "xcode", "Software", .High, "Xcode DerivedData, old archives, simulator caches, unavailable simulators") }
     add(mut m, .Clean, "dev_caches", "Software", .Med, "Developer package caches, Homebrew, unused Docker data")
     add(mut m, .Clean, "reclaim", "Software", .High, "Stopped Docker containers, unused images")
 

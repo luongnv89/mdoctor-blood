@@ -38,6 +38,17 @@
 ///   home folder.
 /// - A dry run can first download data that Homebrew itself needs, and no setting prevents that. One that
 ///   takes too long means that the command is not offered.
+///
+/// Xcode keeps each simulator in a folder, but only its simctl knows what else belongs to it. For such an
+/// `Item`:
+///
+/// - Its command names one simulator by its UDID (rule 1). `simctl delete` also takes the words `all`,
+///   `booted` and `unavailable`, and would then choose itself, so no command has them.
+/// - Its folder is in no folder that `Guard.allows` knows (rule 3). In its place stand `Guard.allows_item`, the
+///   whitelist, which judges the folder, and `mdoctor.simulators`, which offers only a simulator that is shut
+///   down and in this home folder. It looks again right before the command, because nobody could try whether
+///   simctl refuses a simulator that runs.
+/// - A simctl that doesn't answer, or a command that is stopped, ends all of them for this run.
 namespace mdoctor.tools
 
 /// Files that a command removes.
@@ -70,6 +81,7 @@ pub struct Tool {
 pub enum Kind {
     Docker(mdoctor.docker.Kind)
     Homebrew(mdoctor.homebrew.Kind)
+    Simulator(mdoctor.simulators.Kind)
 }
 
 /// Something with a name that a tool removes, instead of files in a folder.
@@ -278,8 +290,12 @@ priv const BECOME_ROOT: [str; 3] = ["sudo", "doas", "su"]
 /// `--force` in npm, uv and pnpm, and `--force-pkgs-dirs` in conda. Only `docker builder prune` may
 /// have one, in exactly the form that mdoctor gives it: there it skips the question. An image must be
 /// removed with `--no-prune`, or Docker also removes others that the preview doesn't name. Homebrew gets
-/// no other words than those that `mdoctor.homebrew` has for the item.
+/// no other words than those that `mdoctor.homebrew` has for the item, and simctl none but those that delete the
+/// one simulator of the item.
 pub fn Command.refused(c: Command) -> Option<str> {
+    let udid: Option<str> = if c.item is .Some(item) && item.kind is .Simulator(_) { .Some(item.id.clone()) } else { .None }
+    let one = udid is .Some(id) && mdoctor.simulators.valid(id) && c.words() == mdoctor.simulators.words(id)
+    if (udid is .Some(_) || c.program() == "xcrun" || c.program() == "simctl") && !one { return .Some("it is not a command that mdoctor has for one simulator") }
     if c.argv.len() > 4 && c.argv[4].starts_with("unix://") && c.argv == mdoctor.docker.prune_words(c.argv[4]) { return .None }
     if c.item is .Some(item) && item.kind == .Docker(.Image) && (c.argv.len() < 7 || c.argv[5] != mdoctor.docker.NO_PRUNE) { return .Some("without '${mdoctor.docker.NO_PRUNE}' it can remove more than one image") }
     let brew: Vec<str> = if c.item is .Some(item) && item.kind is .Homebrew(kind) { kind.words() } else { [] }

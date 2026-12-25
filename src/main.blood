@@ -21,6 +21,8 @@ pub struct Args {
     /// Whether a cleanup may touch Docker's data, and also its volumes. Only variables say so.
     pub docker: bool = true
     pub volumes: bool = false
+    /// Whether it may delete simulators on older runtimes. Only a variable says so.
+    pub old_simulators: bool = false
 }
 
 /// Reads the command line. `.Err` is a message for the user.
@@ -426,13 +428,15 @@ priv fn fix(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>, p
     0
 }
 
-/// Makes a cleanup plan from the state of the machine right now.
-priv fn plan_now(chosen: Vec<mdoctor.registry.Module>, a: Args, h: mdoctor.host.Host, guard: mdoctor.safety.Guard) -> mdoctor.clean.Plan needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, mdoctor.probe.Batch, mdoctor.probe.Trace } fails { std.sys.IoError } {
+/// Makes a cleanup plan from the state of the machine right now. `no_simulators` is why an earlier plan left all
+/// simulators alone: a simctl that hangs is not asked again.
+priv fn plan_now(chosen: Vec<mdoctor.registry.Module>, a: Args, h: mdoctor.host.Host, guard: mdoctor.safety.Guard, no_simulators: Option<str>) -> mdoctor.clean.Plan needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, mdoctor.probe.Batch, mdoctor.probe.Trace } fails { std.sys.IoError } {
     let answers = mdoctor.probe.Answers.new()
     mdoctor.probe.run([mdoctor.probe.cmd(mdoctor.clean.ps_command(h), 10)], mut answers)?
     let tools = mdoctor.tools.all(h, mdoctor.tools.settings())
     let dev_caches = chosen.any { m => m.name == "dev_caches" }
     let reclaim = chosen.any { m => m.name == "reclaim" }
+    let xcode = h.mac() && (chosen.any { m => m.name == "xcode" })
     let c = mdoctor.clean.Context {
         host: h.clone()
         running: mdoctor.clean.running_from(answers.get(mdoctor.clean.ps_command(h)))
@@ -442,6 +446,7 @@ priv fn plan_now(chosen: Vec<mdoctor.registry.Module>, a: Args, h: mdoctor.host.
         dev_caches
         reclaim
         docker: mdoctor.docker.look(mdoctor.docker.Wanted { reclaim, dev_caches, allowed: a.docker, volumes: a.volumes }, guard)
+        simulators: if !xcode { mdoctor.simulators.Found {} } else if no_simulators is .Some(_) { mdoctor.simulators.Found { trouble: no_simulators.clone() } } else { mdoctor.simulators.look(a.old_simulators, h.home, guard) }
         now_ns: std.sys.Clock.wall().ns
         days: a.days
     }
@@ -472,6 +477,9 @@ priv fn with_settings(a: Args) -> Result<Args, str> needs { std.sys.Env } {
     let more = setting("MDOCTOR_ALLOW_DOCKER_PRUNE")
     let .Some(volumes) = mdoctor.text.on_off(more) else { return .Err("MDOCTOR_ALLOW_DOCKER_PRUNE must be true or false, not '${mdoctor.view.plain(more)}'") }
     b.volumes = volumes
+    let old = setting("MDOCTOR_ALLOW_SIMULATOR_PRUNE")
+    let .Some(old_simulators) = mdoctor.text.on_off(old) else { return .Err("MDOCTOR_ALLOW_SIMULATOR_PRUNE must be true or false, not '${mdoctor.view.plain(old)}'") }
+    b.old_simulators = old_simulators
     // The original stops before it deletes when this is set. Ignoring it would delete instead.
     if b.force && !(mdoctor.text.on_off(setting("MDOCTOR_PREFLIGHT_ONLY")) is .Some(false)) {
         return .Err("MDOCTOR_PREFLIGHT_ONLY has no effect in this version, so --force is refused while it is set. For a preview, leave out --force")
@@ -516,7 +524,7 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
     }
     say(mdoctor.view.cleanup(p, a.force, mdoctor.text.tilde(guard.file, h.home), guard.entries))?
     progress(p, "Looking for files to clean and measuring them…")
-    let plan = plan_now(chosen, a, h, guard)?
+    let plan = plan_now(chosen, a, h, guard, .None)?
     let targets: Vec<mdoctor.clean.Target> = []
     for t in plan.targets {
         match guard.remove(t.path, .DryRun) {
@@ -544,6 +552,7 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
     if plan.absent is .Some(why) { say(mdoctor.view.aside(p, "$why, so none of its data is cleaned."))? }
     say(mdoctor.view.base_images(p, commands))?
     say(mdoctor.view.unlisted(p, commands))?
+    say(mdoctor.view.simulators(p, commands))?
     let total: u64 = 0
     for t in targets { total += sizes.lookup(t.path) ?? 0 }
     for x in commands { total += mdoctor.clean.command_size(x, sizes) }
@@ -564,7 +573,7 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
         }
         // The user may have taken a while to answer: look again, and delete only what is in both plans.
         progress(p, "Looking again before anything is deleted…")
-        let again = plan_now(chosen, a, h, guard)?
+        let again = plan_now(chosen, a, h, guard, plan.no_simulators)?
         for s in mdoctor.clean.dropped(targets, again) { plan.skipped.push(s.clone()) }
         targets = mdoctor.clean.in_both(targets, again.targets)
         for s in mdoctor.clean.dropped_commands(commands, again) { plan.skipped.push(s.clone()) }
@@ -577,13 +586,16 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
     let freed: u64 = 0
     // The containers that are gone, by ID.
     let gone = Set.new()
+    // Why simctl gets no question and no command any more.
+    let silent: Option<str> = .None
     for x in commands {
-        if why_kept(x, gone) is .Some(why) {
+        if why_kept(x, gone, h.home, mut silent) is .Some(why) {
             log.add_command(timestamp(), x.module, x.places(), x.line(), .Skipped, why)
             continue
         }
         let r = run_command(guard, x, sizes, h, p, mut log)?
         freed += r.freed
+        if r.silent is .Some(_) { silent = r.silent.clone() }
         if r.gone && x.item is .Some(item) && item.kind == .Docker(.Container) { let _ = gone.insert(item.id.clone()) }
         if r.signal is .Some(s) {
             say(mdoctor.view.results(p, log.counts))?
@@ -607,18 +619,28 @@ priv fn measure(targets: Vec<mdoctor.clean.Target>, commands: Vec<mdoctor.tools.
 }
 
 /// Why the item of `x` must stay although its tool might remove it: a container that uses it is not
-/// among those that are `gone`, or its tool gives another answer right now than for the preview.
-priv fn why_kept(x: mdoctor.tools.Command, gone: Set<str>) -> Option<str> needs { mdoctor.probe.Batch } {
+/// among those that are `gone`, or its tool gives another answer right now than for the preview. When simctl
+/// gives none, `silent` becomes the reason, which then holds for every simulator.
+priv fn why_kept(x: mdoctor.tools.Command, gone: Set<str>, home: str, mut silent: Option<str>) -> Option<str> needs { std.sys.Fs, mdoctor.probe.Batch } {
     let .Some(item) = x.item else { return .None }
     if (item.after.any { id => !gone.contains(id) }) { return .Some("a container that uses it was not removed") }
     match item.kind {
         .Docker(_) => mdoctor.docker.why_kept(x),
         .Homebrew(kind) => mdoctor.homebrew.why_kept(kind, item.holds),
+        .Simulator(kind) => {
+            if silent is .Some(_) { return silent.clone() }
+            match mdoctor.simulators.why_kept(kind, item.id, home) {
+                .Ok(why) => why.clone(),
+                .Err(why) => {
+                    silent = .Some(why.clone())
+                    silent.clone()
+                },
+            }
+        },
     }
 }
 
 /// How the run of a command ended.
-@derive(Copy)
 priv struct Ended {
     /// Nothing is left of what it removes, whoever removed it.
     gone: bool
@@ -626,14 +648,26 @@ priv struct Ended {
     freed: u64
     /// It asked mdoctor to stop.
     signal: Option<std.sys.Signal>
+    /// Why no other simulator may be deleted: simctl stopped answering, or this command did not end in time.
+    silent: Option<str> = .None
 }
 
-/// What a command that ended well freed of its item, in kibibytes. `.None` when it removed nothing.
-priv fn freed_item(x: mdoctor.tools.Command, item: mdoctor.tools.Item, sizes: Map<str, u64>) -> Option<u64> needs { mdoctor.probe.Batch } {
+/// What a command that ended well freed of its item, in kibibytes. `.None` when it removed nothing. `silent`
+/// becomes the reason when simctl doesn't say.
+priv fn freed_item(x: mdoctor.tools.Command, item: mdoctor.tools.Item, sizes: Map<str, u64>, mut silent: Option<str>) -> Option<u64> needs { mdoctor.probe.Batch } {
     let had = mdoctor.clean.command_size(x, sizes)
     let kind = match item.kind {
         .Homebrew(k) => return mdoctor.homebrew.freed(k, item.holds, had),
         .Docker(k) => k,
+        .Simulator(_) => return match mdoctor.simulators.still_there(item.id) {
+            .Ok(true) => .None,
+            .Ok(false) => .Some(had),
+            // Its exit status counts, and nothing is said to be freed.
+            .Err(why) => {
+                silent = .Some(why.clone())
+                .Some(0)
+            },
+        },
     }
     if kind == .Image {
         return match mdoctor.docker.image_left(x, item.id) {
@@ -662,17 +696,19 @@ priv fn run_command(guard: mdoctor.safety.Guard, x: mdoctor.tools.Command, sizes
         log.add_command(timestamp(), x.module, x.places(), x.line(), .Skipped, "already gone")
         return Ended { gone: true, freed: 0, signal }
     }
-    let freed: Option<u64> = if x.item is .Some(item) && reply is .Some(r) && r.ok() { freed_item(x, item, sizes) } else { .None }
+    let silent: Option<str> = .None
+    if x.item is .Some(item) && item.kind is .Simulator(_) && reply is .Some(r) && r.timed_out { silent = .Some("the command for another simulator was stopped after ${x.probe().secs / 60} minutes") }
+    let freed: Option<u64> = if x.item is .Some(item) && reply is .Some(r) && r.ok() { freed_item(x, item, sizes, mut silent) } else { .None }
     // An item is there as a whole or not at all.
     let (before, after): (u64, u64) = if x.item is .Some(_) { (1, if freed is .Some(_) { 0 } else { 1 }) } else { (files, mdoctor.tools.removable(x.folders, x.parts, ALL_FILES)) }
     let problem = if reply is .Some(r) { x.problem(r, before, after) } else { Option<str>.Some("the command was interrupted") }
     if problem is .Some(why) {
         log.add_command(timestamp(), x.module, x.places(), x.line(), .Failed, why)
         say(mdoctor.view.command_failure(p, x, mdoctor.text.tilde(x.place(), h.home), why, if x.item is .Some(_) { "Run the preview again to see what is left, or the command yourself to see all it says." } else { "Run the command yourself to see all it says. Part of the folder may already be gone." }))?
-        return Ended { gone: false, freed: 0, signal }
+        return Ended { gone: false, freed: 0, signal, silent }
     }
     log.add_command(timestamp(), x.module, x.places(), x.line(), .Cleaned, "")
-    Ended { gone: true, freed: freed ?? mdoctor.clean.freed(x, sizes, measure([], [x.clone()])?), signal }
+    Ended { gone: true, freed: freed ?? mdoctor.clean.freed(x, sizes, measure([], [x.clone()])?), signal, silent }
 }
 
 /// No limit for counting files.

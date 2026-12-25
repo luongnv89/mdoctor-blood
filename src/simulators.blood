@@ -1,0 +1,286 @@
+/// Finds the simulators of Xcode that can go: those that Xcode can't run, and those on an older runtime. It
+/// only asks: a forced cleanup starts the commands, under the rules of `mdoctor.tools`.
+///
+/// The apps and data in a simulator can't be made again, so an answer that is missing, late or odd means
+/// that the simulators it is about are left alone, with the reason.
+namespace mdoctor.simulators
+
+/// Why a simulator can go.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// Xcode can't run it. Its runtime can be gone, or only not be loaded.
+    Unavailable
+    /// It runs, on an older version than the newest one of its platform here.
+    OldRuntime
+}
+
+/// A command that a cleanup may offer.
+pub struct Offer {
+    pub command: mdoctor.tools.Command
+    /// In kibibytes. `.None` when nobody could tell.
+    pub kb: Option<u64>
+}
+
+/// A simulator on an older runtime that goes only when the user allows it.
+pub struct Kept {
+    pub label: str
+    pub kb: Option<u64>
+}
+
+/// A simulator that could go, but is left alone.
+pub struct Left {
+    pub label: str
+    pub why: str
+}
+
+/// What a cleanup may offer, and what it leaves alone.
+pub struct Found {
+    pub offers: Vec<Offer> = []
+    pub kept: Vec<Kept> = []
+    pub left: Vec<Left> = []
+    /// Why the simulators as a whole are left alone.
+    pub trouble: Option<str> = .None
+}
+
+/// What a reason about all simulators is about, for the preview and the log.
+pub const ALL: str = "Simulators"
+
+/// The words of the command that deletes the simulator `udid` and no other one.
+pub fn words(udid: str) -> Vec<str> { ["xcrun", "simctl", "delete", udid.clone()] }
+
+/// Whether `s` has the form of a UDID: hexadecimal digits in groups of 8, 4, 4, 4 and 12. simctl also takes
+/// words such as `all` in its place.
+pub fn valid(s: str) -> bool {
+    let groups = s.split("-")
+    if [g.len() for g in groups] != [8, 4, 4, 4, 12] { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F' || b == '-') { return false }
+    }
+    true
+}
+
+/// Asks simctl for the simulators in the home folder `home`. `old` says whether the user allows those on an
+/// older runtime to go.
+///
+/// Without an Xcode that is in use, `xcrun` is only a placeholder that opens a dialog to install one. So it
+/// isn't started then, and there is something to say only if there are simulators.
+pub fn look(old: bool, home: str, g: mdoctor.safety.Guard) -> Found needs { std.sys.Env, std.sys.Fs, mdoctor.probe.Batch } {
+    if std.sys.which("xcrun", .BinaryOnly) is .None { return without_xcode(home) }
+    if g.allows_item() is .Some(r) { return Found { trouble: .Some(r.why_nothing()) } }
+    let r = ask(selected_probe())
+    if r.timed_out { return Found { trouble: .Some("'xcode-select' did not say within $ANSWER_SECS seconds which Xcode is in use") } }
+    if !r.ok() || !xcode(r.out.trim()) { return without_xcode(home) }
+    match list() {
+        .Err(why) => Found { trouble: .Some(why.clone()) },
+        .Ok(all) => sorted(all, old, home),
+    }
+}
+
+/// How long the short question may take, and the list: its first run starts a service of Xcode.
+priv const ANSWER_SECS: u64 = 10
+priv const LIST_SECS: u64 = 60
+
+/// Which developer tools are in use.
+priv fn selected_probe() -> mdoctor.probe.Probe { mdoctor.probe.Probe { argv: ["xcode-select", "-p"], secs: ANSWER_SECS, cwd: "/" } }
+
+priv fn list_probe() -> mdoctor.probe.Probe { mdoctor.probe.Probe { argv: ["xcrun", "simctl", "list", "devices", "--json"], secs: LIST_SECS, cwd: "/" } }
+
+priv fn ask(p: mdoctor.probe.Probe) -> mdoctor.probe.Reply needs { mdoctor.probe.Batch } {
+    let a = mdoctor.probe.Answers.new()
+    mdoctor.probe.Batch.ask([p.clone()], mut a)
+    a.get(p.key())
+}
+
+/// Whether the developer tools in `dir` are an Xcode. The Command Line Tools have no simctl.
+priv fn xcode(dir: str) -> bool { mdoctor.safety.check_text(dir) is .None && !"$dir/".contains("/CommandLineTools/") }
+
+priv fn without_xcode(home: str) -> Found needs { std.sys.Fs } {
+    let here = (std.sys.Fs.list(devices(home)) ?? []).any { e => e.kind is .Dir && valid(e.name) }
+    if here { Found { trouble: .Some("only Xcode can delete them, and none is in use here (see 'xcode-select -p')") } } else { Found {} }
+}
+
+/// Where the simulators of a user are, each in a folder with its UDID as the name.
+priv fn devices(home: str) -> str { "$home/Library/Developer/CoreSimulator/Devices" }
+
+priv fn folder(home: str, udid: str) -> str { "${devices(home)}/$udid" }
+
+/// A simulator in the list of simctl. Only the fields that can be missing are optional: without one of the
+/// others, the whole list is refused.
+@derive(std.Json)
+priv struct Device {
+    udid: str
+    name: str
+    state: str
+    isAvailable: bool
+    /// In bytes.
+    dataPathSize: Option<u64>
+    dataPath: Option<str>
+}
+
+@derive(std.Json)
+priv struct Listing {
+    /// By the identifier of their runtime.
+    devices: Map<str, Vec<Device>>
+}
+
+/// The system that a simulator runs, such as iOS 17.5.
+priv struct Runtime {
+    platform: str
+    version: Vec<u64>
+}
+
+priv const RUNTIME: str = "com.apple.CoreSimulator.SimRuntime."
+
+/// The runtime that `key` names, such as `com.apple.CoreSimulator.SimRuntime.iOS-17-5`. `.None` for any other
+/// form, such as that of a beta: then it can't be compared.
+priv fn runtime(key: str) -> Option<Runtime> {
+    if !key.starts_with(RUNTIME) { return .None }
+    let parts = key[RUNTIME.len()..].clone().split("-")
+    if parts.len() < 2 || parts[0].is_empty() { return .None }
+    let version: Vec<u64> = []
+    for p in parts[1..] {
+        let .Some(n) = mdoctor.text.digits(p) else { return .None }
+        version.push(n)
+    }
+    .Some(Runtime { platform: parts[0].clone(), version })
+}
+
+/// The runtime `key` for the reader.
+priv fn system(key: str) -> str {
+    if runtime(key) is .Some(r) { return "${r.platform} ${std.text.join(["$n" for n in r.version], ".")}" }
+    if key.starts_with(RUNTIME) { key[RUNTIME.len()..].clone() } else { key.clone() }
+}
+
+/// Whether version `a` is lower than `b`, number by number. A number that is missing counts as 0.
+priv fn lower(a: Vec<u64>, b: Vec<u64>) -> bool {
+    for i in 0..std.num.max(a.len(), b.len()) {
+        let x = if i < a.len() { a[i] } else { 0 }
+        let y = if i < b.len() { b[i] } else { 0 }
+        if x != y { return x < y }
+    }
+    false
+}
+
+/// One simulator, and what matters for a cleanup.
+priv struct Simulator {
+    udid: str
+    label: str
+    /// `.None` when it is one to keep.
+    kind: Option<Kind>
+    state: str
+    kb: Option<u64>
+    /// Where simctl says that its data is.
+    data: Option<str>
+}
+
+/// Every simulator in the answer `out`. One that is odd spoils the whole list: it can be the one that says
+/// what is in use.
+priv fn simulators(out: str) -> Option<Vec<Simulator>> {
+    let .Ok(l) = try std.json.decode<Listing>(out) else { return .None }
+    let seen = Set.new()
+    // The newest version of each platform that has a simulator which Xcode can run.
+    let newest: Map<str, Vec<u64>> = Map.new()
+    for key in l.devices.keys() {
+        let found = l.devices.lookup(key) ?? []
+        for d in found {
+            if !valid(d.udid) || !seen.insert(std.text.ascii_lower_str(d.udid)) { return .None }
+        }
+        let .Some(r) = runtime(key) else { continue }
+        if (found.any { d => d.isAvailable }) && (newest.lookup(r.platform) is .None || newest.lookup(r.platform) is .Some(v) && lower(v, r.version)) { newest.insert(r.platform.clone(), r.version.clone()) }
+    }
+    let v: Vec<Simulator> = []
+    for key in l.devices.keys() {
+        let old = runtime(key) is .Some(r) && newest.lookup(r.platform) is .Some(best) && lower(r.version, best)
+        for d in l.devices.lookup(key) ?? [] {
+            v.push(Simulator {
+                udid: d.udid.clone()
+                label: "Simulator ${d.name} (${system(key)}, ${d.udid[0..8]})"
+                kind: if !d.isAvailable { .Some(.Unavailable) } else if old { .Some(.OldRuntime) } else { .None }
+                state: d.state.clone()
+                kb: if d.dataPathSize is .Some(bytes) { .Some(bytes / 1024) } else { .None }
+                data: d.dataPath.clone()
+            })
+        }
+    }
+    .Some(v)
+}
+
+/// The simulators right now, or why they can't be told.
+priv fn list() -> Result<Vec<Simulator>, str> needs { mdoctor.probe.Batch } {
+    let p = list_probe()
+    let r = ask(p)
+    if !r.started { return .Err("'xcrun' could not be started") }
+    if r.timed_out { return .Err("simctl did not answer about the simulators within $LIST_SECS seconds") }
+    if !r.ok() { return .Err("simctl gave an error about the simulators: ${mdoctor.view.plain(mdoctor.probe.complaint(p, r))}") }
+    let .Some(all) = simulators(r.out) else { return .Err("simctl's answer about the simulators can't be understood") }
+    .Ok(all)
+}
+
+/// The only state in which nothing of a simulator runs. Any other one counts as in use, also one that this
+/// version doesn't know.
+priv const SHUT_DOWN: str = "Shutdown"
+
+/// Why `s` must stay although it is of a kind that can go.
+priv fn Simulator.busy(s: Simulator, home: str) -> Option<str> needs { std.sys.Fs } {
+    if s.state != SHUT_DOWN { return .Some("it can be in use: its state is '${mdoctor.view.plain(s.state)}'") }
+    if s.at_home(home) { .None } else { .Some("it is not one of the simulators in this home folder") }
+}
+
+/// Whether the folder of `s` is in `home`, and its data in that folder. simctl can also have simulators
+/// somewhere else. The paths are compared exactly: a match here allows a deletion.
+priv fn Simulator.at_home(s: Simulator, home: str) -> bool needs { std.sys.Fs } {
+    let dir = folder(home, s.udid)
+    try {
+        if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { return false }
+        let .Some(data) = s.data else { return true }
+        if mdoctor.safety.check_text(data) is .Some(_) { return false }
+        let own = std.sys.Fs.resolve(dir)?
+        let real = std.sys.Fs.resolve(data)?
+        // `resolve` also takes a path to nothing.
+        if !std.sys.Fs.exists(real)? { return false }
+        real == own || real.starts_with("$own/")
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// What can go of `all`, what is kept until the user allows it, and what is left alone.
+priv fn sorted(all: Vec<Simulator>, old: bool, home: str) -> Found needs { std.sys.Fs, mdoctor.probe.Batch } {
+    let f = Found {}
+    let free: Vec<Simulator> = []
+    for s in all {
+        if s.kind is .None { continue }
+        if s.busy(home) is .Some(why) { f.left.push(Left { label: s.label.clone(), why }) } else { free.push(s.clone()) }
+    }
+    let sizes = measured([folder(home, s.udid) for s in free if s.kb is .None])
+    for s in free {
+        let .Some(kind) = s.kind else { continue }
+        let kb = if s.kb is .None { sizes.lookup(folder(home, s.udid)) } else { s.kb }
+        if kind == .OldRuntime && !old { f.kept.push(Kept { label: s.label.clone(), kb }) } else { f.offers.push(Offer { command: s.command(kind, home), kb }) }
+    }
+    f
+}
+
+/// The size of each folder in `dirs` that `du` could measure, in kibibytes.
+priv fn measured(dirs: Vec<str>) -> Map<str, u64> needs { mdoctor.probe.Batch } {
+    let m: Map<str, u64> = Map.new()
+    if dirs.is_empty() { return m }
+    for row in mdoctor.checks.du_rows(ask(mdoctor.checks.du_total(dirs)).out) { m.insert(row.path.clone(), row.kb) }
+    m
+}
+
+priv fn Simulator.command(s: Simulator, kind: Kind, home: str) -> mdoctor.tools.Command {
+    let item = mdoctor.tools.Item { kind: .Simulator(kind), id: s.udid.clone(), label: s.label.clone(), paths: [folder(home, s.udid)] }
+    mdoctor.tools.Command { module: "xcode", argv: words(s.udid), what: "", folders: [], filled: [], item: .Some(item) }
+}
+
+/// Why the simulator `udid` must stay although it was offered as `kind`, asked right before its command runs.
+/// mdoctor doesn't rely on simctl to refuse one that runs. `.Err` when simctl doesn't say: then nothing may
+/// be deleted any more.
+pub fn why_kept(kind: Kind, udid: str, home: str) -> Result<Option<str>, str> needs { std.sys.Fs, mdoctor.probe.Batch } {
+    let .Some(s) = list()?.find { s => s.udid == udid } else { return .Ok(.Some("already gone")) }
+    if s.busy(home) is .Some(why) { return .Ok(.Some(why)) }
+    .Ok(if s.kind == .Some(kind) { .None } else { .Some(mdoctor.clean.CHANGED.clone()) })
+}
+
+/// Whether the simulator `udid` is still there after its command ended well. `.Err` when simctl doesn't say.
+pub fn still_there(udid: str) -> Result<bool, str> needs { mdoctor.probe.Batch } { .Ok(list()?.any { s => s.udid == udid }) }
