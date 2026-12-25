@@ -1,4 +1,4 @@
-/// Test helpers: canned answers for reports, a way to look for a finding, and a disk for private files only.
+/// Test helpers: canned answers for reports, a way to look for a finding, a disk for private files only, and a check for ASCII.
 namespace mdoctor.probe
 
 /// `out` as the successful answer to `key`.
@@ -33,4 +33,14 @@ pub layer std.sys.Fs.OnlyPrivate: std.sys.Fs needs { std.sys.Fs } {
         std.sys.Fs.open_mode_os(path, how, mode)?
     }
     ..
+}
+
+namespace mdoctor
+
+/// Whether `s` holds no character beyond ASCII.
+pub fn only_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) > 127 { return false }
+    }
+    true
 }

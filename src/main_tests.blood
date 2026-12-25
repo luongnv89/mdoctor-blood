@@ -2784,13 +2784,6 @@ test "without a UTF-8 locale a terminal gets only ASCII" {
     }
 }
 
-priv fn only_ascii(s: str) -> bool {
-    for i in 0..s.len() {
-        if s.byte(i) > 127 { return false }
-    }
-    true
-}
-
 test "names from the machine are never changed to ASCII, only mdoctor's own words are" {
     let s = mdoctor.report.Section.new("m", "M")
     s.wrote("  └─ ")
@@ -2849,6 +2842,26 @@ test "every status, risk and severity is a word, also without colors" {
     p.ascii = true
     p.on = false
     for part in ["| + ok    one ", "| - info  two ", "| ! warn  three ", "| x FAIL  four ", "x critical  five "] { assert graded(p).contains(part) }
+}
+
+test "a score and a meter change color exactly at their limits" {
+    let boxes = drawn(80)
+    boxes.on = true
+    let plain = mdoctor.view.Paint { on: true }
+    // The code must stand right before the value: an empty list of steps has a green mark too.
+    let scores: Vec<(u64, str)> = [(49, "31"), (50, "33"), (74, "33"), (75, "32")]
+    for (score, color) in scores {
+        let x = mdoctor.report.Score { score, rating: "R", warnings: 0, failures: 0 }
+        assert mdoctor.view.summary(boxes, [], x).contains("\x1b[${color}m${mdoctor.layout.meter(score, 20)} $score/100 (R)\x1b[0m")
+        assert mdoctor.view.summary(plain, [], x).contains("\nHealth score: \x1b[${color}m$score/100 (R)\x1b[0m\n")
+    }
+    let shares: Vec<(u64, str)> = [(79, "32"), (80, "33"), (89, "33"), (90, "31")]
+    for (share, color) in shares {
+        let s = mdoctor.report.Section.new("m", "M")
+        s.info("one")
+        s.meter(.Some(share))
+        assert mdoctor.view.section(boxes, s, 1, 1).contains("\x1b[${color}m${mdoctor.layout.meter(share, 20)} $share%\x1b[0m")
+    }
 }
 
 test "a pipe and JSON get no boxes and don't depend on the width" {
@@ -2943,6 +2956,48 @@ test "a forced cleanup does the same in boxes, and its questions end the line" {
     }
     let r = provide { Machine } { cleaned_as(drawn(80), "clean --force", "", true)? }
     assert r.status == 1 && r.trash && r.out.ends_with("╯\nDelete these 2 item(s) for good? [y/N] \n")
+}
+
+test "in boxes a cleanup says whether it deletes, in green or in yellow" {
+    let preview = "Preview: nothing will be deleted."
+    let forced = "Forced run: files will be deleted."
+    let cases = [("clean", false, preview.clone(), forced.clone(), "32"), ("clean --force --yes", true, forced, preview, "33")]
+    let mods = select(mdoctor.registry.modules(.Debian), .Clean, "")
+    let colors = drawn(80)
+    colors.on = true
+    for (line, force, says, other, color) in cases {
+        let r = provide { Machine } { cleaned_as(drawn(80), line, "", false)? }
+        assert r.status == 0 && r.trash != force && r.out.contains("│ Mode       $says ") && !r.out.contains(other)
+        let menu = mdoctor.view.menu(drawn(80), mods, force)
+        assert menu.contains("╮\n│ $says ") && !menu.contains(other)
+        for text in [mdoctor.view.cleanup(colors, force, "~/list", 1), mdoctor.view.menu(colors, mods, force)] { assert text.contains("\x1b[${color}m$says\x1b[0m") }
+    }
+}
+
+test "in boxes the menu numbers every module from 1" {
+    for os in [mdoctor.host.Os.MacOs, mdoctor.host.Os.Debian] {
+        let mods = select(mdoctor.registry.modules(os), .Clean, "")
+        let menu = mdoctor.view.menu(drawn(80), mods, false)
+        assert menu.contains("\n│ No.  Name ") && menu.contains("\n│ 1    trash ")
+        for i in 0..mods.len() {
+            let number = ""
+            std.text.push_pad_end(mut number, "${i + 1}", 5, std.text.Char(' '))
+            assert menu.contains("\n│ $number${mods[i].name} ")
+        }
+        assert !menu.contains("\n│ ${mods.len() + 1} ")
+    }
+}
+
+test "the boxes of a preview name what is left alone and why, and the total" {
+    let r = provide { Machine } {
+        trash([])?
+        std.sys.Fs.symlink("/home/ada/Documents", "$TRASH/link")?
+        cleaned_as(drawn(80), "clean", "", false)?
+    }
+    assert r.status == 0
+    // The items are the file in the Trash and the one in the npm cache.
+    for part in ["╭─ Left alone ─", "│ a symbolic link  ~/.local/share/Trash/files/link ", "╭─ Total ─", "│ 2 item(s), about 0 KB. "] { assert r.out.contains(part) }
+    assert mdoctor.view.total(drawn(36), 3, 2048) == "╭─ Total ──────────────────────────╮\n│ 3 item(s), about 2.00 MB.        │\n╰──────────────────────────────────╯\n"
 }
 
 test "the boxes of a forced run show each failure, the counts and the log" {
