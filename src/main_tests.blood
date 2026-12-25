@@ -2533,6 +2533,53 @@ test "history on a terminal shows each change, the ratings and a drop, all on st
     }
 }
 
+/// The lines that `history` writes on a terminal of `cols` columns after full checks with these scores.
+priv fn drawn_history(scores: [u64], line: str, cols: u16) -> Vec<str> needs { std.test.Asserts, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let r = after(scores, line, true, cols)?
+    assert r.status == 0 && r.err.is_empty()
+    [l.clone() for l in r.out.lines()]
+}
+
+test "history at 80 columns has every column, and only a long rating wraps" {
+    provide { std.sys.SystemProcess } {
+        assert drawn_history([48, 81, 81, 74], "history", 80)? == [
+            "╭─ Score history (last 4 of 4) ────────────────────────────────────────────────╮",
+            "│ Time                  Score  Change  Findings        Rating                  │",
+            "│ 2026-01-01T03:04:05Z  48     -       0 warn, 2 fail  Critical – fix issues   │",
+            "│                                                      ASAP                    │",
+            "│ 2026-01-02T03:04:05Z  81     up 33   1 warn, 2 fail  Good                    │",
+            "│ 2026-01-03T03:04:05Z  81     same    2 warn, 2 fail  Good                    │",
+            "│ 2026-01-04T03:04:05Z  74     down 7  3 warn, 2 fail  Needs attention         │",
+            "│ Trend over these 4 runs: up 26                                               │",
+            "│ Score dropped from 81 to 74 (down 7 points) since last run.                  │",
+            "╰──────────────────────────────────────────────────────────────────────────────╯",
+        ]
+    }
+}
+
+test "history on a terminal too narrow for time, score and change shows all values of a run below each other" {
+    provide { std.sys.SystemProcess } {
+        assert drawn_history([48, 81, 81, 74], "history 3", 38)? == [
+            "╭─ Score history (last 3 of 4) ──────╮",
+            "│ Time  Score  Change  Findings      │",
+            "│   Rating                           │",
+            "│ 2026-01-02T03:04:05Z  81  up 33    │",
+            "│ 1 warn, 2 fail                     │",
+            "│   Good                             │",
+            "│ 2026-01-03T03:04:05Z  81  same     │",
+            "│ 2 warn, 2 fail                     │",
+            "│   Good                             │",
+            "│ 2026-01-04T03:04:05Z  74  down 7   │",
+            "│ 3 warn, 2 fail                     │",
+            "│   Needs attention                  │",
+            "│ Trend over these 3 runs: down 7    │",
+            "│ Score dropped from 81 to 74 (down  │",
+            "│ 7 points) since last run.          │",
+            "╰────────────────────────────────────╯",
+        ]
+    }
+}
+
 test "a damaged history file can't add a field or a line to a record" {
     let entries: Vec<mdoctor.history.Entry> = [mdoctor.history.Entry { timestamp: "a\tb", score: 5, rating: "é\tc\nd", warnings: 1, failures: 2 }]
     assert mdoctor.view.history(mdoctor.view.Paint { on: false }, entries, 1) == "a?b\t5\t-\té?c?d\t1\t2\n"
