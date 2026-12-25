@@ -14,6 +14,8 @@ The first version: [mdoctor](https://github.com/luongnv89/mdoctor) 5.0.0, rewrit
 - `clean` removes stopped containers and unused images of [Docker](docs/safety.md#docker), with the new module `reclaim`, and its build cache with `dev_caches`. Volumes go only with `MDOCTOR_ALLOW_DOCKER_PRUNE=true`, and `MDOCTOR_DOCKER_SAFE_PRUNE=false` leaves all of it alone.
 - `clean` lets [Homebrew](docs/safety.md#homebrew) remove old versions, old downloads and packages that nothing needs, with `dev_caches`. The preview shows what Homebrew lists.
 - `clean` deletes the [simulators](docs/safety.md#simulators) that Xcode can't run, with `xcode`. Those on older runtimes are only listed with their size, and go with `MDOCTOR_ALLOW_SIMULATOR_PRUNE=true`. A simulator that isn't shut down stays.
+- `clean` empties the [package cache](docs/safety.md#system-package-caches) of apt with the new module `apt`, and removes old versions from that of pacman with `pacman`. These two commands use `sudo`, only after you confirmed and without asking for a password. An unattended full cleanup without the right to use `sudo` therefore ends with status 1 when there is something to clean there. Installed packages are never removed: those that nothing needs are only listed.
+- `clean` empties the build folders of yay with yay's own command, with `dev_caches`. paru has no command that can be held to a preview, so `caches` deletes `~/.cache/paru` like any other folder there.
 - `fix` prints the commands that solve a problem, and never runs them.
 - `diagnose` finds out why a machine is slow.
 - `benchmark` measures disk, network and CPU speed.

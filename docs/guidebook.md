@@ -30,13 +30,16 @@ A full `check` uses the network, and saves its score and a [report](../README.md
 | Stopped Docker containers and unused images | `mdoctor clean -m reclaim` | all |
 | Docker's build cache | `mdoctor clean -m dev_caches` | all |
 | Old versions and downloads of Homebrew packages | `mdoctor clean -m dev_caches` | all |
+| Packages that APT downloaded | `mdoctor clean -m apt` | Debian |
+| Old versions in the cache of pacman | `mdoctor clean -m pacman` | Arch |
+| Build folders of yay | `mdoctor clean -m dev_caches` | Arch |
 | Old log files | `mdoctor clean -m logs` | all |
 | Old crash reports | `mdoctor clean -m crash_reports` | all |
 | Xcode builds and archives | `mdoctor clean -m xcode` | Mac |
 | Simulators that Xcode can't run, or on older runtimes | `mdoctor clean -m xcode` | Mac |
 | Old iPhone and iPad backups | `mdoctor clean -m ios_backups` | Mac |
 
-These are previews. Before you add `--force` to one, read [what it deletes and how to protect a path](safety.md). `downloads` never deletes.
+These are previews. Before you add `--force` to one, read [what it deletes and how to protect a path](safety.md). `downloads` never deletes. `apt` and `pacman` only clean the cache and need [`sudo`](safety.md#system-package-caches) for that. They never remove an installed package.
 
 ## Speed and startup
 
@@ -89,8 +92,10 @@ These are previews. Before you add `--force` to one, read [what it deletes and h
 | Homebrew can't write to its folders | `mdoctor fix permissions` | Mac |
 | APT: find problems | `mdoctor check -m apt` | Debian |
 | APT: repair and upgrade packages | `mdoctor fix apt` | Debian |
+| APT: which packages does nothing need? | `mdoctor clean -m apt` | Debian |
 | pacman: find problems | `mdoctor check -m pacman` | Arch |
 | pacman: upgrade packages | `mdoctor fix pacman` | Arch |
+| pacman: which packages does nothing need? | `mdoctor clean -m pacman` | Arch |
 
 ## For scripts and bug reports
 
