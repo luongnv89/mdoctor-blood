@@ -383,7 +383,7 @@ priv fn benchmark(h: mdoctor.host.Host, p: mdoctor.view.Paint) -> u8 needs { std
     let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
     defer std.sys.Signals.close(move signals)?
     try { if mdoctor.benchmark.run(place, target, p, signals)? { 0 } else { 1 } } catch {
-        mdoctor.probe.Interrupted { signal } => {
+        mdoctor.probe.Interrupted { signal, .. } => {
             std.sys.Stdio.eprintln("mdoctor: interrupted")
             interrupted(signal)
         },
@@ -417,7 +417,7 @@ priv fn update(a: Args, p: mdoctor.view.Paint) -> u8 needs { std.sys.Process, st
             std.sys.Stdio.eprintln("mdoctor: ${mdoctor.view.plain(why)}")
             1
         },
-        mdoctor.probe.Interrupted { signal } => {
+        mdoctor.probe.Interrupted { signal, .. } => {
             std.sys.Stdio.eprintln("mdoctor: interrupted. The installed program was not changed.")
             interrupted(signal)
         },
@@ -465,6 +465,7 @@ priv fn plan_now(chosen: Vec<mdoctor.registry.Module>, a: Args, h: mdoctor.host.
     let dev_caches = chosen.any { m => m.name == "dev_caches" }
     let reclaim = chosen.any { m => m.name == "reclaim" }
     let xcode = h.mac() && (chosen.any { m => m.name == "xcode" })
+    let manager = mdoctor.packages.manager(h.os)
     let c = mdoctor.clean.Context {
         host: h.clone()
         running: mdoctor.clean.running_from(answers.get(mdoctor.clean.ps_command(h)))
@@ -475,6 +476,7 @@ priv fn plan_now(chosen: Vec<mdoctor.registry.Module>, a: Args, h: mdoctor.host.
         reclaim
         docker: mdoctor.docker.look(mdoctor.docker.Wanted { reclaim, dev_caches, allowed: a.docker, volumes: a.volumes }, guard)
         simulators: if !xcode { mdoctor.simulators.Found {} } else if no_simulators is .Some(_) { mdoctor.simulators.Found { trouble: no_simulators.clone() } } else { mdoctor.simulators.look(a.old_simulators, h.home, guard) }
+        packages: if manager is .Some(k) && (chosen.any { m => m.name == k.module() }) { .Some(mdoctor.packages.look(k, guard)) } else { .None }
         now_ns: std.sys.Clock.wall().ns
         days: a.days
     }
@@ -581,6 +583,7 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
     say(mdoctor.view.base_images(p, commands))?
     say(mdoctor.view.unlisted(p, commands))?
     say(mdoctor.view.simulators(p, commands))?
+    say(mdoctor.view.packages(p, commands, sizes))?
     let total: u64 = 0
     for t in targets { total += sizes.lookup(t.path) ?? 0 }
     for x in commands { total += mdoctor.clean.command_size(x, sizes) }
@@ -627,8 +630,8 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
         if r.gone && x.item is .Some(item) && item.kind == .Docker(.Container) { let _ = gone.insert(item.id.clone()) }
         if r.signal is .Some(s) {
             say(mdoctor.view.results(p, log.counts))?
-            std.sys.Stdio.eprintln("mdoctor: interrupted. Nothing more was deleted.")
-            return interrupted(s)
+            std.sys.Stdio.eprintln(if s.may_run { "mdoctor: interrupted. '${mdoctor.view.plain(x.line())}' was told to stop, but ${mdoctor.tools.MAY_RUN} and delete more. mdoctor itself deletes nothing more." } else { "mdoctor: interrupted. Nothing more was deleted." })
+            return interrupted(s.signal)
         }
     }
     delete(guard, targets, sizes, freed, h, p, mut log)?
@@ -655,6 +658,7 @@ priv fn why_kept(x: mdoctor.tools.Command, gone: Set<str>, home: str, mut silent
     match item.kind {
         .Docker(_) => mdoctor.docker.why_kept(x),
         .Homebrew(kind) => mdoctor.homebrew.why_kept(kind, item.holds),
+        .Package(kind) => mdoctor.packages.why_kept(kind, item.holds),
         .Simulator(kind) => {
             if silent is .Some(_) { return silent.clone() }
             match mdoctor.simulators.why_kept(kind, item.id, home) {
@@ -675,18 +679,22 @@ priv struct Ended {
     /// In kibibytes.
     freed: u64
     /// It asked mdoctor to stop.
-    signal: Option<std.sys.Signal>
+    signal: Option<mdoctor.probe.Interrupted>
     /// Why no other simulator may be deleted: simctl stopped answering, or this command did not end in time.
     silent: Option<str> = .None
 }
 
-/// What a command that ended well freed of its item, in kibibytes. `.None` when it removed nothing. `silent`
-/// becomes the reason when simctl doesn't say.
-priv fn freed_item(x: mdoctor.tools.Command, item: mdoctor.tools.Item, sizes: Map<str, u64>, mut silent: Option<str>) -> Option<u64> needs { mdoctor.probe.Batch } {
+/// What a command that ended well freed of its item, in kibibytes. `.None` when it removed nothing. `files` is how many
+/// a package cache had before. `silent` becomes the reason when simctl doesn't say.
+priv fn freed_item(x: mdoctor.tools.Command, item: mdoctor.tools.Item, sizes: Map<str, u64>, files: u64, mut silent: Option<str>) -> Option<u64> needs { std.sys.Fs, mdoctor.probe.Batch } {
     let had = mdoctor.clean.command_size(x, sizes)
     let kind = match item.kind {
         .Homebrew(k) => return mdoctor.homebrew.freed(k, item.holds, had),
         .Docker(k) => k,
+        .Package(k) => {
+            let rest = mdoctor.packages.rest(k, item.holds)
+            return if rest.files >= files { .None } else { .Some(if had > rest.kb { had - rest.kb } else { 0 }) }
+        },
         .Simulator(_) => return match mdoctor.simulators.still_there(item.id) {
             .Ok(true) => .None,
             .Ok(false) => .Some(had),
@@ -718,7 +726,7 @@ priv fn run_command(guard: mdoctor.safety.Guard, x: mdoctor.tools.Command, sizes
         return Ended { gone: b.gone, freed: 0, signal: .None }
     }
     progress(p, "Running ${mdoctor.view.plain(x.line())}…")
-    let files = mdoctor.tools.removable(x.folders, x.parts, ALL_FILES)
+    let files = if x.item is .Some(item) && item.kind is .Package(k) { mdoctor.packages.rest(k, item.holds).files } else { mdoctor.tools.removable(x.folders, x.parts, ALL_FILES) }
     let (reply, signal) = supervised(x.probe())?
     if signal is .None && reply is .Some(r) && mdoctor.docker.already_gone(x, r) {
         log.add_command(timestamp(), x.module, x.places(), x.line(), .Skipped, "already gone")
@@ -726,13 +734,13 @@ priv fn run_command(guard: mdoctor.safety.Guard, x: mdoctor.tools.Command, sizes
     }
     let silent: Option<str> = .None
     if x.item is .Some(item) && item.kind is .Simulator(_) && reply is .Some(r) && r.timed_out { silent = .Some("the command for another simulator was stopped after ${x.probe().secs / 60} minutes") }
-    let freed: Option<u64> = if x.item is .Some(item) && reply is .Some(r) && r.ok() { freed_item(x, item, sizes, mut silent) } else { .None }
+    let freed: Option<u64> = if x.item is .Some(item) && reply is .Some(r) && r.ok() { freed_item(x, item, sizes, files, mut silent) } else { .None }
     // An item is there as a whole or not at all.
     let (before, after): (u64, u64) = if x.item is .Some(_) { (1, if freed is .Some(_) { 0 } else { 1 }) } else { (files, mdoctor.tools.removable(x.folders, x.parts, ALL_FILES)) }
-    let problem = if reply is .Some(r) { x.problem(r, before, after) } else { Option<str>.Some("the command was interrupted") }
+    let problem = if reply is .Some(r) { x.problem(r, before, after) } else { Option<str>.Some("the command was interrupted${if signal is .Some(s) && s.may_run { ", but ${mdoctor.tools.MAY_RUN}" } else { "" }}") }
     if problem is .Some(why) {
         log.add_command(timestamp(), x.module, x.places(), x.line(), .Failed, why)
-        say(mdoctor.view.command_failure(p, x, mdoctor.text.tilde(x.place(), h.home), why, if x.item is .Some(_) { "Run the preview again to see what is left, or the command yourself to see all it says." } else { "Run the command yourself to see all it says. Part of the folder may already be gone." }))?
+        say(mdoctor.view.command_failure(p, x, mdoctor.text.tilde(x.place(), h.home), why, x.next_step(reply)))?
         return Ended { gone: false, freed: 0, signal, silent }
     }
     log.add_command(timestamp(), x.module, x.places(), x.line(), .Cleaned, "")
@@ -744,16 +752,17 @@ priv const ALL_FILES: u64 = 18_446_744_073_709_551_615
 
 /// Runs `probe` alone. A signal stops it, and nothing may run after it. The reply is `.None` when the
 /// command did not get to its end.
-priv fn supervised(probe: mdoctor.probe.Probe) -> (Option<mdoctor.probe.Reply>, Option<std.sys.Signal>) needs { std.sys.Signals, mdoctor.probe.Solo } fails { std.sys.IoError } {
+priv fn supervised(probe: mdoctor.probe.Probe) -> (Option<mdoctor.probe.Reply>, Option<mdoctor.probe.Interrupted>) needs { std.sys.Signals, mdoctor.probe.Solo } fails { std.sys.IoError } {
     // Only while the command runs: the deletions of mdoctor itself end at once with a signal.
     let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
     defer std.sys.Signals.close(move signals)?
     try {
         let r = mdoctor.probe.Solo.run(probe, signals)?
         // One that came as the command ended would be lost with the watcher.
-        (.Some(r), std.sys.Signals.try_recv(signals)?)
+        let may_run = r.may_run
+        (.Some(r), if std.sys.Signals.try_recv(signals)? is .Some(signal) { .Some(mdoctor.probe.Interrupted { signal, may_run }) } else { .None })
     } catch {
-        mdoctor.probe.Interrupted { signal } => (.None, .Some(signal)),
+        mdoctor.probe.Interrupted { signal, may_run } => (.None, .Some(mdoctor.probe.Interrupted { signal, may_run })),
         e => fail e,
     }
 }

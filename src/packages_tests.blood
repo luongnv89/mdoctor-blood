@@ -1,0 +1,220 @@
+namespace mdoctor.packages
+
+priv const HOME: str = "/home/ada"
+priv const APT_DIR: str = "/var/cache/apt/archives"
+priv const PKG: str = "/var/cache/pacman/pkg"
+
+/// The questions as they are written on a command line, word for word.
+priv const Q_APT: str = "env LC_ALL=C apt-get -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= -s autoremove"
+priv const Q_PACMAN: str = "pacman -Qtdq"
+priv const Q_PACCACHE: str = "/usr/bin/env -i PATH=/usr/bin LIBRARY=/usr/share/makepkg LC_ALL=C /usr/bin/paccache -d -vv -k 3 --nocolor -c /var/cache/pacman/pkg"
+
+/// Gives the answers in `known`, and writes each question to `/asked`.
+priv layer Canned(move known: mdoctor.probe.Answers): mdoctor.probe.Batch needs { std.sys.Fs } {
+    fn ask(probes: Vec<mdoctor.probe.Probe>, mut into: mdoctor.probe.Answers) {
+        for p in probes {
+            std.sys.write_text("/asked", "${std.sys.Fs.read_text("/asked") ?? ""}${p.key()}\n") ?? ()
+            into.put(p.key(), known.get(p.key()))
+        }
+    }
+}
+
+priv fn asked() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("/asked") ?? "" }
+
+/// What paccache says about `names` in its folder.
+priv fn dry(names: Vec<str>, count: u64) -> str { "==> Candidate packages:\n${std.text.join(["$PKG/$n\n" for n in names], "")}\n==> finished dry run: $count candidates (disk space saved: 14 B)\n" }
+
+/// Answers without unused packages and with `paccache` for the old packages.
+priv fn answers(paccache: str) -> mdoctor.probe.Answers {
+    let a = mdoctor.probe.Answers.new()
+    a.say(Q_APT, "Reading package lists...\n0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n")
+    a.put(Q_PACMAN, mdoctor.probe.Reply { started: true, code: 1 })
+    a.say(Q_PACCACHE, paccache)
+    a
+}
+
+/// An environment with only this `PATH`. sudo is in `/tools`.
+priv fn with_path(path: str) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.apply(std.sys.EnvMap.empty(), std.sys.EnvPatch.set(std.sys.EnvPatch.new(), "PATH", path)?) }
+
+/// Both package managers, with a few files in their caches.
+priv fn machine() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for d in ["/tools", HOME.clone(), "/proc/self", "/usr/bin", "$APT_DIR/partial", "$APT_DIR/sub", "$PKG/sub", "/root"] { std.sys.Fs.make_dir_all(d)? }
+    std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/tools/sudo"), .Truncate, 0o755)?)?
+    for f in ["/usr/bin/apt-get", "/usr/bin/pacman", "/usr/bin/paccache", "$APT_DIR/lock", "$APT_DIR/auxfiles", "$APT_DIR/partial/p", "$PKG/old 1.pkg.tar.zst.sig", "$PKG/new.pkg.tar.zst"] { std.sys.write_text(f, "x")? }
+    for f in ["$APT_DIR/é 1.deb", "$APT_DIR/notes.txt", "$PKG/old 1.pkg.tar.zst", "$PKG/b\"é\".pkg.tar.zst"] { std.sys.write_text(f, std.text.repeat("x", 1500))? }
+}
+
+priv fn guard() -> mdoctor.safety.Guard needs { std.sys.Fs } { mdoctor.safety.Guard.open(HOME, "/none") }
+
+/// Why the cache of `k` is left alone in `f`, or what is offered.
+priv fn said(f: Found) -> str {
+    if f.offer is .Some(o) { return "offered: ${o.command.place()}" }
+    std.text.join([l.why.clone() for l in f.left if l.label == f.kind.label()], " and ")
+}
+
+test "only Debian and Arch have a package manager whose cache goes" {
+    assert manager(.Debian) == .Some(.Apt) && manager(.Arch) == .Some(.Pacman) && manager(.MacOs) is .None && manager(.OtherLinux) is .None
+    for os in [mdoctor.host.Os.MacOs, .Debian, .Arch, .OtherLinux] {
+        let names = [m.name.clone() for m in mdoctor.registry.of_kind(mdoctor.registry.modules(os), .Clean) if m.name == "apt" || m.name == "pacman"]
+        assert names == (if manager(os) is .Some(k) { [k.module()] } else { [] })
+    }
+}
+
+test "apt is offered for its folder, with the size of the files that go" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers("")) } {
+        machine()?
+        let f = look(.Apt, guard())
+        let .Some(o) = f.offer else { assert false }
+        // Neither `lock` and `auxfiles` nor what is in folders.
+        assert f.left.is_empty() && f.unused.is_empty() && o.sizes.lookup("Everything in $APT_DIR") == .Some(3) && asked() == "$Q_APT\n"
+        assert o.command.root && o.command.refused() is .None && o.command.module == "apt" && o.command.folders.is_empty()
+        let .Some(item) = o.command.item else { assert false }
+        assert item.paths == [APT_DIR] && item.holds.is_empty()
+    }
+}
+
+test "pacman is offered with each old package and its size" {
+    let names = ["old 1.pkg.tar.zst", "old 1.pkg.tar.zst.sig", "b\"é\".pkg.tar.zst"]
+    provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(dry([n.clone() for n in names], 2))) } {
+        machine()?
+        let f = look(.Pacman, guard())
+        let .Some(o) = f.offer else { assert false }
+        assert f.left.is_empty() && f.unused.is_empty() && asked() == "$Q_PACCACHE\n$Q_PACMAN\n" && o.command.root && o.command.refused() is .None && o.command.module == "pacman"
+        let .Some(item) = o.command.item else { assert false }
+        assert item.paths == [PKG] && item.holds == ["$PKG/b\"é\".pkg.tar.zst", "$PKG/old 1.pkg.tar.zst", "$PKG/old 1.pkg.tar.zst.sig"]
+        assert [o.sizes.lookup(item.part(h)) ?? 0 for h in item.holds] == [2, 2, 1] && o.sizes.lookup(item.label) == .Some(3) && o.sizes.lookup(PKG) == .Some(3)
+    }
+}
+
+test "an odd answer of paccache offers nothing" {
+    let fine = dry(["old 1.pkg.tar.zst"], 1)
+    for (out, offers) in [
+        (fine.clone(), true), ("", false), ("x\n", false), ("\n$fine", true), ("warning: x\n$fine", false), ("${fine}more\n", false), (fine.replace("==> Candidate", "==> candidate"), false),
+        (dry(["old 1.pkg.tar.zst"], 2), false), (dry([], 0), false), (dry(["old 1.pkg.tar.zst", "old 1.pkg.tar.zst"], 2), false),
+        // Not there, a folder, elsewhere, or without its folder.
+        (dry(["gone.pkg.tar.zst"], 1), false), (dry(["old 1.pkg.tar.zst", "gone.pkg.tar.zst"], 1), false), (dry(["old 1.pkg.tar.zst", "gone.pkg.tar.zst.sig"], 1), false), (dry(["sub"], 1), false), (dry(["../../../../etc/passwd"], 1), false), (dry(["sub/../old 1.pkg.tar.zst"], 1), false), (fine.replace("$PKG/", ""), false), (fine.replace(PKG, "/srv/keep"), false),
+        // A line break in a name.
+        (dry(["old\n1.pkg.tar.zst"], 1), false), ("==> Candidate packages:\n$PKG/old 1.pkg.tar.zst\n", false), ("==> ERROR: x\n", false), ("==> no candidate packages found for pruning\n$fine", false),
+    ] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(out)) } {
+            machine()?
+            let why = said(look(.Pacman, guard()))
+            assert why.starts_with("offered: ") == offers && (offers || why.starts_with("the answer of paccache can't be understood: '") && why.ends_with("' (the folder holds 3 KB)"))
+        }
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers("==> no candidate packages found for pruning\n")) } {
+        machine()?
+        assert said(look(.Pacman, guard())) == "nothing to clean: paccache keeps the three newest versions of each package (the folder holds 3 KB)"
+    }
+}
+
+test "a paccache that fails or is late offers nothing" {
+    for (reply, why) in [
+        (mdoctor.probe.Reply {}, "'paccache' could not be started"), (mdoctor.probe.Reply { started: true, timed_out: true }, "paccache did not answer within 60 seconds"),
+        (mdoctor.probe.Reply { started: true, code: 1, out: dry(["old 1.pkg.tar.zst"], 1), err: "==> ERROR: \x1b[31mno\n" }, "paccache gave an error: ==> ERROR: ?[31mno"),
+    ] {
+        let a = answers("")
+        a.put(Q_PACCACHE, reply.clone())
+        provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a) } {
+            machine()?
+            assert said(look(.Pacman, guard())) == "$why (the folder holds 3 KB)"
+        }
+    }
+}
+
+/// `/var/cache/apt/archives` can't be read.
+priv layer std.sys.Fs.Shut: std.sys.Fs needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir == APT_DIR { fail std.sys.io_of(std.os.EACCES, dir) }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+test "a cache that can't be cleaned safely is left alone with the reason and its size" {
+    // What is removed or replaced by a link before the look.
+    for (k, gone, linked, why) in [
+        (Kind.Apt, "/usr/bin/apt-get", "", "'/usr/bin/apt-get' was not found"), (.Apt, "/tools/sudo", "", "only root may clean it, and 'sudo' was not found"),
+        (.Apt, "/proc/self", "", "'/proc/self' was not found, and without it apt-get could clean another folder too"), (.Apt, "", "$APT_DIR/partial", "'partial' in it is a link"),
+        (.Apt, "", APT_DIR, "a link stands in its place or above it"), (.Apt, "", "/var/cache", "a link stands in its place or above it"),
+        (.Pacman, "/usr/bin/paccache", "", "'/usr/bin/paccache' was not found. It is in the package pacman-contrib"), (.Pacman, "/tools/sudo", "", "only root may clean it, and 'sudo' was not found"),
+        (.Pacman, "", PKG, "a link stands in its place or above it"), (.Pacman, "", "/var", "a link stands in its place or above it"),
+    ] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(dry(["old 1.pkg.tar.zst"], 1))) } {
+            machine()?
+            if !gone.is_empty() { std.sys.Fs.remove_tree(gone)? }
+            if !linked.is_empty() {
+                std.sys.Fs.rename(linked, "/moved")?
+                std.sys.Fs.symlink("/moved", linked)?
+            }
+            assert said(look(k, guard())) == "$why (the folder holds 3 KB)" && !asked().contains("paccache")
+        }
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers("")), std.sys.Fs.Shut } {
+        machine()?
+        assert said(look(.Apt, guard())) == "can't be read (Permission denied)" && why_kept(.Apt, []) == .Some("can't be read (Permission denied)")
+        // It is not taken for an empty one.
+        assert rest(.Apt, []).files == UNKNOWN
+    }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers("")) } {
+        machine()?
+        assert said(look(.Apt, mdoctor.safety.Guard.open("/root", "/none"))) == "nothing is deleted for this home directory: a protected folder (the folder holds 3 KB)"
+    }
+}
+
+test "an empty cache and a missing one get no line" {
+    for all in [true, false] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers("")) } {
+            machine()?
+            for e in std.sys.Fs.list(APT_DIR)? { if !(["lock", "auxfiles", "partial"].any { n => n == e.name }) { std.sys.Fs.remove_tree("$APT_DIR/${e.name}")? } }
+            std.sys.Fs.remove_tree(PKG)?
+            if all { std.sys.Fs.remove_tree(APT_DIR)? }
+            for k in [Kind.Apt, .Pacman] {
+                let f = look(k, guard())
+                assert f.offer is .None && f.left.is_empty()
+            }
+            assert !asked().contains("paccache")
+        }
+    }
+}
+
+test "the unused packages are the names that the package manager gives" {
+    let refused = mdoctor.probe.Reply { started: true, code: 1, err: "E: \x1b[31mlock\n" }
+    let late = mdoctor.probe.Reply { started: true, timed_out: true }
+    for (k, question, reply, want) in [
+        (Kind.Apt, Q_APT.clone(), mdoctor.probe.Reply { started: true, code: 0, out: "Reading...\nThe following packages will be REMOVED:\n  a b\nRemv libfoo:arm64 [1.0]\nPurg b [2] []\nRemoved x\n" }, "libfoo:arm64 b"),
+        (.Pacman, Q_PACMAN.clone(), mdoctor.probe.Reply { started: true, code: 0, out: "tcl\nlibfoo\n" }, "tcl libfoo"), (.Pacman, Q_PACMAN, mdoctor.probe.Reply { started: true, code: 1 }, ""),
+        (.Apt, Q_APT, mdoctor.probe.Reply { started: true, code: 0, out: "Remv \n" }, "the answer of apt-get can't be understood: 'Remv '"), (.Pacman, Q_PACMAN, mdoctor.probe.Reply { started: true, code: 0, out: "a b\n" }, "the answer of pacman can't be understood: 'a b'"),
+        (.Apt, Q_APT, refused.clone(), "apt-get gave an error: E: ?[31mlock"), (.Pacman, Q_PACMAN, refused.clone(), "pacman gave an error: E: ?[31mlock"),
+        (.Apt, Q_APT, mdoctor.probe.Reply { started: true, code: 1 }, "apt-get gave an error: env ended with exit status 1"), (.Pacman, Q_PACMAN, late, "pacman did not answer within 60 seconds"),
+    ] {
+        let a = answers("")
+        a.put(question, reply.clone())
+        provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a) } {
+            machine()?
+            let f = look(k, guard())
+            let why = [l.why.clone() for l in f.left if l.label == UNUSED]
+            assert std.text.join(if why.is_empty() { f.unused.clone() } else { why }, " ") == want
+        }
+    }
+    // Without the program nobody is asked.
+    provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers("")) } {
+        for k in [Kind.Apt, .Pacman] {
+            let f = look(k, guard())
+            assert f.unused.is_empty() && f.left.is_empty() && asked() == ""
+        }
+    }
+}
+
+test "what is left tells whether a command did its work" {
+    provide { std.sys.MemFs } {
+        machine()?
+        let old: Vec<str> = ["$PKG/old 1.pkg.tar.zst", "$PKG/old 1.pkg.tar.zst.sig"]
+        assert rest(.Apt, []).files == 2 && rest(.Apt, []).kb == 3 && rest(.Pacman, old).files == 2 && rest(.Pacman, old).kb == 2
+        std.sys.Fs.remove("$APT_DIR/notes.txt")?
+        std.sys.Fs.remove("$PKG/old 1.pkg.tar.zst")?
+        assert rest(.Apt, []).files == 1 && rest(.Apt, []).kb == 2 && rest(.Pacman, old).files == 1 && rest(.Pacman, old).kb == 1
+        for d in [APT_DIR, PKG] { std.sys.Fs.remove_tree(d)? }
+        assert rest(.Apt, []).files == 0 && rest(.Pacman, old).files == 0
+    }
+}

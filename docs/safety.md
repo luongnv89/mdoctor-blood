@@ -19,6 +19,8 @@ This page is about this program, not about the original mdoctor, which cleans mo
 | `browser` | Caches of Chrome, Safari and Firefox | Caches of Chrome, Chromium and Firefox | None |
 | `dev_caches` | Package caches, unused images and build cache of [Docker](#docker), and what [Homebrew](#homebrew) has no use for, see below | The same | None |
 | `reclaim` | Stopped containers and unused images of [Docker](#docker) | The same | None |
+| `apt` | – | On Debian and Ubuntu: every file in `/var/cache/apt/archives`. Unused packages are [only listed](#why-packages-are-only-listed) | None |
+| `pacman` | – | On Arch: [old versions](#system-package-caches) in `/var/cache/pacman/pkg`. Unused packages are only listed | None |
 | `logs` | Files in `~/Library/Logs`, except in `DiagnosticReports` | Files in `~/.local/share/mdoctor`, the logs of the original mdoctor | 7 days |
 | `crash_reports` | `.crash`, `.ips` and `.diag` files in `~/Library/Logs/DiagnosticReports` | The same kinds of files in `~/.local/share/apport` | 30 days |
 | `xcode` | `DerivedData` and simulator caches | – | None |
@@ -56,12 +58,14 @@ No level promises that a deleted file comes back. `trash` and `logs`, for exampl
 | Go | `go clean -modcache` | All of `~/go/pkg/mod`: the downloads, and the modules unpacked from them |
 | Yarn 1 | `yarn cache clean` | All of `~/.cache/yarn`, on a Mac also of `~/Library/Caches/Yarn` |
 | CocoaPods | `pod cache clean --all` | `Pods` in `~/Library/Caches/CocoaPods`, on a Mac |
+| yay | `yay -Scc --aur --noconfirm --builddir FOLDER` | The build folders of AUR packages in `~/.cache/yay`. yay keeps the files directly in it |
 
 If you moved a cache with `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `PRE_COMMIT_HOME`, `GOMODCACHE`, `GOPATH`, `YARN_CACHE_FOLDER`, `CP_CACHE_DIR` or `XDG_CACHE_HOME`, that folder gets a command too. It must be in one of the known folders, such as `~/.cache`.
 
 - **The command names the folder**, for example `env PIP_CACHE_DIR=/home/ada/.cache/pip pip3 cache purge`. This wins over the settings of the tool, so the command can't clean another folder than the one in the preview. It runs in `/`, where no project changes what the tool does.
 - **The tool's own checks stay on.** No option such as `--force` is passed. uv, for example, waits when another uv uses the cache. mdoctor stops a command after 10 minutes.
-- **No `sudo`.** No command needs it. One that did would have to be marked for it in the code. It would then run with `sudo -n`, which fails instead of asking for a password.
+- **No `sudo`.** None of these commands needs it. Only those for the [package caches](#system-package-caches) of apt and pacman do.
+- **yay must not be at work.** While `yay` or `makepkg` runs, or if mdoctor can't list the running programs, the folder of yay is left alone. `--aur` keeps yay away from the cache of pacman, for which it would start `sudo`.
 - **There is no second way.** If the tool isn't on your `PATH`, fails, or removes nothing, mdoctor reports that and leaves the files alone. No module deletes these folders itself, also when a variable puts one in a folder that mdoctor empties, such as `~/.npm`: they are left to the command.
 
 These caches mdoctor leaves alone, because their command can't be held to the folder:
@@ -70,6 +74,8 @@ These caches mdoctor leaves alone, because their command can't be held to the fo
 |---|---|---|
 | `~/.local/share/pnpm/store`, on a Mac `~/Library/pnpm/store` | The command also deletes in pnpm's other folders, such as that of your global packages | `pnpm store prune` |
 | `~/miniconda3/pkgs`, `~/anaconda3/pkgs` and those in `CONDA_PKGS_DIRS` | conda always adds the package folders from its settings files | `conda clean --all` |
+
+**paru has no command here either.** `paru -Scc --aur --noconfirm` keeps the build folders and still deletes the diffs you saved, whatever folder it is given. `paru -Scd` leaves out the folders of installed packages, and nothing tells beforehand which. So it can be held neither to one folder nor to a preview. The module `caches` deletes `~/.cache/paru` like any other folder in `~/.cache`. [Protect it](#protect-a-path) if you don't want that.
 
 mdoctor doesn't know a folder that you set only in a settings file of the tool, such as `pip.conf` or `uv.toml`. If it is in `~/.cache`, on a Mac `~/Library/Caches`, `caches` deletes it like any other folder there. [Protect it](#protect-a-path) if you don't want that.
 
@@ -163,6 +169,42 @@ No Mac was available to try this, so two things are not known:
 - What `simctl` does with a simulator that starts in the moment after the last list. mdoctor doesn't rely on `simctl` to refuse, so such a simulator can be deleted. Close Xcode and the Simulator app first.
 - Whether the simulators that the list marks as not available are exactly those that `simctl delete unavailable` takes.
 
+### System package caches
+
+> **These are the only commands that mdoctor runs with `sudo`.** Look for `sudo -n` in the preview.
+
+| Module | Command, after `sudo -n` | What goes |
+|---|---|---|
+| `apt` | `/usr/bin/apt-get`, with options that name the folder, and `clean` | Every file in `/var/cache/apt/archives`, also one that is no package, and the unfinished downloads in its folder `partial` |
+| `pacman` | `/usr/bin/paccache -r -k 3 -c /var/cache/pacman/pkg`, behind `timeout` and `env -i` | The versions of each package before the three newest, with their signatures |
+
+The preview shows each command in full, with the size of what goes. For `pacman` it lists each file, and says how large the whole cache is.
+
+- **`sudo` only after your yes.** A preview never starts it, not even to ask whether it would work. In a forced run it starts after you confirmed, or at once with `--yes`.
+- **No password question.** `sudo -n` fails instead of asking. If your `sudo` needs a password, run `sudo -v` in the same terminal right before the cleanup. If `sudo` refuses, mdoctor reports a failure of this module, the others go on, and the exit status is 1. So an unattended full cleanup without the right to use `sudo` ends with 1 when there is something to clean here. A rule in `sudoers` that allows only `apt-get clean` refuses the longer command.
+- **The command names the folder,** in a way that wins over the settings of apt and pacman that belong to root. The options for apt also name a folder for its package lists that can't exist, because `apt-get clean` would otherwise empty `partial` there too. If your cache is somewhere else, mdoctor doesn't clean it.
+- **A folder that isn't what it seems is left alone.** That is one with a link in its place or above it, for apt also a `partial` that is a link. mdoctor looks before the preview, after your yes and right before the command.
+- **For `pacman`, a list that has changed stops the command.** mdoctor asks `paccache` again right before. A very short time remains, in which a package that is downloaded can make one more old version go. An unfinished download, whose name ends with `.part`, counts as a version.
+- **`apt` empties the folder as it is at that moment,** also what came after the preview.
+- **Unfinished downloads of apt** can be seen only by root, so they are not in the size.
+- **A command that is stopped** after 10 minutes or with Ctrl-C gets 5 seconds to end. mdoctor can't kill what `sudo` started. If it hasn't ended by then, mdoctor says that it may still run as root.
+- **When in doubt, nothing goes.** `pacman` needs `paccache` from the package `pacman-contrib`. If a program is missing or gives an answer that mdoctor doesn't understand, the preview gives the reason and the size.
+- **Why not `pacman -Sc`:** it adds the folder that you give it to those in its settings instead of using only that one, and also deletes the databases of repositories that you no longer use.
+
+**Your whitelist protects the cache as a whole.** One entry for the folder, for something in it or for a folder above it stops the command.
+
+#### Why packages are only listed
+
+`apt` and `pacman` list the packages that came only for others and that nothing needs any more, with the command to remove them. mdoctor never runs it, also with `--force`:
+
+- The list can hold a program that you use yourself, and even `sudo`. Without that, you may not be able to install it again.
+- Configuration files can go too. pacman keeps only those that you changed, as `.pacsave`, and none with `-Rns`. apt deletes them when its settings say so.
+- What goes can differ from the preview, because the package manager decides again when it runs.
+
+So read the list, and run the command yourself. It shows once more what it would remove, and asks. To keep a package that you use, run `sudo apt-mark manual NAME` or `sudo pacman -D --asexplicit NAME`.
+
+To get the list, mdoctor runs `apt-get -s autoremove`, which only simulates, or `pacman -Qtdq`, with your rights. apt also starts programs that its settings name under `AptCli::Hooks::Install`, even for a simulation. `mdoctor check -m apt` does the same.
+
 ### What comes back and what doesn't
 
 | | What | Comes back |
@@ -173,6 +215,7 @@ No Mac was available to try this, so two things are not known:
 | **Gone for good** | Files that were written in a stopped container, and Docker volumes | Only from a backup |
 | **Gone for good** | Docker images that you built, also if they are the base of one in use | When you build them again, if you still have what they were made from |
 | **Gone for good** | Old versions of Homebrew packages | Homebrew usually installs only the current version |
+| **Gone for good** | Old versions in the cache of pacman, and packages in the cache of apt that no repository has any more | You can't go back to such a version from the cache. The [Arch Linux Archive](https://archive.archlinux.org/) keeps old versions for Arch itself |
 | **Gone for good** | Simulators with the apps and data in them | You can make a new, empty one in Xcode if you have its runtime |
 | **Slow** | Large downloads, such as AI models in `~/.cache/huggingface` and Docker images, and package caches | When they are downloaded again. Until then you can't work offline |
 | **Easy** | Other caches, `DerivedData` and Docker's build cache | When the program needs them |
@@ -187,17 +230,18 @@ A path is deleted only if it passes every check in [`src/safety.blood`](../src/s
 - otherwise what a symbolic link leads to. A link directly in one of the folders stays too. One deeper inside goes with its folder, but is never followed
 - what your [whitelist](#protect-a-path) protects
 
-What Docker keeps is in no folder that these checks know. It has [its own rules](#docker). So has [Homebrew](#homebrew), whose commands also delete in its own folders outside your home directory, and so have [simulators](#simulators), which only Xcode deletes.
+What Docker keeps is in no folder that these checks know. It has [its own rules](#docker). So has [Homebrew](#homebrew), whose commands also delete in its own folders outside your home directory, so have [simulators](#simulators), which only Xcode deletes, and the [package caches](#system-package-caches) of apt and pacman. mdoctor itself never deletes anything in `/var`.
 
 If your home directory is itself in a system folder, such as `/root` or `/var/home/ada`, nothing is deleted at all.
 
 Some modules leave more alone:
 
-- `caches` and `browser` skip the cache of a program that is running, if they recognize it by its name. If mdoctor can't list the running programs, it skips all of them. The other modules don't look at running programs, so `dev_caches` can empty the cache of a package manager that is working.
+- `caches` and `browser` skip the cache of a program that is running, if they recognize it by its name. If mdoctor can't list the running programs, it skips all of them. The other modules don't look at running programs, except `dev_caches` for yay. So `dev_caches` can empty the cache of another package manager that is working.
+- No module removes an installed package of your system. `apt` and `pacman` [only list](#why-packages-are-only-listed) those that nothing needs.
 - No module deletes the cache of [Homebrew](#homebrew) when Homebrew is installed. `caches` also skips a folder called `Homebrew` that isn't the cache in use.
 - `crash_reports` only lists core dumps, and everything in `/var/crash` and `/var/lib/systemd/coredump`.
 
-mdoctor never uses `sudo`, also not for the command of a tool.
+mdoctor uses `sudo` only for the two commands of the [package caches](#system-package-caches), and only in a forced run after you confirmed.
 
 ## Protect a path
 
@@ -268,8 +312,8 @@ mdoctor can't restore anything. What you can do is find out what is gone, and ge
    Each line has the time, the module and the path. The README describes [the format](../README.md#cleanup-log). When you read it, keep in mind:
 
    - A deleted folder is one line. The files that were in it are not named.
-   - `cleaned` means that a tool removed files in that folder, or that thing in Docker, or deleted that simulator, or that Homebrew's command ended well, with the `command` in the line.
-   - The log doesn't name what Homebrew removed. The list that the run showed before its question does.
+   - `cleaned` means that a tool removed files in that folder or package cache, or that thing in Docker, or deleted that simulator, or that Homebrew's command ended well, with the `command` in the line.
+   - The log doesn't name what Homebrew or `paccache` removed. The list that the run showed before its question does. For apt there is no list.
    - `failed` can mean that a part of a folder is gone.
    - Older lines are in `cleanup.jsonl.1`. Lines older than those are lost, because each file holds at most 1 MiB.
    - The log can have gaps. mdoctor said so during the cleanup if it could not write it. If the cleanup was interrupted, for example with Ctrl-C, a part of the item it was working on can be gone without a line. Compare the log with your saved preview.
@@ -282,6 +326,8 @@ mdoctor can't restore anything. What you can do is find out what is gone, and ge
    | `dev_caches` | Install or build your project again. For your own Maven packages, run `mvn install` in their projects |
    | `reclaim`, and Docker in `dev_caches` | Pull or build the image again, and start a new container from it. The log has the name of each. For files in a container or volume, use a backup |
    | Homebrew in `dev_caches` | Run `brew install NAME` for a package. It installs the current version |
+   | `apt`, `pacman` | Nothing to do for installed packages: they stay as they are. apt and pacman download a package again when they need it |
+   | yay in `dev_caches` | Nothing to do: yay downloads and builds the package again with the next update |
    | `xcode` | `DerivedData` comes back with the next build, an archive only from a backup. Make a new simulator in Xcode. For the data in the old one, use a backup |
    | `trash`, `ios_backups`, `logs`, `crash_reports` | Use a backup |
 
@@ -303,4 +349,6 @@ If mdoctor deleted something that this page says is left alone, please [report i
 - You can get back less space than the sizes say, for example when files are shared by hard links. The size of a Docker image includes the layers that it shares with others, so the total for images is the most you can get back.
 - Removing things from Docker is tested only with a made-up Docker. With a real one, only the preview has been run.
 - The same goes for Homebrew, whose preview has been run only on Linux.
+- The commands for apt, pacman and yay were tried only in containers: apt on Debian 12 and 13 and Ubuntu 24.04 and 26.04, pacman and yay on an emulated Arch.
+- The package caches are looked for only in their default folders.
 - Xcode's `simctl` was never run on a real Mac by this project, also not for a preview. What mdoctor expects from it comes from public sources, and [some things are not known](#simulators).

@@ -370,6 +370,20 @@ test "nothing deletes in a folder that belongs to a tool" {
     }
 }
 
+test "the package caches of the system and of yay are never deleted here" {
+    provide { std.sys.MemFs } {
+        seed("")?
+        for (dir, why) in [("/var/cache/apt/archives", Refusal.Protected), ("/var/cache/pacman/pkg", .Protected), ("$HOME/.cache/yay/foo", .ToolOwned)] {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text("$dir/a", "x")?
+            for path in ["$dir/a", dir.clone()] { assert refused(Guard.open(HOME, LIST).remove(path, .Force), why) }
+            assert std.sys.Fs.exists("$dir/a")?
+        }
+        // Not even a command may have a folder in /var. Those of `mdoctor.packages` are about an item instead.
+        assert check_tool_policy(HOME, "/var/cache/apt/archives") == .Some(Refusal.Protected) && check_tool_policy(HOME, "/var/cache/pacman/pkg") == .Some(Refusal.Protected)
+    }
+}
+
 test "a command may delete in the folder of a tool, or where mdoctor may" {
     for dir in TOOL_FOLDERS {
         assert check_tool_policy(HOME, "$HOME/$dir") is .None && check_tool_policy(HOME, "$HOME/$dir/entry") is .None

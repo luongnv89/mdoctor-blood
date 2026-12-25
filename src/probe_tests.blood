@@ -64,6 +64,33 @@ test "one command alone: exit status, errors, a missing program, a timeout" {
     }
 }
 
+/// The reply to a shell script that gets `grace_secs` to end. Its traps stand for what sudo does with SIGTERM.
+priv fn graced(script: str, secs: u64, grace_secs: u64, signals: std.sys.SignalWatcher) -> Reply needs { Solo } fails { std.sys.IoError, Interrupted } { Solo.run(Probe { argv: ["sh", "-c", script.clone()], secs, grace_secs }, signals)? }
+
+test "a command with time to end is asked first, and one that doesn't end is said to run on" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Live, Trace.Off, Solo.Live } {
+        let signals = std.sys.Signals.open([.Usr1])?
+        defer std.sys.Signals.close(move signals)?
+        // The script ends itself on SIGTERM, or ignores it. The shell must not wait for a long sleep.
+        let polite = "trap 'exit 0' TERM; while :; do sleep 0.1; done"
+        let stubborn = "trap '' TERM; while :; do sleep 0.1; done"
+        let r = graced(polite, 1, 10, signals)?
+        assert r.timed_out && !r.may_run && r.ms < 10_000
+        let s = graced(stubborn, 1, 1, signals)?
+        assert s.timed_out && s.may_run
+        // Without that time it is killed at once, and nothing is said.
+        let t = graced(stubborn, 1, 0, signals)?
+        assert t.timed_out && !t.may_run
+        for (script, may_run) in [(polite, false), (stubborn, true)] {
+            let i = try { Result<Reply, Interrupted>.Ok(graced(script.replace("while", "kill -USR1 $$PPID; while"), 40, if may_run { 1 } else { 10 }, signals)?) } catch {
+                Interrupted { signal, may_run: runs } => .Err(Interrupted { signal, may_run: runs }),
+                e => fail e,
+            }
+            assert i is .Err(x) && x.signal is .Usr1 && x.may_run == may_run
+        }
+    }
+}
+
 test "more output than a pipe holds does not block a command" {
     provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Signals.Test, Trace.Off, Solo.Live } {
         assert solo(["dd", "if=/dev/zero", "bs=1048576", "count=4"], 20)?.ok()
