@@ -302,6 +302,8 @@ priv fn untouched(path: str, days: u64, now_ns: i64) -> bool needs { std.sys.Fs 
 priv fn old_node_modules(c: Context, mut p: Plan) needs { std.sys.Fs } {
     for l in c.projects.left { p.leave(l.path, l.why) }
     let limit = c.node_modules_days ?? std.num.max(NODE_MODULES_DAYS, c.days ?? 0)
+    // One root can be in another, also through a link.
+    let seen = Set.new()
     for r in c.projects.roots {
         // Each folder as `Root.reaches` takes it, and its depth.
         let todo: Vec<(str, u64)> = [("", 1)]
@@ -311,7 +313,7 @@ priv fn old_node_modules(c: Context, mut p: Plan) needs { std.sys.Fs } {
                 let inner = "$rest/${e.name}"
                 if e.name == "node_modules" {
                     let path = "${r.path}$inner"
-                    if untouched(path, limit, c.now_ns) { p.targets.push(Target { module: "dev_caches", path, days: .Some(limit) }) }
+                    if seen.insert("${r.real}$inner") && untouched(path, limit, c.now_ns) { p.targets.push(Target { module: "dev_caches", path, days: .Some(limit) }) }
                 } else if depth < PROJECT_DEPTH && r.reaches(inner) { todo.push((inner, depth + 1)) }
             }
         }

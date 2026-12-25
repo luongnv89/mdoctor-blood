@@ -70,6 +70,28 @@ test "a usual folder that is a link is named, unless it leads to another one tha
     }
 }
 
+test "a link gets advice that helps, and is left out only where another root looks" {
+    provide { std.sys.MemFs } {
+        folders([".local/share/proj", "work/app/node_modules/x"])?
+        std.sys.Fs.make_dir_all("/mnt/disk/code")?
+        std.sys.write_text("$HOME/work/file", "x")?
+        for (name, to) in [("code", "/mnt/disk/code"), ("ext", "$HOME/.local/share/proj"), ("in", "$HOME/work/app"), ("mods", "$HOME/work/app/node_modules"), ("lost", "/mnt/gone"), ("text", "/mnt/disk/file")] { std.sys.Fs.symlink(to, "$HOME/$name")? }
+        std.sys.write_text("/mnt/disk/file", "x")?
+        let no = "not searched for projects (it is a symbolic link"
+        let advice = "$no: name the folder it leads to with INCLUDE_PATH)"
+        // (link, why it is left alone beside `~` and `~/work`, or `""`)
+        for (name, why) in [
+            ("code", "$no to /mnt/disk/code: it is not in your home folder)"), ("ext", advice.clone()), ("in", ""), ("mods", "$no to $HOME/work/app/node_modules: it is in a .git or node_modules folder)"),
+            ("lost", "$no: ${std.sys.IoKind.NotFound.message()})"), ("text", "$no to /mnt/disk/file: it is no folder)"),
+        ] {
+            let want: Vec<str> = if why.is_empty() { [] } else { ["$HOME/$name: $why"] }
+            for root in ["~", "~/work"] { assert left(written("INCLUDE_PATH=$root\nINCLUDE_PATH=~/$name\n")?) == want }
+        }
+        // The advice works.
+        assert roots(written("INCLUDE_PATH=~/.local/share/proj\n")?) == ["$HOME/.local/share/proj"]
+    }
+}
+
 test "the whole home folder leaves out what programs keep there" {
     provide { std.sys.MemFs } {
         folders([".config/mdoctor"])?
@@ -117,8 +139,10 @@ test "a pattern also keeps what is in the folder it matches, whatever the case" 
 
 test "a pattern keeps a folder also with odd slashes, through a link, and for something in node_modules" {
     provide { std.sys.MemFs } {
-        folders(["disk/co[de/keep", "code"])?
-        std.sys.Fs.symlink("$HOME/disk/co[de", "$HOME/proj")?
+        // Read as a pattern, this name means other folders and not itself.
+        let odd = "disk/co[de]*?"
+        folders(["$odd/keep", "code"])?
+        std.sys.Fs.symlink("$HOME/$odd", "$HOME/proj")?
         let kept = "$HOME/code/keep/app/node_modules"
         for home in [HOME.clone(), "$HOME/"] {
             for pattern in [
@@ -135,8 +159,22 @@ test "a pattern keeps a folder also with odd slashes, through a link, and for so
         assert written("EXCLUDE_GLOB=*node_modules/.cache*\n")?.excludes(kept) && written("EXCLUDE_GLOB=/\n")?.excludes(kept)
         for pattern in ["~/proj/keep/*", "~/proj/keep", "~/proj/k*", "~/proj/keep/node_modules/x"] {
             let s = written("EXCLUDE_GLOB=$pattern\n")?
-            for d in ["disk/co[de", "proj"] { assert s.excludes("$HOME/$d/keep/node_modules") && !s.excludes("$HOME/$d/app/node_modules") }
+            for d in [odd.clone(), "proj"] { assert s.excludes("$HOME/$d/keep/node_modules") && !s.excludes("$HOME/$d/app/node_modules") }
+            for d in ["disk/co[de]*x", "disk/co[de]x?"] { assert !s.excludes("$HOME/$d/keep/node_modules") }
         }
+    }
+}
+
+/// `~/proj` is a link to a folder with a `\` in its name, which `MemFs` can't have.
+priv layer std.sys.Fs.Backslash: std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } { if path == "$HOME/proj" { "$HOME/a\\b" } else { std.sys.Fs.resolve(path)? } }
+    ..
+}
+
+test "a link to a folder with a backslash in its name is followed" {
+    provide { std.sys.MemFs, std.sys.Fs.Backslash } {
+        let s = written("EXCLUDE_GLOB=~/proj/*\n")?
+        assert s.excludes("$HOME/a\\b/app/node_modules") && !s.excludes("$HOME/ab/app/node_modules")
     }
 }
 

@@ -102,8 +102,9 @@ mdoctor looks in `~/Projects`, `~/projects`, `~/code`, `~/workspace`, `~/dev` an
 
 - **Only the folder `node_modules` goes.** The folder that holds it stays, with everything else in it.
 - **One inside another is not looked at.** It goes together with the outer one or stays with it.
+- **It need not belong to a project.** A Node that you unpacked in `~/dev/node-v22` has npm itself in `lib/node_modules`, and `npm install` doesn't bring that back. Keep such a folder with your whitelist or [`EXCLUDE_GLOB`](#the-scope-file).
 - **Nothing goes in `.git`,** where a branch can have such a name.
-- **Links are not followed.** A `node_modules` that is a link is not listed. A project folder that is a link itself is not searched, and the preview says so.
+- **Links are not followed.** A `node_modules` that is a link is not listed. A project folder that is a link itself is not searched, and the preview says so unless it leads to a place that is searched anyway.
 - **mdoctor looks at the date again** right before it deletes each one. If you installed something in the meantime, it stays.
 - **It doesn't notice a program that runs from the folder.** Stop your development servers first.
 - **Your [whitelist](#protect-a-path) protects** a project, its `node_modules` or something in it.
@@ -121,8 +122,8 @@ EXCLUDE_GLOB=*important*/node_modules*
 ```
 
 - **`INCLUDE_PATH` replaces the usual folders.** Give each folder a line of its own. It must be in your home folder. One that is missing, is elsewhere or is a link is not searched, and the preview gives the reason.
-- **`EXCLUDE_GLOB` is compared with the full path,** such as `/home/ada/work/app/node_modules`. `*` stands for any text, also with a `/`, `?` for one character, and `[a-z]` for one of these. A pattern that matches a folder keeps everything in it, and the letters A to Z are the same in upper and lower case. A pattern that names something behind `node_modules/` keeps the whole folder, so `*node_modules/.cache*` keeps all of them. Links in front of the first `*`, `?`, `[` or `\` are followed. The original does none of this: it compares only the path of `node_modules` itself. The preview shows what is kept with "kept by your scope file".
-- **Start a path with `/` or `~/`,** and a pattern with one of these or with `*`. Don't use quotes or `$HOME`.
+- **`EXCLUDE_GLOB` is compared with the full path,** such as `/home/ada/work/app/node_modules`. `*` stands for any text, also with a `/`, `?` for one character, and `[a-z]` for one of these. A pattern that matches a folder keeps everything in it, and the letters A to Z are the same in upper and lower case. A pattern that names something behind `node_modules/` keeps the whole folder, so `*node_modules/.cache*` keeps all of them. Links in front of the first `*`, `?`, `[` or `\` are followed, and a folder that you name with `INCLUDE_PATH` through a link is compared under that name too. The original does none of this: it compares only the path of `node_modules` itself. The preview shows what is kept with "kept by your scope file".
+- **Start a path with `/` or `~/`,** and a pattern with one of these or with `*`. Don't use quotes or `$HOME`. A pattern with a class such as `[[:digit:]]` stops the cleanup, unlike in the original: write `[0-9]`.
 - **Lines that start with `#` are comments.** Behind a path or a pattern, a comment becomes part of it.
 - **A file that mdoctor can't read or understand stops every cleanup,** with status 1 and the line that is wrong. The same goes if `MDOCTOR_CLEANUP_SCOPE_FILE` names a file that doesn't exist. Without the usual file, the usual folders are searched.
 - **Name your project folders, not your whole home folder.** With `INCLUDE_PATH=~`, mdoctor leaves out `~/Library` and the folders directly in your home folder whose name starts with a dot, where programs keep their own `node_modules`. It can't know all such places: Conda, for example, has one in `~/miniconda3/lib`.

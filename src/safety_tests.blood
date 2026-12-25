@@ -595,6 +595,34 @@ test "links, the whitelist and the scope file keep node_modules" {
     }
 }
 
+test "what the scope file keeps stays under each name that its folder has" {
+    // (scope file, what is asked for)
+    let cases = [
+        // The pattern goes through a link into a `node_modules`.
+        ("EXCLUDE_GLOB=~/patched", "code/app"), ("EXCLUDE_GLOB=~/patched/*", "code/app"), ("EXCLUDE_GLOB=~/mods/pkg", "code/app"), ("EXCLUDE_GLOB=~/mods/*", "code/app"),
+        // It names a folder as `INCLUDE_PATH` does: one in another root, the same as another root, and a link.
+        ("INCLUDE_PATH=~/work\nINCLUDE_PATH=~/link/keep\nEXCLUDE_GLOB=*/link/keep/*", "work/keep"), ("INCLUDE_PATH=~/work/keep\nINCLUDE_PATH=~/link/keep\nEXCLUDE_GLOB=*/link/keep/*", "work/keep"),
+        ("INCLUDE_PATH=~/work\nINCLUDE_PATH=~/ext\nEXCLUDE_GLOB=*/ext/*", "work/keep"),
+        // Such a link leads into the `node_modules`.
+        ("INCLUDE_PATH=~/code\nINCLUDE_PATH=~/patched\nEXCLUDE_GLOB=*/patched/*", "code/app"), ("INCLUDE_PATH=~/code\nINCLUDE_PATH=~/mods\nEXCLUDE_GLOB=*/mods/*", "code/app"),
+        // It names the path that is asked for, or only where that leads.
+        ("INCLUDE_PATH=~/link/keep\nEXCLUDE_GLOB=*/link/*", "link/keep"), ("INCLUDE_PATH=~/work\nEXCLUDE_GLOB=*/link/*", "link/keep"), ("INCLUDE_PATH=~/link/keep\nEXCLUDE_GLOB=*/work/*", "link/keep"),
+    ]
+    for (text, name) in cases {
+        provide { std.sys.MemFs } {
+            for d in ["code/app/node_modules/pkg", "code/free/node_modules", "work/keep/node_modules", "work/free/node_modules"] { std.sys.Fs.make_dir_all("$HOME/$d")? }
+            for (to, link) in [("code/app/node_modules/pkg", "patched"), ("code/app/node_modules", "mods"), ("work", "link"), ("work/keep", "ext")] { std.sys.Fs.symlink("$HOME/$to", "$HOME/$link")? }
+            let g = with_projects("$text\n")?
+            for mode in [Mode.DryRun, Mode.Force] { assert refused(g.remove("$HOME/$name/node_modules", mode), .Excluded) }
+            assert std.sys.Fs.exists("$HOME/$name/node_modules")?
+            // The others may go.
+            for d in ["code", "work"] {
+                if text.contains("INCLUDE_PATH=~/$d\n") || d == "code" && !text.contains("INCLUDE") { assert g.remove("$HOME/$d/free/node_modules", .Force) == Outcome.Removed }
+            }
+        }
+    }
+}
+
 test "a whitelist behind a link that leads nowhere is a problem, not a missing file" {
     for link in [".config", ".config/mdoctor"] {
         for (to, bad) in [("/mnt/gone", true), ("/mnt/there", false)] {

@@ -584,6 +584,30 @@ test "the scope file says where node_modules are looked for and which are kept" 
     }
 }
 
+test "a project that two lines of the scope file name is listed once, and kept under both names" {
+    let all: Vec<str> = ["work/app", "work/keep"]
+    // (scope file, what goes)
+    let cases: Vec<(str, Vec<str>)> = [
+        ("INCLUDE_PATH=~/work\nINCLUDE_PATH=~/link/keep\n", all.clone()), ("INCLUDE_PATH=~/work\nINCLUDE_PATH=~/link/keep\nEXCLUDE_GLOB=*/link/keep/*\n", ["work/app"]),
+        ("INCLUDE_PATH=~/work/keep\nINCLUDE_PATH=~/link/keep\nEXCLUDE_GLOB=*/link/keep/*\n", []), ("INCLUDE_PATH=~/work\nINCLUDE_PATH=~/ext\nEXCLUDE_GLOB=*/ext/*\n", ["work/app"]),
+        ("INCLUDE_PATH=~/work\nEXCLUDE_GLOB=~/mods/*\n", ["work/app"]),
+    ]
+    for (text, gone) in cases {
+        for (line, forced) in [("clean -m dev_caches", false), ("clean --force --yes -m dev_caches", true)] {
+            provide { Machine } {
+                packages(all, 40)?
+                for (to, link) in [("work", "link"), ("work/keep", "ext"), ("work/keep/node_modules", "mods")] { std.sys.Fs.symlink("/home/ada/$to", "/home/ada/$link")? }
+                configure("cleanup_scope.conf", text)?
+                let r = cleaned(line, "", false)?
+                assert r.status == 0 && installed(all) == [n.clone() for n in all if !(forced && gone.contains(n))]
+                for n in gone { assert r.out.split("  ~/$n/node_modules\n").len() == 2 }
+                assert r.out.split("/keep/node_modules").len() == 2
+                assert r.out.contains("  ~/work/keep/node_modules — kept by your scope file\n") == !gone.contains("work/keep")
+            }
+        }
+    }
+}
+
 test "a scope file that can't be read or understood stops every cleanup" {
     for line in ["clean", "clean --force --yes", "clean --force --yes -m dev_caches", "clean --force --yes -m trash", "clean -i --force --yes"] {
         for text in ["INCLUDE_PATH=code\n", "EXCLUDE_GLOB=*app*\nEXCLUDE=~/code\n", "EXCLUDE_GLOB=app\n"] {

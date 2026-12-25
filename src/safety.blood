@@ -383,7 +383,7 @@ priv fn of_project(g: Guard, path: str) -> bool {
     let slash = std.text.rfind(path, "/") ?? 0
     if !(PROJECT_FOLDERS.any { d => path[slash + 1..] == d }) { return false }
     let above = path[0..slash].clone()
-    g.projects.roots.any { r => (above == r.real || above.starts_with("${r.real}/")) && r.reaches(above[r.real.len()..]) }
+    g.projects.roots.any { r => r.finds(above) }
 }
 
 /// `path` is, holds or is in a folder of AI models.
@@ -459,7 +459,7 @@ priv fn judge(g: Guard, path: str) -> Result<str, Outcome> needs { std.sys.Fs } 
         let policy = check_policy(g.home, real)
         if policy is .Some(r) && !(project && r == .OutsideRoots) { return .Err(.Refused(r)) }
         if listed(g, real) { return .Err(.Refused(.Whitelisted)) }
-        if project && (g.projects.excludes(plain) || g.projects.excludes(real)) { return .Err(.Refused(.Excluded)) }
+        if project && (g.projects.excludes(plain) || g.projects.keeps(real)) { return .Err(.Refused(.Excluded)) }
         if models_at(g, plain) || models_at(g, real) { return .Err(.Refused(.Models)) }
         if !std.sys.Fs.exists(real)? { return .Err(.Gone) }
         let kind = std.sys.Fs.lstat(real)?.kind

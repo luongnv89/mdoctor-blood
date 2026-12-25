@@ -33,6 +33,14 @@ pub fn Root.reaches(r: Root, rest: str) -> bool {
     !(parts.any { d => std.text.eq_ignore_ascii_case(d, ".git") || std.text.eq_ignore_ascii_case(d, "node_modules") })
 }
 
+/// Whether the root leads to projects in the folder `real`, whose links are resolved.
+pub fn Root.finds(r: Root, real: str) -> bool { behind(r.real, real) is .Some(rest) && r.reaches(rest) }
+
+/// What `path` has behind the folder `dir`: `""` for the folder itself, `.None` when it is not in it.
+priv fn behind(dir: str, path: str) -> Option<str> {
+    if path == dir { .Some("") } else if path.starts_with("$dir/") { .Some(path[dir.len()..].clone()) } else { .None }
+}
+
 /// A folder that is not searched, and why.
 pub struct Left {
     pub path: str
@@ -43,6 +51,8 @@ pub struct Scope {
     pub roots: Vec<Root> = []
     pub left: Vec<Left> = []
     globs: Vec<Glob> = []
+    /// Each folder that was looked for and exists, also one that is not searched: as written, and with links resolved.
+    names: Vec<(str, str)> = []
     /// Set when the file can't be read or understood. Then nothing may be deleted.
     pub problem: Option<str> = .None
 }
@@ -57,6 +67,12 @@ pub fn Scope.excludes(s: Scope, path: str) -> bool {
         end = std.text.rfind(part, "/") ?? 0
     }
     s.globs.any { g => g.matches("/") }
+}
+
+/// Whether the user keeps the folder `real`, whose links are resolved, under that path or one that it has through a
+/// folder in `names`. One of those can also lead into `real`, and what keeps something in it keeps all of it.
+pub fn Scope.keeps(s: Scope, real: str) -> bool {
+    s.excludes(real) || (s.names.any { n => behind(n.1, real) is .Some(rest) && s.excludes("${n.0}$rest") || behind(real, n.1) is .Some(_) && s.excludes("${n.0}/") })
 }
 
 /// Reads the scope file: the one that the user's `setting` names, or the usual one if that is empty. Only the
@@ -132,10 +148,11 @@ priv fn unfit(kind: std.sys.FileKind, real: str, base: str) -> Option<str> {
 /// there is no news; one that the user `named` is.
 priv fn Scope.search(mut s: Scope, dirs: Vec<str>, named: bool, home: str) needs { std.sys.Fs } {
     let base = std.sys.Fs.resolve(home) ?? ""
-    let links: Vec<(str, str)> = []
+    let links: Vec<str> = []
     let ids: Vec<str> = []
     for d in dirs {
         let real = std.sys.Fs.resolve(d) ?? ""
+        if !real.is_empty() { s.names.push((d.clone(), real.clone())) }
         let st = match try std.sys.Fs.lstat(d) {
             .Ok(st) => st,
             .Err(e) => {
@@ -144,7 +161,7 @@ priv fn Scope.search(mut s: Scope, dirs: Vec<str>, named: bool, home: str) needs
             },
         }
         if st.kind is .Symlink {
-            links.push((d.clone(), real))
+            links.push(d.clone())
             continue
         }
         // `Projects` and `projects` can be the same folder.
@@ -156,9 +173,16 @@ priv fn Scope.search(mut s: Scope, dirs: Vec<str>, named: bool, home: str) needs
             .Some(why) => s.left.push(Left { path: d.clone(), why: "$NOT_SEARCHED ($why)" }),
         }
     }
-    // `find` in the original doesn't follow them either. One that leads into another root misses nothing.
-    for (path, real) in links {
-        if !(s.roots.any { r => real == r.real || real.starts_with("${r.real}/") }) { s.left.push(Left { path: path.clone(), why: "$NOT_SEARCHED (it is a symbolic link: name the folder it leads to with INCLUDE_PATH)" }) }
+    // `find` in the original doesn't follow them either. One that leads to where another root looks misses nothing.
+    for d in links {
+        let why = try {
+            let real = std.sys.Fs.resolve(d)?
+            if (s.roots.any { r => r.finds(real) }) { continue }
+            if unfit(std.sys.Fs.lstat(real)?.kind, real, base) is .Some(bad) { "it is a symbolic link to $real: $bad" } else { "it is a symbolic link: name the folder it leads to with INCLUDE_PATH" }
+        } catch {
+            std.sys.IoError { kind, .. } => "it is a symbolic link: ${kind.message()}",
+        }
+        s.left.push(Left { path: d.clone(), why: "$NOT_SEARCHED ($why)" })
     }
 }
 
@@ -191,14 +215,22 @@ priv fn patterns(text: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     // A path never has a slash at its end, nor two in a row.
     let plain = std.path.normalize(text)
     let v: Vec<str> = [plain.clone()]
-    // `node_modules` goes as a whole or not at all, so what keeps something in it keeps all of it.
-    let name = std.text.ascii_lower_str(plain).find("node_modules") ?? plain.len()
-    let rest = plain[name..].find("/") ?? 0
-    if rest > 0 { v.push(plain[0..name + rest].clone()) }
+    if whole(plain) is .Some(p) { v.push(p) }
     for p in v.clone() {
-        if resolved(p) is .Some(real) { v.push(real) }
+        let .Some(real) = resolved(p) else { continue }
+        // A link can lead into a `node_modules` that the pattern doesn't name.
+        if whole(real) is .Some(p) { v.push(p) }
+        v.push(real)
     }
     .Ok(v)
+}
+
+/// `pattern` up to its `node_modules`, if it goes on behind that. `node_modules` goes as a whole or not at all, so
+/// what keeps something in it keeps all of it.
+priv fn whole(pattern: str) -> Option<str> {
+    let name = std.text.ascii_lower_str(pattern).find("node_modules") ?? pattern.len()
+    let rest = pattern[name..].find("/") ?? 0
+    if rest > 0 { .Some(pattern[0..name + rest].clone()) } else { .None }
 }
 
 /// `pattern` with the links in the folders before its first wildcard resolved, if there are any.
