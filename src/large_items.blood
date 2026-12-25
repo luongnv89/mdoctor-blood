@@ -322,12 +322,12 @@ priv fn touched(dir: str, now_ns: i64) -> Option<str> needs { std.sys.Fs } {
 
 priv const LSOF_SECS: u64 = 30
 
-/// Every file that a program of the user has open, or why nobody can tell. `lsof` can end with an error when it could
-/// not look at a single one, so what counts is that it said something.
+/// Every file that a program of the user has open, or why nobody can tell. `lsof` ends with 1 when it could not look at a
+/// single one, so that is an answer too. With any other error, or stopped by a signal, it can have left out some.
 priv fn open_files() -> Result<Vec<str>, str> needs { mdoctor.probe.Batch } {
     let r = ask(mdoctor.probe.Probe { argv: ["lsof", "-w", "-n", "-P", "-F", "n"], secs: LSOF_SECS, cwd: "/" })
     let files = [l[1..].clone() for l in r.out.lines() if l.starts_with("n/")]
-    if !r.started || r.timed_out || files.is_empty() { .Err("can't tell whether a program uses it: 'lsof' gave no answer") } else { .Ok(files) }
+    if !r.started || r.timed_out || r.code < 0 || r.code > 1 || files.is_empty() { .Err("can't tell whether a program uses it: 'lsof' gave no answer") } else { .Ok(files) }
 }
 
 /// Why the folder `dir` in ~/.cache must stay right now.

@@ -126,12 +126,16 @@ test "a full forced run only lists the large items, whatever the settings allow"
 }
 
 test "no module deletes a model, whatever leads to its folder" {
-    let elsewhere = "/home/ada/.npm/models/weights"
     let linked = "/home/ada/.cache/store/blobs/sha256-9"
     let hub = "/home/ada/.gradle/caches/hub/models--a--b/blobs/x"
     for os in [mdoctor.host.Os.MacOs, .Debian, .Arch] {
-        for name in ["OLLAMA_MODELS", "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"] {
-            provide { Machine, World("", 0, "", "", ""), Recorder(.Cleans), Engine(""), std.sys.Env.Overlay(vars([("PATH", "/tools"), ("UV_CACHE_DIR", "/home/ada/.cache/huggingface"), (name.clone(), "~/.npm/models"), ("MDOCTOR_ALLOW_DOCKER_PRUNE", "true")])?) } {
+        // The variable, its value and the folder that it stands for.
+        for (name, value, dir) in [
+            ("OLLAMA_MODELS", "~/.npm/models", "models"), ("HF_HOME", "~/.npm/models", "models"), ("HF_HUB_CACHE", "~/.npm/models", "models"),
+            ("HUGGINGFACE_HUB_CACHE", "/home/ada/.npm/models/", "models"), ("XDG_CACHE_HOME", "~/.npm", "huggingface"),
+        ] {
+            let elsewhere = "/home/ada/.npm/$dir/weights"
+            provide { Machine, World("", 0, "", "", ""), Recorder(.Cleans), Engine(""), std.sys.Env.Overlay(vars([("PATH", "/tools"), ("UV_CACHE_DIR", "/home/ada/.cache/huggingface"), (name.clone(), value.clone()), ("MDOCTOR_ALLOW_DOCKER_PRUNE", "true")])?) } {
                 docker()?
                 for f in MODEL_FILES { old_file(f, "weights")? }
                 for f in [elsewhere.clone(), linked.clone(), hub.clone()] { old_file(f, "weights")? }
@@ -144,7 +148,7 @@ test "no module deletes a model, whatever leads to its folder" {
                 assert r.status == 0 && !r.npm && r.trash == (os == .MacOs) && !started().contains("huggingface")
                 for f in [elsewhere.clone(), linked.clone(), hub.clone(), "/home/ada/.cache/huggingface/token"] { assert there(f) }
                 assert r.out.contains("  ~/.cache/huggingface — it is, holds or is in a folder of AI models, which mdoctor never deletes, so 'env UV_NO_CACHE=0 UV_CACHE_DIR=/home/ada/.cache/huggingface")
-                assert r.out.contains("  ~/.npm/models — it is, holds or is in a folder of AI models, which mdoctor never deletes\n")
+                assert r.out.contains("  ~/.npm/$dir — it is, holds or is in a folder of AI models, which mdoctor never deletes\n")
             }
         }
     }
@@ -435,6 +439,51 @@ test "a path that lsof and ps don't show as it is counts as in use" {
             std.sys.Fs.make_dir_all("${avds(home)}/$name.avd")?
             std.sys.write_text("${avds(home)}/$name.ini", "path=${avds(home)}/$name.avd\n")?
             assert emulator_kept(home, name, .Some(["1 init", "2 sh"])) is .None == free
+        }
+    }
+}
+
+test "a cache folder stays while a program of its name runs, or when nobody can tell" {
+    // The running programs, and why the folder stays.
+    let cases: Vec<(Option<Vec<str>>, str)> = [(.Some(["COMM", "zsh"]), ""), (.Some(["COMM", "BigTool"]), "bigtool is running"), (.None, "can't tell which apps are running")]
+    for (running, why) in cases {
+        let known = mdoctor.probe.Answers.new()
+        known.say("lsof -w -n -P -F n", "p1\nn/dev/null\n")
+        provide { std.sys.MemFs, Known(known) } {
+            std.sys.Fs.make_dir_all("/home/ada/.cache/bigtool")?
+            let host = mdoctor.host.Host { os: .MacOs, name: "", home: "/home/ada" }
+            let c = mdoctor.clean.Context { host, running: running.clone(), homebrew: mdoctor.homebrew.Found {}, tools: [], programs: Map.new(), dev_caches: false, reclaim: false, docker: mdoctor.docker.Found {}, simulators: mdoctor.simulators.Found {}, packages: .None, now_ns: 7_200_000_000_000, days: .None }
+            let f = Found {}
+            caches(c, mdoctor.safety.Guard.open("/home/ada", "/none"), mut f)
+            assert f.items.len() == 1 && f.items[0].key == "cache:bigtool"
+            assert (match f.items[0].way { .Stays(x) => x.clone(), _ => "" }) == why
+        }
+    }
+}
+
+/// Gives the answers in `known`.
+priv layer Known(move known: mdoctor.probe.Answers): mdoctor.probe.Batch {
+    fn ask(probes: Vec<mdoctor.probe.Probe>, mut into: mdoctor.probe.Answers) {
+        for p in probes { into.put(p.key(), known.get(p.key())) }
+    }
+}
+
+test "an answer of lsof that can be cut off is none" {
+    for (code, complete) in [(0i64, true), (1, true), (2, false), (137, false), (-1, false)] {
+        let known = mdoctor.probe.Answers.new()
+        known.say_code("lsof -w -n -P -F n", code, "p1\nn/dev/null\n")
+        provide { Known(known) } { assert open_files() is .Ok(_) == complete }
+    }
+}
+
+test "the .ini of an emulator goes after its folder, and only while it still names that" {
+    let h = mdoctor.host.Host { os: .Debian, name: "", home: "/home/ada" }
+    let dir = avds("/home/ada")
+    for (text, folder, why) in [("path=$dir/Pixel.avd\n", false, ""), ("path=$dir/Pixel.avd\n", true, "its emulator is still there"), ("path=$dir/New.avd\n", false, "changed since the preview"), ("", false, "changed since the preview")] {
+        provide { std.sys.MemFs, Known(mdoctor.probe.Answers.new()) } {
+            std.sys.Fs.make_dir_all("$dir${if folder { "/Pixel.avd" } else { "" }}")?
+            std.sys.write_text("$dir/Pixel.ini", text)?
+            assert (target_kept("$dir/Pixel.ini", h, 0) ?? "") == why
         }
     }
 }
