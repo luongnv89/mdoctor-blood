@@ -737,12 +737,14 @@ priv fn details(p: Paint, name: str, mods: Vec<mdoctor.registry.Module>) -> str 
         .Clean => {
             // Wide enough for the longest name.
             let settings = [
-                ("DAYS_OLD_OVERRIDE", "A number: the same as --days"), ("MDOCTOR_ASSUME_YES", "true: the same as --yes"),
+                ("DAYS_OLD_OVERRIDE", "A number: the same as --days"),
+                ("DAYS_OLD_NODE_MODULES", "A number: age limit in days for node_modules in projects (dev_caches, default ${mdoctor.clean.NODE_MODULES_DAYS})"),
+                ("MDOCTOR_ASSUME_YES", "true: the same as --yes"),
                 ("MDOCTOR_DOCKER_SAFE_PRUNE", "false: leave all data of Docker alone"),
                 ("MDOCTOR_ALLOW_DOCKER_PRUNE", "true: also delete the Docker volumes that no container uses (dev_caches)"),
                 ("MDOCTOR_ALLOW_SIMULATOR_PRUNE", "true: also delete the simulators on older runtimes (xcode, on a Mac)"),
             ]
-            "\n${p.bold("Cleanup settings (environment variables):")}\n${std.text.join([entry_at(31, s.0, s.1) for s in settings], "")}\n${p.bold("Cleanup modules:")}\n$list\nPaths in ~/.config/mdoctor/cleanup_whitelist are never deleted.\nMDOCTOR_CLEANUP_WHITELIST_FILE names another file to use instead.\nWhat 'clean --force' did is recorded in ${mdoctor.cleanup_log.file("~")}.\n"
+            "\n${p.bold("Cleanup settings (environment variables):")}\n${std.text.join([entry_at(31, s.0, s.1) for s in settings], "")}\n${p.bold("Cleanup modules:")}\n$list\nPaths in ~/.config/mdoctor/cleanup_whitelist are never deleted.\nMDOCTOR_CLEANUP_WHITELIST_FILE names another file to use instead.\n~/.config/mdoctor/cleanup_scope.conf says where dev_caches looks for node_modules, and which it keeps.\nMDOCTOR_CLEANUP_SCOPE_FILE names another file to use instead.\nWhat 'clean --force' did is recorded in ${mdoctor.cleanup_log.file("~")}.\n"
         },
         .Fix => "\n${p.bold("Fix targets:")}\n$list${entry(mdoctor.fix.ALL, "Print them for ${mdoctor.registry.names(mdoctor.fix.for_all(mods))}")}\nmdoctor only prints the commands.\nThe risk beside a target is that of running them.\n",
     }

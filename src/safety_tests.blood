@@ -39,7 +39,7 @@ test "a failed deletion keeps the kind of error, and a refusal stays a refusal" 
 
 test "every refusal and failure has a next step that is safe to follow" {
     let steps: Vec<str> = []
-    for r in [Refusal.NoHome, Refusal.NotAbsolute, Refusal.Traversal, Refusal.ControlCharacters, Refusal.Protected, Refusal.OutsideRoots, Refusal.ToolOwned, Refusal.Models, Refusal.SymbolicLink, Refusal.Whitelisted, Refusal.BadWhitelist] { steps.push(r.next_step()) }
+    for r in [Refusal.NoHome, Refusal.NotAbsolute, Refusal.Traversal, Refusal.ControlCharacters, Refusal.Protected, Refusal.OutsideRoots, Refusal.ToolOwned, Refusal.Models, Refusal.SymbolicLink, Refusal.Whitelisted, Refusal.Excluded, Refusal.BadWhitelist] { steps.push(r.next_step()) }
     let kinds: Vec<std.sys.IoKind> = [.NotFound, .Denied, .Exists, .NotDir, .IsDir, .Invalid, .NotEmpty, .TimedOut, .BrokenPipe, .UnexpectedEof, .WouldBlock]
     for code in [std.os.EROFS, std.os.EBUSY, std.os.EIO, 9999] { kinds.push(.Other { code }) }
     for k in kinds {
@@ -522,5 +522,75 @@ test "of the folder of the Android emulators, only their folders and .ini files 
         std.sys.Fs.remove_tree(dir)?
         std.sys.Fs.symlink("/data/away", dir)?
         assert refused(g.remove("$dir/Pixel.avd", .Force), .OutsideRoots) && std.sys.Fs.exists("/data/away/Pixel.avd")?
+    }
+}
+
+/// A guard for the projects that the scope file `text` names.
+priv fn with_projects(text: str) -> Guard needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/Users/ada/.config/mdoctor")?
+    std.sys.write_text("/Users/ada/.config/mdoctor/cleanup_scope.conf", text)?
+    let g = Guard.open(HOME, LIST)
+    g.allow_projects(mdoctor.scope.open(HOME, ""))
+    g
+}
+
+test "in a project only a folder called node_modules may go, and only once projects are allowed" {
+    provide { std.sys.MemFs } {
+        for d in ["code/app/node_modules/x", "code/app/src/node_modules_old", "code/app/.git/refs/heads/node_modules", "code/node_modules/y", "Documents/app/node_modules", "code/lib"] { std.sys.Fs.make_dir_all("$HOME/$d")? }
+        std.sys.write_text("$HOME/code/lib/node_modules", "x")?
+        assert refused(Guard.open(HOME, LIST).remove("$HOME/code/app/node_modules", .Force), .OutsideRoots)
+        let g = with_projects("")?
+        for d in [
+            "code", "code/app", "code/app/src", "code/app/src/node_modules_old", "code/app/.git", "code/app/.git/refs/heads/node_modules", "code/lib/node_modules", "code/app/node_modules/x",
+            "code/app/node_modules/x/node_modules", "code/app/Node_Modules", "Documents/app/node_modules", "node_modules", "codes/node_modules",
+        ] { assert refused(g.remove("$HOME/$d", .Force), .OutsideRoots) }
+        assert refused(g.remove("$HOME/code/app/../app/node_modules", .Force), .Traversal)
+        assert std.sys.Fs.exists("$HOME/code/app/node_modules/x")? && std.sys.Fs.exists("$HOME/code/app/.git/refs/heads/node_modules")?
+        assert g.remove("$HOME/code/app/node_modules", .DryRun) == Outcome.WouldRemove && std.sys.Fs.exists("$HOME/code/app/node_modules/x")?
+        for d in ["code/app", "code"] {
+            assert g.remove("$HOME/$d/node_modules", .Force) == Outcome.Removed
+            assert !std.sys.Fs.exists("$HOME/$d/node_modules")? && std.sys.Fs.exists("$HOME/$d")?
+        }
+        assert std.sys.Fs.exists("$HOME/code/lib/node_modules")?
+    }
+}
+
+test "a scope file can't open what is protected" {
+    provide { std.sys.MemFs } {
+        for d in [".cache/uv/x/node_modules", ".ollama/x/node_modules", ".local/lib/node_modules", "Library/x/node_modules", "code/node_modules"] { std.sys.Fs.make_dir_all("$HOME/$d")? }
+        std.sys.Fs.make_dir_all("/usr/lib/node_modules")?
+        std.sys.Fs.make_dir_all("/data/node_modules")?
+        let g = with_projects("INCLUDE_PATH=~\nINCLUDE_PATH=~/.cache/uv\nINCLUDE_PATH=~/.ollama\nINCLUDE_PATH=/usr\nINCLUDE_PATH=/data\nINCLUDE_PATH=/\n")?
+        assert refused(g.remove("$HOME/.cache/uv/x/node_modules", .Force), .ToolOwned)
+        assert refused(g.remove("$HOME/.ollama/x/node_modules", .Force), .Models)
+        assert refused(g.remove("/usr/lib/node_modules", .Force), .Protected)
+        for d in ["$HOME/.local/lib/node_modules", "$HOME/Library/x/node_modules", "/data/node_modules"] { assert refused(g.remove(d, .Force), .OutsideRoots) }
+        assert g.remove("$HOME/code/node_modules", .Force) == Outcome.Removed
+    }
+}
+
+test "links, the whitelist and the scope file keep node_modules" {
+    provide { std.sys.MemFs } {
+        for d in ["code/real/node_modules", "code/link", "code/inside/node_modules/patched", "code/above/node_modules", "code/keep/web/node_modules", "elsewhere/app/node_modules"] { std.sys.Fs.make_dir_all("$HOME/$d")? }
+        std.sys.Fs.symlink("$HOME/code/real/node_modules", "$HOME/code/link/node_modules")?
+        // A folder in the project that leads out of it, and one that leads to a project which is kept.
+        std.sys.Fs.symlink("$HOME/elsewhere/app", "$HOME/code/away")?
+        std.sys.Fs.symlink("$HOME/code/keep/web", "$HOME/code/alias")?
+        std.sys.Fs.symlink("$HOME/code/above", "$HOME/code/roof")?
+        std.sys.Fs.make_dir_all("$HOME/.config/mdoctor")?
+        std.sys.write_text(LIST, "~/code/inside/node_modules/patched\n~/code/above\n")?
+        let g = with_projects("EXCLUDE_GLOB=~/code/keep/*\n")?
+        let cases = [
+            ("link", Refusal.SymbolicLink), ("away", Refusal.OutsideRoots), ("inside", Refusal.Whitelisted), ("above", Refusal.Whitelisted), ("roof", Refusal.Whitelisted), ("keep/web", Refusal.Excluded), ("alias", Refusal.Excluded),
+        ]
+        for (name, why) in cases {
+            for mode in [Mode.DryRun, Mode.Force] { assert refused(g.remove("$HOME/code/$name/node_modules", mode), why) }
+            assert std.sys.Fs.exists("$HOME/code/$name/node_modules")?
+        }
+        // The scope file is only about projects.
+        std.sys.Fs.make_dir_all("$HOME/.cache/x")?
+        let all = with_projects("EXCLUDE_GLOB=*\n")?
+        assert refused(all.remove("$HOME/code/real/node_modules", .Force), .Excluded)
+        assert all.remove("$HOME/.cache/x", .Force) == Outcome.Removed
     }
 }

@@ -5,10 +5,11 @@
 ///
 /// 1. It is absolute, with no `..` and no control characters.
 /// 2. With the links in its parent folders resolved, it is strictly beneath one of `ROOTS`, and in
-///    none of `TOOL_FOLDERS`. Beside `ROOTS`, only the files of one Android emulator are accepted.
+///    none of `TOOL_FOLDERS`. Beside `ROOTS`, only these are accepted: the files of one Android emulator,
+///    and a folder with a name in `PROJECT_FOLDERS` in the projects that `Guard.allow_projects` was given.
 /// 3. It is not on the list of protected system and home folders.
 /// 4. It is not a symbolic link.
-/// 5. The user's whitelist covers neither it nor anything inside it.
+/// 5. The user's whitelist covers neither it nor anything inside it. In projects, the scope file doesn't keep it.
 /// 6. It is no folder of AI models, is in none and holds none, as far as mdoctor knows where they are.
 /// 7. The run is `Mode.Force`. In `Mode.DryRun` nothing is ever removed.
 ///
@@ -65,6 +66,9 @@ priv const MODEL_STORES: [str; 2] = [".cache/huggingface/hub", ".ollama/models"]
 /// Where Android keeps the emulators of a user, under the home directory.
 pub const EMULATORS: str = ".android/avd"
 
+/// Folders in a project that may be deleted, because a tool makes them again. The folder that holds one never is.
+pub const PROJECT_FOLDERS: [str; 1] = ["node_modules"]
+
 /// System folders that are refused together with everything in them.
 priv const SYSTEM: [str; 21] = [
     "/bin", "/sbin", "/usr", "/System", "/Library", "/Applications", "/etc", "/var", "/opt",
@@ -97,6 +101,7 @@ pub enum Refusal {
     Models
     SymbolicLink
     Whitelisted
+    Excluded
     BadWhitelist
 }
 
@@ -112,6 +117,7 @@ pub fn Refusal.why(r: Refusal) -> str {
         .Models => "it is, holds or is in a folder of AI models, which mdoctor never deletes",
         .SymbolicLink => "a symbolic link",
         .Whitelisted => "protected by your whitelist",
+        .Excluded => "kept by your scope file",
         .BadWhitelist => "the whitelist could not be read",
     }
 }
@@ -129,6 +135,7 @@ pub fn Refusal.next_step(r: Refusal) -> str {
         .Models => "Preview 'mdoctor clean -m large_items', which shows how to delete a model. If there are none here, look at HF_HOME, HF_HUB_CACHE and OLLAMA_MODELS: they can name this folder.",
         .SymbolicLink => "Look where the link leads. mdoctor leaves links alone.",
         .Whitelisted => "Keep it, or look at your whitelist file if it should no longer be protected.",
+        .Excluded => "Keep it, or look at the EXCLUDE_GLOB lines in your scope file if it should no longer be kept.",
         .BadWhitelist => "Check your whitelist file, then run the preview again.",
     }
 }
@@ -200,6 +207,8 @@ pub struct Guard {
     /// The whitelist file and how many entries it gave.
     pub file: str
     pub entries: u64
+    /// The projects in which `PROJECT_FOLDERS` may be deleted. None until `allow_projects`.
+    pub projects: mdoctor.scope.Scope = mdoctor.scope.Scope {}
 }
 
 /// True when `path` is `dir` or inside it, ignoring ASCII case. For refusing: it may match too much.
@@ -349,6 +358,17 @@ pub fn Guard.keep_models(mut g: Guard, dirs: Vec<str>) needs { std.sys.Fs } {
     }
 }
 
+/// Lets `remove` also delete the `PROJECT_FOLDERS` in the projects of `s`, except those that `s` excludes.
+pub fn Guard.allow_projects(mut g: Guard, s: mdoctor.scope.Scope) { g.projects = s.clone() }
+
+/// Whether `path`, with its links resolved, is one of `PROJECT_FOLDERS` in a project.
+priv fn of_project(g: Guard, path: str) -> bool {
+    let slash = std.text.rfind(path, "/") ?? 0
+    if !(PROJECT_FOLDERS.any { d => path[slash + 1..] == d }) { return false }
+    let above = path[0..slash].clone()
+    g.projects.roots.any { r => (above == r.real || above.starts_with("${r.real}/")) && r.reaches(above[r.real.len()..]) }
+}
+
 /// `path` is, holds or is in a folder of AI models.
 priv fn models_at(g: Guard, path: str) -> bool { g.models.any { m => covers(m, path) || covers(path, m) } }
 
@@ -418,11 +438,17 @@ priv fn judge(g: Guard, path: str) -> Result<str, Outcome> needs { std.sys.Fs } 
     try {
         // Resolve the folder, not the entry: a link must be seen as a link, never followed.
         let real = std.path.join(std.sys.Fs.resolve(std.path.parent(plain)?)?, std.path.file_name(plain)?)
-        if check_policy(g.home, real) is .Some(r) { return .Err(.Refused(r)) }
+        let project = of_project(g, real)
+        let policy = check_policy(g.home, real)
+        if policy is .Some(r) && !(project && r == .OutsideRoots) { return .Err(.Refused(r)) }
         if listed(g, real) { return .Err(.Refused(.Whitelisted)) }
+        if project && (g.projects.excludes(plain) || g.projects.excludes(real)) { return .Err(.Refused(.Excluded)) }
         if models_at(g, plain) || models_at(g, real) { return .Err(.Refused(.Models)) }
         if !std.sys.Fs.exists(real)? { return .Err(.Gone) }
-        if std.sys.Fs.lstat(real)?.kind is .Symlink { return .Err(.Refused(.SymbolicLink)) }
+        let kind = std.sys.Fs.lstat(real)?.kind
+        if kind is .Symlink { return .Err(.Refused(.SymbolicLink)) }
+        // A project can have a file with such a name.
+        if policy is .Some(r) && !(kind is .Dir) { return .Err(.Refused(r)) }
         .Ok(real)
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => .Err(.Gone),

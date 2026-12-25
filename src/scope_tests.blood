@@ -1,0 +1,165 @@
+namespace mdoctor.scope
+
+priv const HOME: str = "/home/ada"
+priv const USUAL: str = "/home/ada/.config/mdoctor/cleanup_scope.conf"
+
+priv fn folders(names: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for n in names { std.sys.Fs.make_dir_all("$HOME/$n")? }
+}
+
+/// The scope of a file with `text`.
+priv fn written(text: str) -> Scope needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$HOME/.config/mdoctor")?
+    std.sys.write_text(USUAL, text)?
+    open(HOME, "")
+}
+
+priv fn roots(s: Scope) -> Vec<str> { [r.path.clone() for r in s.roots] }
+
+/// Why each folder is left alone, by its path.
+priv fn left(s: Scope) -> Vec<str> { ["${l.path}: ${l.why}" for l in s.left] }
+
+test "without a scope file the usual folders that are there are searched, and nothing is said about the others" {
+    provide { std.sys.MemFs } {
+        folders(["Projects", "code", "src", "Documents"])?
+        let s = open(HOME, "")
+        assert s.problem is .None && s.left.is_empty()
+        assert roots(s) == ["$HOME/Projects", "$HOME/code", "$HOME/src"]
+        assert !s.excludes("$HOME/code/app/node_modules")
+        // The original makes the file. This one only reads.
+        assert !std.sys.Fs.exists(USUAL)?
+        // Comments and empty lines change nothing.
+        assert roots(written("# INCLUDE_PATH=~/Documents\n\n   \n  # EXCLUDE_GLOB=*\n")?) == roots(s)
+    }
+}
+
+test "INCLUDE_PATH replaces the usual folders, and one that can't be searched is named with the reason" {
+    provide { std.sys.MemFs } {
+        folders(["code", "work/a b", "app/.git/x", "app/node_modules/y", ".config/mdoctor"])?
+        std.sys.Fs.make_dir_all("/data/work")?
+        std.sys.Fs.make_dir_all("/home/bob/code")?
+        std.sys.write_text("$HOME/file", "x")?
+        std.sys.Fs.symlink("/data", "$HOME/data")?
+        std.sys.Fs.symlink("$HOME/work", "$HOME/linked")?
+        std.sys.Fs.symlink("$HOME/work/a b", "$HOME/within")?
+        let s = written("  INCLUDE_PATH=~/work  \nINCLUDE_PATH=$HOME/work/a b/\nINCLUDE_PATH=~/work/.\r\nINCLUDE_PATH=~/within")?
+        assert s.problem is .None && s.left.is_empty()
+        assert roots(s) == ["$HOME/work", "$HOME/work/a b"]
+        let no = "not searched for projects"
+        let outside = "$no (it is not in your home folder)"
+        let bad = written("INCLUDE_PATH=~/gone\nINCLUDE_PATH=~/file\nINCLUDE_PATH=~/data/work\nINCLUDE_PATH=/data/work\nINCLUDE_PATH=/home\nINCLUDE_PATH=/\nINCLUDE_PATH=/home/bob/code\nINCLUDE_PATH=~/app/.git/x\nINCLUDE_PATH=~/app/node_modules\nINCLUDE_PATH=~/linked\n")?
+        // They don't bring the usual folders back.
+        assert bad.problem is .None && bad.roots.is_empty()
+        let link = "$no (it is a symbolic link: name the folder it leads to with INCLUDE_PATH)"
+        // `/data/work` is the same folder as `~/data/work`, so it has no line of its own.
+        assert left(bad) == [
+            "$HOME/gone: $no (${std.sys.IoKind.NotFound.message()})", "$HOME/file: $no (it is no folder)", "$HOME/data/work: $outside", "/home: $outside", "/: $outside",
+            "/home/bob/code: $outside", "$HOME/app/.git/x: $no (it is in a .git or node_modules folder)", "$HOME/app/node_modules: $no (it is in a .git or node_modules folder)", "$HOME/linked: $link",
+        ]
+    }
+}
+
+test "a usual folder that is a link is named, unless it leads to another one that is searched" {
+    provide { std.sys.MemFs } {
+        folders(["Projects/x", "disk"])?
+        std.sys.Fs.symlink("$HOME/Projects", "$HOME/projects")?
+        std.sys.Fs.symlink("$HOME/disk", "$HOME/code")?
+        let s = open(HOME, "")
+        assert roots(s) == ["$HOME/Projects"]
+        assert s.left.len() == 1 && s.left[0].path == "$HOME/code" && s.left[0].why.contains("symbolic link")
+    }
+}
+
+test "the whole home folder leaves out what programs keep there" {
+    provide { std.sys.MemFs } {
+        folders([".config/mdoctor"])?
+        for name in ["~", "~/", "$HOME/."] {
+            let s = written("INCLUDE_PATH=$name\n")?
+            assert s.roots.len() == 1
+            for rest in ["", "/code", "/code/.hidden/app", "/code/Library", "/Librarian"] { assert s.roots[0].reaches(rest) }
+            for rest in ["/.local/lib", "/.vscode/extensions/x", "/Library/x", "/library", "/code/.git/refs", "/code/node_modules/x"] { assert !s.roots[0].reaches(rest) }
+        }
+        // Only there: a folder that the user names is searched.
+        folders([".dotfiles/app"])?
+        let s = written("INCLUDE_PATH=~/.dotfiles\n")?
+        assert roots(s) == ["$HOME/.dotfiles"] && s.roots[0].reaches("/app/.x")
+    }
+}
+
+test "a pattern matches as in a shell" {
+    // (pattern, path, whether it matches). bash gives these answers in `case`.
+    let cases = [
+        ("*keep*", "/home/ada/code/keep/node_modules", true), ("*keep*/node_modules*", "/home/ada/code/keepsake/web/node_modules", true), ("*keep*", "/home/ada/code/app/node_modules", false),
+        ("/home/ada/code/*/node_modules", "/home/ada/code/a/b/node_modules", true), ("/home/ada/code/?/node_modules", "/home/ada/code/a/node_modules", true),
+        ("/home/ada/code/?/node_modules", "/home/ada/code/ab/node_modules", false), ("/home/ada/code/?/node_modules", "/home/ada/code/é/node_modules", true),
+        ("*/[ab]pp/node_modules", "/x/app/node_modules", true), ("*/[ab]pp/node_modules", "/x/cpp/node_modules", false), ("*/[!ab]pp/node_modules", "/x/cpp/node_modules", true),
+        ("*/[^ab]pp/node_modules", "/x/app/node_modules", false), ("*/v[0-9]/node_modules", "/x/v7/node_modules", true), ("*/v[0-9]/node_modules", "/x/vx/node_modules", false),
+        ("*/[]a]/node_modules", "/x/]/node_modules", true), ("*/[a-]/node_modules", "/x/-/node_modules", true), ("*/[à-ü]/node_modules", "/x/é/node_modules", true),
+        ("*/a\\*b/node_modules", "/x/a*b/node_modules", true), ("*/a\\*b/node_modules", "/x/axb/node_modules", false), ("*/[a/node_modules", "/x/[a/node_modules", true),
+        ("*/a b/node_modules", "/x/a b/node_modules", true), ("**/node_modules", "/x/node_modules", true), ("*", "/x/node_modules", true), ("*x*a*b*", "/xaab/node_modules", true), ("*x*b*a", "/xab/node_modules", false),
+        ("*/node_module", "/x/node_modules", false), ("*/node_modules/", "/x/node_modules", false), ("*/node_modules?", "/x/node_modules", false),
+    ]
+    provide { std.sys.MemFs } {
+        for (pattern, path, want) in cases { assert written("EXCLUDE_GLOB=$pattern\n")?.excludes(path) == want }
+        let two = written("EXCLUDE_GLOB=~/code/a/*\nEXCLUDE_GLOB=~/code/b/*\n")?
+        for name in ["a", "b"] { assert two.excludes("$HOME/code/$name/node_modules") }
+        assert !two.excludes("$HOME/code/c/node_modules")
+    }
+}
+
+test "a pattern also keeps what is in the folder it matches, whatever the case" {
+    provide { std.sys.MemFs } {
+        let s = written("EXCLUDE_GLOB=~/code/Keep\nEXCLUDE_GLOB=*-old\n")?
+        for path in ["$HOME/code/Keep/node_modules", "$HOME/Code/keep/web/node_modules", "$HOME/code/a-old/web/node_modules", "$HOME/code/keep"] { assert s.excludes(path) }
+        for path in ["$HOME/code/keeper/node_modules", "$HOME/code/old/node_modules", "$HOME/code"] { assert !s.excludes(path) }
+    }
+}
+
+test "a line that can't be understood is a problem, wherever it stands" {
+    let cases = [
+        ("INCLUDE_PATHS=~/code", "does not start with INCLUDE_PATH= or EXCLUDE_GLOB="), ("include_path=~/code", "does not start with"), ("INCLUDE_PATH = ~/code", "does not start with"), ("~/code", "does not start with"),
+        ("export INCLUDE_PATH=~/code", "does not start with"), ("INCLUDE_PATH=", "is not an absolute path"), ("INCLUDE_PATH=code", "is not an absolute path"), ("INCLUDE_PATH=\"~/code\"", "is not an absolute path"),
+        ("INCLUDE_PATH= ~/code", "is not an absolute path"), ("INCLUDE_PATH=$$HOME/code", "is not an absolute path"), ("INCLUDE_PATH=~bob/code", "is not an absolute path"), ("INCLUDE_PATH=~/../bob", "contains '..'"),
+        ("INCLUDE_PATH=~/a\tb", "contains control characters"), ("EXCLUDE_GLOB=", "can't match a full path"), ("EXCLUDE_GLOB=node_modules", "can't match a full path"), ("EXCLUDE_GLOB='*keep*'", "can't match a full path"),
+        ("EXCLUDE_GLOB=$$HOME/code/*", "can't match a full path"), ("EXCLUDE_GLOB=*[[:digit:]]*", "has [: in it"),
+    ]
+    provide { std.sys.MemFs } {
+        folders(["code"])?
+        for (line, why) in cases {
+            for text in [line.clone(), "EXCLUDE_GLOB=*a*\n$line\nINCLUDE_PATH=~/code\n"] {
+                let s = written(text)?
+                assert s.problem is .Some(p) && p.starts_with("scope file $USUAL: '$line' ") && p.contains(why)
+                assert s.roots.is_empty()
+            }
+        }
+    }
+}
+
+/// A scope file that the user may not read.
+priv layer std.sys.Fs.Secret: std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path == USUAL { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+test "a scope file that can't be read is a problem, and only the usual one may be missing" {
+    provide { std.sys.MemFs } {
+        folders(["code", ".config/mdoctor"])?
+        assert open(HOME, "").problem is .None
+        assert open(HOME, "/home/ada/typo.conf").problem == .Some("scope file /home/ada/typo.conf: ${std.sys.IoKind.NotFound.message()}")
+        std.sys.write_text("/home/ada/mine", "INCLUDE_PATH=~/code\n")?
+        assert roots(open(HOME, "/home/ada/mine")) == ["$HOME/code"]
+        // Its disk can be missing.
+        std.sys.Fs.symlink("/mnt/dotfiles/scope", USUAL)?
+        assert open(HOME, "").problem is .Some(_) && open(HOME, "").roots.is_empty()
+        std.sys.Fs.remove(USUAL)?
+        std.sys.Fs.make_dir_all(USUAL)?
+        assert open(HOME, "").problem is .Some(_)
+        std.sys.Fs.remove(USUAL)?
+        std.sys.Fs.write(USUAL, [69, 255, 10])?
+        assert open(HOME, "").problem == .Some("scope file $USUAL: not UTF-8 text")
+    }
+    provide { std.sys.MemFs, std.sys.Fs.Secret } { assert written("")?.problem == .Some("scope file $USUAL: ${std.sys.IoKind.Denied.message()}") }
+}

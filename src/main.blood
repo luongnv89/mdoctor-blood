@@ -25,6 +25,8 @@ pub struct Args {
     pub volumes: bool = false
     /// Whether it may delete simulators on older runtimes. Only a variable says so.
     pub old_simulators: bool = false
+    /// The age limit for `node_modules`. Only a variable says so.
+    pub node_modules_days: Option<u64> = .None
 }
 
 /// Reads the command line. `.Err` is a message for the user.
@@ -490,6 +492,8 @@ priv fn plan_now(chosen: Vec<mdoctor.registry.Module>, a: Args, h: mdoctor.host.
         packages: if manager is .Some(k) && (chosen.any { m => m.name == k.module() }) { .Some(mdoctor.packages.look(k, guard)) } else { .None }
         now_ns: std.sys.Clock.wall().ns
         days: a.days
+        projects: guard.projects.clone()
+        node_modules_days: a.node_modules_days
     }
     let plan = mdoctor.clean.Plan.new()
     for m in chosen { if m.name != mdoctor.large_items.NAME { mdoctor.clean.plan(m.name, c, mut plan) } }
@@ -507,6 +511,11 @@ priv fn with_settings(a: Args) -> Result<Args, str> needs { std.sys.Env } {
     if !days.is_empty() {
         let .Some(n) = mdoctor.text.digits(days) else { return .Err("DAYS_OLD_OVERRIDE must be a whole number of days, not '${mdoctor.view.plain(days)}'") }
         if b.days is .None { b.days = .Some(n) }
+    }
+    let modules = setting("DAYS_OLD_NODE_MODULES")
+    if !modules.is_empty() {
+        b.node_modules_days = mdoctor.text.digits(modules)
+        if b.node_modules_days is .None { return .Err("DAYS_OLD_NODE_MODULES must be a whole number of days, not '${mdoctor.view.plain(modules)}'") }
     }
     let answer = setting("MDOCTOR_ASSUME_YES")
     let .Some(yes) = mdoctor.text.on_off(answer) else { return .Err("MDOCTOR_ASSUME_YES must be true or false, not '${mdoctor.view.plain(answer)}'") }
@@ -527,7 +536,9 @@ priv fn with_settings(a: Args) -> Result<Args, str> needs { std.sys.Env } {
         return .Err("MDOCTOR_PREFLIGHT_ONLY has no effect in this version, so --force is refused while it is set. For a preview, leave out --force")
     }
     // Its replacement characters would name another file, and what the right one protects would be deleted.
-    if (try std.sys.Env.var_strict("MDOCTOR_CLEANUP_WHITELIST_FILE")) is .Err(_) { return .Err("MDOCTOR_CLEANUP_WHITELIST_FILE is not valid UTF-8") }
+    for name in ["MDOCTOR_CLEANUP_WHITELIST_FILE", "MDOCTOR_CLEANUP_SCOPE_FILE"] {
+        if (try std.sys.Env.var_strict(name)) is .Err(_) { return .Err("$name is not valid UTF-8") }
+    }
     .Ok(b)
 }
 
@@ -549,6 +560,13 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
         return 1
     }
     guard.keep_models(mdoctor.large_items.model_settings())
+    // Also when no chosen module needs it, like the whitelist: a cleanup never starts with a setting it can't read.
+    let projects = mdoctor.scope.open(h.home, setting("MDOCTOR_CLEANUP_SCOPE_FILE"))
+    if projects.problem is .Some(why) {
+        std.sys.Stdio.eprintln("mdoctor: ${mdoctor.view.plain(why)}. Nothing can be cleaned until this is fixed.")
+        return 1
+    }
+    guard.allow_projects(projects)
     if a.interactive {
         say(mdoctor.view.menu(p, chosen, a.force))?
         match pick(read_line()?, chosen) {
@@ -825,6 +843,11 @@ priv fn delete(guard: mdoctor.safety.Guard, targets: Vec<mdoctor.clean.Target>, 
     let kb = freed
     for t in targets {
         if t.module == mdoctor.large_items.NAME && mdoctor.large_items.target_kept(t.path, h, std.sys.Clock.wall().ns) is .Some(why) {
+            log.add(timestamp(), t.module, t.path, .Skipped, why)
+            continue
+        }
+        // The commands before can take many minutes, and the user may be back at work in a project.
+        if t.why_kept(std.sys.Clock.wall().ns) is .Some(why) {
             log.add(timestamp(), t.module, t.path, .Skipped, why)
             continue
         }

@@ -1,0 +1,274 @@
+/// The projects of the user: which folders `mdoctor clean` searches for them, and what it leaves alone
+/// there. The scope file says so; the original mdoctor reads the same one. Reading it changes nothing.
+///
+/// A line that can't be understood is a problem that stops every cleanup, because it can be the one that
+/// keeps something.
+namespace mdoctor.scope
+
+/// Where projects usually are, under the home directory. A folder named with `INCLUDE_PATH` replaces all of them.
+pub const PROJECT_DIRS: [str; 6] = ["Projects", "projects", "code", "workspace", "dev", "src"]
+
+/// The scope file, under the home directory.
+priv const FILE: str = ".config/mdoctor/cleanup_scope.conf"
+priv const INCLUDE: str = "INCLUDE_PATH="
+priv const EXCLUDE: str = "EXCLUDE_GLOB="
+
+/// A folder that is searched for projects.
+pub struct Root {
+    /// As it was written. Only the folders above it can be links.
+    pub path: str
+    /// With links resolved. It is the home directory or in it.
+    pub real: str
+    /// It is the home directory itself.
+    pub home: bool = false
+}
+
+/// Whether projects can be in the folder `rest` beneath the root, such as `/app/web`, or `""` for the root itself.
+/// Git keeps its own files in `.git`, and what is in `node_modules` belongs to that folder. Directly in the home
+/// directory, programs keep theirs in folders with a dot and in `Library`: `~/.local/lib/node_modules` holds
+/// installed programs.
+pub fn Root.reaches(r: Root, rest: str) -> bool {
+    let parts = rest.split("/")
+    if r.home && parts.len() > 1 && (parts[1].starts_with(".") || std.text.eq_ignore_ascii_case(parts[1], "Library")) { return false }
+    !(parts.any { d => std.text.eq_ignore_ascii_case(d, ".git") || std.text.eq_ignore_ascii_case(d, "node_modules") })
+}
+
+/// A folder that is not searched, and why.
+pub struct Left {
+    pub path: str
+    pub why: str
+}
+
+pub struct Scope {
+    pub roots: Vec<Root> = []
+    pub left: Vec<Left> = []
+    globs: Vec<Glob> = []
+    /// Set when the file can't be read or understood. Then nothing may be deleted.
+    pub problem: Option<str> = .None
+}
+
+/// Whether the user keeps `path`: a pattern matches it or a folder above it. The original looks only at the path
+/// itself, and at upper and lower case. This can only keep more.
+pub fn Scope.excludes(s: Scope, path: str) -> bool {
+    let end = path.len()
+    while end > 0 {
+        let part = path[0..end].clone()
+        if (s.globs.any { g => g.matches(part) }) { return true }
+        end = std.text.rfind(part, "/") ?? 0
+    }
+    false
+}
+
+/// Reads the scope file: the one that the user's `setting` names, or the usual one if that is empty. Only the
+/// usual one may be missing.
+pub fn open(home: str, setting: str) -> Scope needs { std.sys.Fs } {
+    let file = if setting.is_empty() { "$home/$FILE" } else { setting.clone() }
+    let s = Scope {}
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { kind, .. } => {
+            // A link that leads nowhere is not a missing file: its disk can be missing.
+            let missing = kind is .NotFound && (try std.sys.Fs.lstat(file)) is .Err(_)
+            if !missing || !setting.is_empty() {
+                s.problem = .Some("scope file $file: ${kind.message()}")
+                return s
+            }
+            ""
+        },
+        std.Malformed { .. } => {
+            s.problem = .Some("scope file $file: not UTF-8 text")
+            return s
+        },
+    }
+    let named: Vec<str> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let wrong = if line.starts_with(INCLUDE) {
+            match include(line[INCLUDE.len()..].clone(), home) {
+                .Ok(p) => {
+                    named.push(p.clone())
+                    continue
+                },
+                .Err(why) => why.clone(),
+            }
+        } else if line.starts_with(EXCLUDE) {
+            match glob(tilde(line[EXCLUDE.len()..].clone(), home)) {
+                .Ok(g) => {
+                    s.globs.push(g.clone())
+                    continue
+                },
+                .Err(why) => why.clone(),
+            }
+        } else { "does not start with $INCLUDE or $EXCLUDE" }
+        s.problem = .Some("scope file $file: '$line' $wrong")
+        return s
+    }
+    s.search(if named.is_empty() { ["$home/$d" for d in PROJECT_DIRS] } else { named.clone() }, !named.is_empty(), home)
+    s
+}
+
+/// `value` with the home directory for a `~` at its start.
+priv fn tilde(value: str, home: str) -> str { if value == "~" || value.starts_with("~/") { "$home${value[1..]}" } else { value.clone() } }
+
+/// The full path that an `INCLUDE_PATH` line names, or what is wrong with it.
+priv fn include(value: str, home: str) -> Result<str, str> {
+    let path = tilde(value, home)
+    if mdoctor.safety.check_text(path) is .Some(r) { return .Err("is ${r.why()}") }
+    .Ok(std.path.normalize(path))
+}
+
+priv const NOT_SEARCHED: str = "not searched for projects"
+
+/// Why the folder `real` can't be a root in the home directory `base`. Both have their links resolved.
+priv fn unfit(kind: std.sys.FileKind, real: str, base: str) -> Option<str> {
+    if !(kind is .Dir) { return .Some("it is no folder") }
+    if base.is_empty() || real != base && !real.starts_with("$base/") { return .Some("it is not in your home folder") }
+    let whole = Root { path: base.clone(), real: base.clone() }
+    if !whole.reaches(real[base.len()..]) { return .Some("it is in a .git or node_modules folder") }
+    .None
+}
+
+/// Sorts the folders `dirs` into those that are searched and those that are left alone. A usual one that isn't
+/// there is no news; one that the user `named` is.
+priv fn Scope.search(mut s: Scope, dirs: Vec<str>, named: bool, home: str) needs { std.sys.Fs } {
+    let base = std.sys.Fs.resolve(home) ?? ""
+    let links: Vec<(str, str)> = []
+    let ids: Vec<str> = []
+    for d in dirs {
+        let real = std.sys.Fs.resolve(d) ?? ""
+        let st = match try std.sys.Fs.lstat(d) {
+            .Ok(st) => st,
+            .Err(e) => {
+                if named || !(e.kind is .NotFound) { s.left.push(Left { path: d.clone(), why: "$NOT_SEARCHED (${e.kind.message()})" }) }
+                continue
+            },
+        }
+        if st.kind is .Symlink {
+            links.push((d.clone(), real))
+            continue
+        }
+        // `Projects` and `projects` can be the same folder.
+        let id = "${st.dev}:${st.inode}"
+        if st.inode != 0 && ids.contains(id) { continue }
+        ids.push(id)
+        match unfit(st.kind, real, base) {
+            .None => s.roots.push(Root { path: d.clone(), home: real == base, real }),
+            .Some(why) => s.left.push(Left { path: d.clone(), why: "$NOT_SEARCHED ($why)" }),
+        }
+    }
+    // `find` in the original doesn't follow them either. One that leads into another root misses nothing.
+    for (path, real) in links {
+        if !(s.roots.any { r => real == r.real || real.starts_with("${r.real}/") }) { s.left.push(Left { path: path.clone(), why: "$NOT_SEARCHED (it is a symbolic link: name the folder it leads to with INCLUDE_PATH)" }) }
+    }
+}
+
+/// A part of a pattern.
+priv enum Piece {
+    /// `*`: any text, also with a `/`.
+    Any
+    /// `?`: one character.
+    One
+    Char(u32)
+    /// `[a-z]`, or with `not` the characters that are not in it.
+    Set { not: bool, ranges: Vec<(u32, u32)> }
+}
+
+/// A pattern as a shell understands it in `case`, once as written and once in lower case.
+priv struct Glob {
+    exact: Vec<Piece>
+    lower: Vec<Piece>
+}
+
+/// Reads an `EXCLUDE_GLOB` pattern, or says what is wrong with it.
+priv fn glob(text: str) -> Result<Glob, str> {
+    // Such a pattern would keep nothing, and the user would not know.
+    if !(["/", "*", "?", "[", "\\"].any { c => text.starts_with(c) }) { return .Err("can't match a full path: start it with /, ~/ or *") }
+    for class in ["[:", "[.", "[="] {
+        if text.contains(class) { return .Err("has $class in it, which mdoctor doesn't understand") }
+    }
+    .Ok(Glob { exact: pieces(text), lower: pieces(std.text.ascii_lower_str(text)) })
+}
+
+priv fn scalars(s: str) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for c: u32 in s.chars() { v.push(c) }
+    v
+}
+
+priv fn pieces(text: str) -> Vec<Piece> {
+    let c = scalars(text)
+    let v: Vec<Piece> = []
+    let i: u64 = 0
+    while i < c.len() {
+        let at = i
+        i += 1
+        if c[at] == '*' { v.push(.Any) } else if c[at] == '?' { v.push(.One) } else if c[at] == '\\' && i < c.len() {
+            v.push(.Char(c[i]))
+            i += 1
+        } else if c[at] == '[' && set(c, i) is .Some((s, next)) {
+            v.push(s.clone())
+            i = next
+        } else { v.push(.Char(c[at])) }
+    }
+    v
+}
+
+/// The set whose text starts at `from`, behind its `[`, and where the pattern goes on. `.None` without an end:
+/// then the `[` is an ordinary character.
+priv fn set(c: Vec<u32>, from: u64) -> Option<(Piece, u64)> {
+    let i = from
+    let not = i < c.len() && (c[i] == '!' || c[i] == '^')
+    if not { i += 1 }
+    let ranges: Vec<(u32, u32)> = []
+    let first = true
+    while i < c.len() {
+        // Directly behind the start, a `]` is one of the characters.
+        if c[i] == ']' && !first { return .Some((.Set { not, ranges }, i + 1)) }
+        first = false
+        if c[i] == '\\' && i + 1 < c.len() { i += 1 }
+        let low = c[i]
+        i += 1
+        let high = low
+        if i + 1 < c.len() && c[i] == '-' && c[i + 1] != ']' {
+            i += 1
+            if c[i] == '\\' && i + 1 < c.len() { i += 1 }
+            high = c[i]
+            i += 1
+        }
+        ranges.push((low, high))
+    }
+    .None
+}
+
+priv fn Piece.takes(p: Piece, c: u32) -> bool {
+    match p {
+        .Any | .One => true,
+        .Char(x) => x == c,
+        .Set { not, ranges } => (ranges.any { r => r.0 <= c && c <= r.1 }) != not,
+    }
+}
+
+priv fn Glob.matches(g: Glob, path: str) -> bool { fits(g.exact, scalars(path)) || fits(g.lower, scalars(std.text.ascii_lower_str(path))) }
+
+/// Whether the pattern `p` matches all of `s`.
+priv fn fits(p: Vec<Piece>, s: Vec<u32>) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    // The last `*`, and how much of `s` it takes so far.
+    let star: Option<(u64, u64)> = .None
+    while j < s.len() {
+        if i < p.len() && p[i] is .Any {
+            star = .Some((i, j))
+            i += 1
+        } else if i < p.len() && p[i].takes(s[j]) {
+            i += 1
+            j += 1
+        } else if star is .Some((at, taken)) {
+            star = .Some((at, taken + 1))
+            i = at + 1
+            j = taken + 1
+        } else { return false }
+    }
+    while i < p.len() && p[i] is .Any { i += 1 }
+    i == p.len()
+}
