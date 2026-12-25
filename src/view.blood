@@ -65,16 +65,19 @@ pub fn ascii(s: str) -> str {
 /// Text from another program must not move the cursor or change colors: control characters become `?`.
 pub fn plain(s: str) -> str {
     let clean = true
-    for i in 0..s.len() {
-        if s.byte(i) < 32 || s.byte(i) == 127 { clean = false }
+    for c in s.chars() {
+        if control(c) { clean = false }
     }
     if clean { return s.clone() }
     let out = ""
     for c in s.chars() {
-        if c < 32 || c == 127 { out.push("?") } else { std.text.push_scalar(mut out, c) }
+        if control(c) { out.push("?") } else { std.text.push_scalar(mut out, c) }
     }
     out
 }
+
+/// Whether a terminal can take `c` as a command. Some also do that with those from 128 to 159.
+priv fn control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
 
 priv fn badge(p: Paint, l: mdoctor.report.Level) -> str {
     match l {
@@ -340,7 +343,7 @@ pub fn menu(p: Paint, mods: Vec<mdoctor.registry.Module>, force: bool) -> str {
 pub fn cleanup(p: Paint, force: bool, whitelist: str, entries: u64) -> str {
     let count = "$entries ${if entries == 1 { "entry" } else { "entries" }}"
     if p.styled { return boxed(p, "Cleanup", [], [[words("Mode"), mode(force)], [words("Whitelist"), path(plain(whitelist))], [words(""), words(count)]], []) }
-    "${p.bold(if force { "== Cleanup ==" } else { "== Cleanup preview: nothing will be deleted ==" })}\nWhitelist: $whitelist ($count)\n"
+    "${p.bold(if force { "== Cleanup ==" } else { "== Cleanup preview: nothing will be deleted ==" })}\nWhitelist: ${plain(whitelist)} ($count)\n"
 }
 
 /// One module's part of a cleanup plan: the largest targets first.
@@ -470,7 +473,7 @@ pub fn skipped(p: Paint, list: Vec<mdoctor.clean.Skipped>, home: str) -> str {
     if list.is_empty() { return "" }
     if p.styled { return boxed(p, "Left alone", ["Reason", "What"], [[words(plain(s.why)), named(mdoctor.text.tilde(s.path, home))] for s in list], []) }
     let out = "\n${p.bold("Left alone")}\n"
-    for s in list { out.push("  ${plain(mdoctor.text.tilde(s.path, home))}${p.own(" — ")}${s.why}\n") }
+    for s in list { out.push("  ${plain(mdoctor.text.tilde(s.path, home))}${p.own(" — ")}${plain(s.why)}\n") }
     out
 }
 
@@ -567,7 +570,7 @@ pub fn info(p: Paint, hostname: str, sections: Vec<mdoctor.report.Section>, tool
         let versions: Vec<Vec<mdoctor.layout.Cell>> = [[words(t.0), words(plain(t.1))] for t in tools]
         return "${boxed(p, "System information", [], rows, [])}${boxed(p, "Tools", [], versions, [])}"
     }
-    let out = "${p.bold("== System information ==")}\n  Hostname: $hostname\n"
+    let out = "${p.bold("== System information ==")}\n  Hostname: ${plain(hostname)}\n"
     for s in sections {
         for f in s.findings { out.push("  ${worded(p, s, f.text)}\n") }
     }

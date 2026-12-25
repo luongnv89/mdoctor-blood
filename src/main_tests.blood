@@ -160,11 +160,22 @@ test "help for an unknown command names the valid ones" {
 }
 
 test "an unknown command is named as it was typed" {
-    for name in ["d'où", "\"check\"", "vérifier", "日本", "a\x1b[31mb"] {
+    for name in ["d'où", "\"check\"", "vérifier", "日本"] {
         for line in ["help $name", "$name --help", name.clone()] {
             let r = said(line)?
             assert r.status == 2 && r.out == ""
             assert r.err == "mdoctor: unknown command '$name'. Choose from: check, clean, fix, diagnose, benchmark, update, info, list, history, version, help\n"
+        }
+    }
+}
+
+test "what was typed can't control the terminal in an error" {
+    for bad in ["a\x1b[31mb", "a\u{9b}31mb"] {
+        let shown = mdoctor.view.plain(bad)
+        assert shown != bad
+        for line in [bad.clone(), "help $bad", "check -m $bad", "fix $bad", "history $bad"] {
+            let r = said(line)?
+            assert r.status == 2 && r.err.contains(shown) && !r.err.contains(bad)
         }
     }
 }
@@ -2685,6 +2696,9 @@ test "JSON gives a check its own category, not that of a fix with the same name"
 
 test "text from other programs can't control the terminal" {
     assert mdoctor.view.plain("a\x1b[31mb\nc é") == "a?[31mb?c é"
+    // One character that some terminals take as the start of a command, like ESC with "[".
+    assert mdoctor.view.plain("a\u{9b}31mb") == "a?31mb"
+    assert mdoctor.view.plain("\u{7f}\u{80}\u{9f}\u{a0}¡") == "???\u{a0}¡"
 }
 
 test "no box lets text from other programs control the terminal" {
