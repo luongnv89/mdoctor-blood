@@ -3,6 +3,8 @@ namespace mdoctor.checks
 
 priv const MDUTIL: str = "mdutil -s /"
 priv const SOFTWAREUPDATE: str = "softwareupdate -l"
+/// Without the variable the list is translated.
+priv const APT_LIST: str = "env LC_ALL=C apt list --upgradable"
 priv const FIREWALL: str = "/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate"
 priv const AUTO_LOGIN: str = "defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser"
 /// Tells without root whether the SSH server is loaded. `systemsetup -getremotelogin` needs root.
@@ -129,7 +131,7 @@ pub fn disk(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report.Se
 pub fn updates_probes(h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> {
     match h.os {
         .MacOs => [mdoctor.probe.cmd(MDUTIL, 10), mdoctor.probe.cmd(SOFTWAREUPDATE, 60)],
-        .Debian => [mdoctor.probe.cmd("apt list --upgradable", 60), mdoctor.probe.cmd("apt-get -s upgrade", 60), mdoctor.probe.cmd("uname -r", 10)],
+        .Debian => [mdoctor.probe.cmd(APT_LIST, 60), mdoctor.probe.cmd("apt-get -s upgrade", 60), mdoctor.probe.cmd("uname -r", 10)],
         .Arch => [mdoctor.probe.cmd("pacman -Qu", 60), mdoctor.probe.cmd("uname -r", 10)],
         .OtherLinux => [mdoctor.probe.cmd("uname -r", 10)],
     }
@@ -140,8 +142,8 @@ pub fn updates(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report
     match h.os {
         .MacOs => updates_mac(mut s, a),
         .Debian => {
-            let r = a.get("apt list --upgradable")
-            if !late(mut s, r, "apt list --upgradable") { pending(mut s, if r.ok() { .Some(mdoctor.text.count_with(r.out, "upgradable")) } else { .None }, "apt list --upgradable", "sudo apt update && sudo apt upgrade") }
+            let r = a.get(APT_LIST)
+            if !late(mut s, r, APT_LIST) { pending(mut s, apt_updates(r), APT_LIST, "sudo apt update && sudo apt upgrade") }
             let security = [l.clone() for l in a.text("apt-get -s upgrade").lines() if l.starts_with("Inst ") && mdoctor.text.has(l, "security")].len()
             if security > 0 {
                 s.warn("$security security update(s) pending")
@@ -179,6 +181,24 @@ priv fn updates_mac(mut s: mdoctor.report.Section, a: mdoctor.probe.Answers) {
     } else {
         s.info("macOS update status: could not determine")
     }
+}
+
+/// How many updates `apt list` listed, or None when it failed or wrote something else.
+priv fn apt_updates(r: mdoctor.probe.Reply) -> Option<u64> {
+    if !r.ok() { return .None }
+    let rows: u64 = 0
+    let unknown = false
+    for l in r.out.lines() {
+        if apt_row(l) { rows += 1 } else if !l.trim().is_empty() && !l.starts_with("Listing...") { unknown = true }
+    }
+    if rows == 0 && unknown { .None } else { .Some(rows) }
+}
+
+/// Whether `line` is a package of `apt list`: `name/suite version architecture [status]`.
+priv fn apt_row(line: str) -> bool {
+    let w = mdoctor.text.words(line)
+    if w.len() < 4 || !w[3].starts_with("[") { return false }
+    if (try std.text.split_once(w[0], "/")).ok() is .Some(p) { !p.before.is_empty() && !p.after.is_empty() } else { false }
 }
 
 /// Reports the `found` updates of `list`, which `command` installs. None is an unreadable list.

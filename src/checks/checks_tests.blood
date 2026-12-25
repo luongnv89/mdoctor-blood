@@ -122,7 +122,7 @@ test "updates on every system" {
     b.say(SOFTWAREUPDATE, "Software Update found the following:\n* Label: macOS 27.4\n\tTitle: macOS 27.4\n")
     assert updates(mac(), b).has(.Warn, "available: 1")
     let c = mdoctor.probe.Answers.new()
-    c.say("apt list --upgradable", "Listing...\nvim/stable 2 amd64 [upgradable from: 1]\n")
+    c.say(APT_LIST, "Listing...\nvim/stable 2 amd64 [upgradable from: 1]\n")
     c.say("apt-get -s upgrade", "Inst vim [1] (2 Debian-Security:13/stable-security [amd64])\n")
     let s = updates(debian(), c)
     assert s.has(.Warn, "1 package update(s)") && s.has(.Warn, "1 security")
@@ -130,7 +130,7 @@ test "updates on every system" {
 }
 
 test "a package list that can't be read is not up to date" {
-    for c in [(debian(), "apt list --upgradable"), (arch(), "pacman -Qu")] {
+    for c in [(debian(), APT_LIST), (arch(), "pacman -Qu")] {
         let a = mdoctor.probe.Answers.new()
         a.say(c.1, "")
         assert updates(c.0, a).has(.Ok, "up to date")
@@ -146,9 +146,46 @@ test "a package list that can't be read is not up to date" {
     // Without updates, pacman ends with 1 and writes nothing. For apt, that is a failure.
     let none = mdoctor.probe.Answers.new()
     none.say_code("pacman -Qu", 1, "")
-    none.say_code("apt list --upgradable", 1, "")
+    none.say_code(APT_LIST, 1, "")
     assert updates(arch(), none).has(.Ok, "up to date")
     assert updates(debian(), none).has(.Info, "Package update status: could not determine")
+}
+
+test "pending apt updates count the same in every language" {
+    // The status in brackets in English, German, Japanese and Russian.
+    for status in ["upgradable from: 2.0-1", "aktualisierbar von: 2.0-1", "2.0-1 からアップグレード可", "может быть обновлён с: 2.0-1"] {
+        let a = mdoctor.probe.Answers.new()
+        a.say(APT_LIST, "Listing...\nfoo/stable 2.1-1 amd64 [$status]\nlibbar/stable,stable-security 1:3-1 all [$status]\n")
+        let s = updates(debian(), a)
+        assert !s.has(.Ok, "up to date")
+        assert s.has(.Warn, "2 package update(s) available")
+        assert s.outputs == ["env LC_ALL=C apt list --upgradable"]
+    }
+}
+
+test "the list of apt updates is asked for without a translation" {
+    let asked = [p.key() for p in updates_probes(debian())]
+    assert asked.contains("env LC_ALL=C apt list --upgradable")
+}
+
+test "an apt list with only its header is up to date" {
+    for header in ["Listing...\n", "Listing... Done\n"] {
+        let a = mdoctor.probe.Answers.new()
+        a.put(APT_LIST, mdoctor.probe.Reply { started: true, code: 0, out: header.clone(), err: "WARNING: apt does not have a stable CLI interface.\n" })
+        let s = updates(debian(), a)
+        assert s.has(.Ok, "up to date") && s.count(.Warn) == 0
+    }
+}
+
+test "an apt list that nobody recognises is not up to date" {
+    for line in ["Auflistung…", "foo 2 amd64 [upgradable from: 1]", "/stable 2 amd64 [upgradable from: 1]", "foo/ 2 amd64 [upgradable from: 1]", "foo/stable 2 amd64 upgradable", "foo/stable 2 [upgradable from: 1]"] {
+        let a = mdoctor.probe.Answers.new()
+        a.say(APT_LIST, "Listing...\n$line\n")
+        let s = updates(debian(), a)
+        assert s.has(.Info, "Package update status: could not determine")
+        assert s.count(.Ok) == 0 && s.count(.Warn) == 0
+        assert s.actions.is_empty() && s.outputs.is_empty()
+    }
 }
 
 test "security on a Mac" {
@@ -972,8 +1009,8 @@ test "the output of a package manager is kept only when it reports something" {
     good.say("pacman -Qtdq", "")
     bad.say(PACNEW, "/etc/foo.pacnew\n")
     good.say(PACNEW, "")
-    bad.say("apt list --upgradable", "Listing...\nfoo/stable 2 amd64 [upgradable from: 1]\n")
-    good.say("apt list --upgradable", "Listing...\n")
+    bad.say(APT_LIST, "Listing...\nfoo/stable 2 amd64 [upgradable from: 1]\n")
+    good.say(APT_LIST, "Listing...\n")
     bad.say("apt-get -s upgrade", "Inst foo [1] (2 Debian-Security:13/stable-security [amd64])\n")
     good.say("apt-get -s upgrade", "Inst foo [1] (2 Debian:13/stable [amd64])\n")
     bad.say("pacman -Qu", "foo 1 -> 2\n")
@@ -983,11 +1020,11 @@ test "the output of a package manager is kept only when it reports something" {
     assert python(bad).outputs == ["pip3 check", PIP_OUTDATED]
     assert apt(bad).outputs == ["dpkg --audit", "apt-get -s autoremove"]
     assert pacman(bad).outputs == ["pacman -Qtdq", PACNEW]
-    assert updates(debian(), bad).outputs == ["apt list --upgradable", "apt-get -s upgrade"]
+    assert updates(debian(), bad).outputs == [APT_LIST, "apt-get -s upgrade"]
     assert updates(arch(), bad).outputs == ["pacman -Qu"]
     let slow = mdoctor.probe.Answers.new()
     for tool in ["brew --version", "npm -v", "pip3 --version"] { slow.say(tool, "1") }
-    for tool in ["brew doctor", BREW_OUTDATED, "npm doctor", NPM_OUTDATED, "pip3 check", PIP_OUTDATED, "dpkg --audit", "apt-get -s autoremove", "pacman -Qtdq", PACNEW, "apt list --upgradable", "apt-get -s upgrade", "pacman -Qu"] { slow.say_timeout(tool) }
+    for tool in ["brew doctor", BREW_OUTDATED, "npm doctor", NPM_OUTDATED, "pip3 check", PIP_OUTDATED, "dpkg --audit", "apt-get -s autoremove", "pacman -Qtdq", PACNEW, APT_LIST, "apt-get -s upgrade", "pacman -Qu"] { slow.say_timeout(tool) }
     let missing = mdoctor.probe.Answers.new()
     for a in [good, slow, missing] {
         for s in [homebrew(a), node(a), python(a), apt(a), pacman(a), updates(debian(), a), updates(arch(), a)] { assert s.outputs.is_empty() }
