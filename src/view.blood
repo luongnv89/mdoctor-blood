@@ -373,20 +373,22 @@ pub fn targets(p: Paint, name: str, list: Vec<mdoctor.clean.Target>, sizes: Map<
 }
 
 /// Where the item of `x` stands in the preview. Containers are first: they are easy to miss, because
-/// most are small, and can't be made again.
+/// most are small, and can't be made again. Homebrew's commands are last, as in the run.
 priv fn rank(x: mdoctor.tools.Command) -> u64 {
     let .Some(item) = x.item else { return 0 }
     match item.kind {
-        .Container => 1,
-        .BuildCache => 2,
-        .Volume => 3,
-        .Image => 4,
+        .Docker(.Container) => 1,
+        .Docker(.BuildCache) => 2,
+        .Docker(.Volume) => 3,
+        .Docker(.Image) => 4,
+        .Homebrew(.Cleanup) => 5,
+        .Homebrew(.Autoremove) => 6,
     }
 }
 
 /// The commands of other tools in one module's part of a cleanup plan. All of them are shown, in full:
 /// first those that clean folders, with these, then those that remove an item, by kind and the largest
-/// first.
+/// first. What a tool says that it would remove stands below its command.
 pub fn commands(p: Paint, name: str, list: Vec<mdoctor.tools.Command>, sizes: Map<str, u64>, home: str) -> str {
     let mine = [x.clone() for x in list if x.module == name && x.item is .None]
     let items = [x.clone() for x in list if x.module == name && x.item is .Some(_)]
@@ -400,7 +402,7 @@ pub fn commands(p: Paint, name: str, list: Vec<mdoctor.tools.Command>, sizes: Ma
     let out = "\n${p.bold(name)}${p.own(" — ")}$count\n"
     for x in mine {
         let covers = if x.item is .Some(item) { if item.shared { "${plain(item.label)}, which other images here are built on" } else { plain(item.label) } } else { "${x.what} in ${std.text.join([plain(mdoctor.text.tilde(d, home)) for d in x.filled], " and ")}" }
-        // Docker doesn't always know the size of an item.
+        // Docker doesn't always know the size of an item, and Homebrew gives none for packages.
         let amount = if x.item is .Some(item) && item.shared { "shared" } else if x.item is .Some(item) && !sizes.contains(item.label) { "unknown" } else { mdoctor.text.size(mdoctor.clean.command_size(x, sizes)) }
         // An item is described in words. Only a folder must break like a path.
         rows.push(if x.item is .Some(_) { [aligned(amount), words(covers)] } else { sized(amount, covers) })
@@ -408,6 +410,15 @@ pub fn commands(p: Paint, name: str, list: Vec<mdoctor.tools.Command>, sizes: Ma
         let size = ""
         std.text.push_pad_start(mut size, amount, 11, std.text.Char(' '))
         out.push("  $size  $covers\n               ${plain(x.line())}\n")
+        let .Some(item) = x.item else { continue }
+        for held in item.holds {
+            let part = if sizes.lookup(item.part(held)) is .Some(kb) { mdoctor.text.size(kb) } else { "" }
+            let shown = mdoctor.text.tilde(held, home)
+            rows.push([aligned(part), named(shown)])
+            let column = ""
+            std.text.push_pad_start(mut column, part, 11, std.text.Char(' '))
+            out.push("  $column  - ${plain(shown)}\n")
+        }
     }
     if p.styled { boxed(p, "$name: $count", ["Size", "What, and the command"], rows, []) } else { out }
 }
@@ -460,8 +471,14 @@ pub fn aside(p: Paint, s: str) -> str { if p.styled { line(p, s) } else { "\n$s\
 /// What it means that images of Docker go, if any of `list` removes one. Docker doesn't say which of them
 /// others are built on.
 pub fn base_images(p: Paint, list: Vec<mdoctor.tools.Command>) -> str {
-    if !(list.any { x => x.item is .Some(item) && item.kind == .Image }) { return "" }
+    if !(list.any { x => x.item is .Some(item) && item.kind == .Docker(.Image) }) { return "" }
     aside(p, "A Docker image that goes can be the base of others. These and their containers keep working, but before you can build on it again, you have to pull or build it again.")
+}
+
+/// What Homebrew leaves out of its own list, if `brew cleanup` is in `list`.
+pub fn unlisted(p: Paint, list: Vec<mdoctor.tools.Command>) -> str {
+    if !(list.any { x => x.item is .Some(item) && item.kind == .Homebrew(.Cleanup) }) { return "" }
+    aside(p, "Homebrew's cleanup also removes downloads that nothing refers to, lock files and .DS_Store files. Homebrew doesn't list these, and the size leaves them out.")
 }
 
 /// How much a cleanup would delete.

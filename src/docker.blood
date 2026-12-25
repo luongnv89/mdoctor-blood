@@ -103,7 +103,7 @@ pub fn look(w: Wanted, g: mdoctor.safety.Guard) -> Found needs { std.sys.Env, st
         return none
     }
     if !w.allowed { return nothing("MDOCTOR_DOCKER_SAFE_PRUNE is off") }
-    if g.allows_item() is .Some(r) { return nothing("nothing is deleted for this home directory: ${r.why()}") }
+    if g.allows_item() is .Some(r) { return nothing(r.why_nothing()) }
     let a = mdoctor.probe.Answers.new()
     mdoctor.probe.Batch.ask([endpoint_probe()], mut a)
     let e = match endpoint(a) {
@@ -571,7 +571,7 @@ priv fn command(module: str, argv: Vec<str>, item: mdoctor.tools.Item) -> mdocto
 priv fn Container.command(c: Container, e: str) -> mdoctor.tools.Command {
     let argv = remove(e, "container")
     argv.push(c.id.clone())
-    command("reclaim", argv, mdoctor.tools.Item { kind: .Container, id: c.id.clone(), label: "Docker container ${c.name} (${short(c.id)})" })
+    command("reclaim", argv, mdoctor.tools.Item { kind: .Docker(.Container), id: c.id.clone(), label: "Docker container ${c.name} (${short(c.id)})" })
 }
 
 priv fn Image.command(i: Image, module: str, e: str) -> mdoctor.tools.Command {
@@ -580,7 +580,7 @@ priv fn Image.command(i: Image, module: str, e: str) -> mdoctor.tools.Command {
     for r in i.references() { argv.push(r.clone()) }
     let name = if !i.tags.is_empty() { i.tags[0].clone() } else if !i.digests.is_empty() { "${digest_repository(i.digests[0])} without a tag" } else { "without a name" }
     let others = if i.tags.len() > 1 { " and ${i.tags.len() - 1} more tag(s)" } else { "" }
-    command(module, argv, mdoctor.tools.Item { kind: .Image, id: i.id.clone(), label: "Docker image $name$others (${short(i.id)})", after: i.users.clone(), shared: i.shared })
+    command(module, argv, mdoctor.tools.Item { kind: .Docker(.Image), id: i.id.clone(), label: "Docker image $name$others (${short(i.id)})", after: i.users.clone(), shared: i.shared })
 }
 
 pub const LOCAL_DRIVER: str = "local"
@@ -591,7 +591,7 @@ pub fn Volume.label(v: Volume) -> str { "Docker volume ${v.name}" }
 priv fn Volume.command(v: Volume, e: str) -> mdoctor.tools.Command {
     let argv = remove(e, "volume")
     argv.push(v.name.clone())
-    command("dev_caches", argv, mdoctor.tools.Item { kind: .Volume, id: v.name.clone(), label: v.label() })
+    command("dev_caches", argv, mdoctor.tools.Item { kind: .Docker(.Volume), id: v.name.clone(), label: v.label() })
 }
 
 /// The commands of `module` with the size of what each removes, in the order they run: a container goes
@@ -603,7 +603,7 @@ pub fn Found.commands(f: Found, module: str, reclaim: bool) -> Vec<(mdoctor.tool
         for i in f.images { v.push((i.command(module, f.endpoint), i.kb)) }
     }
     if module == "dev_caches" {
-        if f.cache_kb > 0 { v.push((command(module, prune_words(f.endpoint), mdoctor.tools.Item { kind: .BuildCache, id: "", label: "Docker build cache" }), .Some(f.cache_kb))) }
+        if f.cache_kb > 0 { v.push((command(module, prune_words(f.endpoint), mdoctor.tools.Item { kind: .Docker(.BuildCache), id: "", label: "Docker build cache" }), .Some(f.cache_kb))) }
         for i in f.images {
             if !reclaim && i.users.is_empty() { v.push((i.command(module, f.endpoint), i.kb)) }
         }
@@ -619,7 +619,7 @@ pub fn Found.commands(f: Found, module: str, reclaim: bool) -> Vec<(mdoctor.tool
 /// several names it takes away all but the last, or even all, although the image is in use.
 pub fn why_kept(x: mdoctor.tools.Command) -> Option<str> needs { mdoctor.probe.Batch } {
     let .Some(item) = x.item else { return .None }
-    if item.kind != .Image { return .None }
+    if item.kind != .Docker(.Image) { return .None }
     match still_free(x, item.id) {
         .Err(why) => .Some(why.clone()),
         .Ok(_) => .None,
@@ -660,11 +660,12 @@ priv fn missing(kind: Kind, name: str, r: mdoctor.probe.Reply) -> bool {
     r.err.lines().any { l => l.trim() == "Error response from daemon: $new" || l.trim() == "Error: $old" }
 }
 
-/// Whether the one thing that `x` names was not there any more when it ran, with the answer `r`.
+/// Whether the one thing of Docker that `x` names was not there any more when it ran, with the answer `r`.
 pub fn already_gone(x: mdoctor.tools.Command, r: mdoctor.probe.Reply) -> bool {
     let .Some(item) = x.item else { return false }
-    let names = [w.clone() for w in x.argv[5..] if item.kind != .Image || w != NO_PRUNE]
-    names.len() == 1 && missing(item.kind, names[0], r)
+    let .Docker(kind) = item.kind else { return false }
+    let names = [w.clone() for w in x.argv[5..] if kind != .Image || w != NO_PRUNE]
+    names.len() == 1 && missing(kind, names[0], r)
 }
 
 /// Whether the image `id` is still there after `x`, which ended well. Docker can take all its names

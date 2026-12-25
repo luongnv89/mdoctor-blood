@@ -414,6 +414,29 @@ test "one whitelisted path refuses the whole folder of a command" {
     }
 }
 
+test "the whitelist is asked about a path anywhere, also through links" {
+    for (line, path, want) in [
+        ("/opt/brew", "/opt/brew", true), ("/opt/brew/Cellar/renamed", "/opt/brew", true), ("/OPT/Brew/x", "/opt/brew", true), ("/opt", "/opt/brew", true), ("/opt/brew*", "/opt/brew", true),
+        ("/opt/brewer", "/opt/brew", false), ("/opt/brew/a", "/opt/brew/b", false), ("/opt/brew/a", "/opt/brew/ab", false),
+        // `linked` leads to the prefix, `cache` is a link in it to a folder at home, and `broken` leads nowhere.
+        ("/linked/Cellar", "/opt/brew", true), ("/opt/brew/Cellar", "/linked", true), ("/opt/brew/Cellar/x", "/linked/Cellar/x/1.0", true), ("~/.cache/uv", "/opt/brew/cache", true), ("/opt/brew/cache", "$HOME/.cache/uv", true),
+        ("/data", "/opt/brew/broken", false), ("/opt/brew/broken", "/opt/brew/broken", true), ("/data", "/opt/new/deep", false), ("/opt/new", "/opt/new/deep", true),
+        // Without a whitelist there is nothing to ask, but a path that can't be judged is never free.
+        ("", "/opt/brew", false), ("", "opt/brew", true), ("", "/opt/../brew", true), ("/data", "/", true),
+    ] {
+        provide { std.sys.MemFs } {
+            seed("$line\n")?
+            for d in ["$HOME/.cache/uv", "/opt/brew/Cellar/x/1.0"] { std.sys.Fs.make_dir_all(d)? }
+            for (to, from) in [("/opt/brew", "/linked"), ("$HOME/.cache/uv", "/opt/brew/cache"), ("/gone", "/opt/brew/broken")] { std.sys.Fs.symlink(to, from)? }
+            assert Guard.open(HOME, LIST).whitelisted(path) == want
+        }
+    }
+    provide { std.sys.MemFs } {
+        seed("not/absolute\n")?
+        assert Guard.open(HOME, LIST).whitelisted("/opt/brew") && Guard.open("", LIST).whitelisted("/opt/brew")
+    }
+}
+
 test "a command is refused for a folder that isn't what it seems" {
     provide { std.sys.MemFs } {
         seed("")?

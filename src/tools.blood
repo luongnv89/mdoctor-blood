@@ -25,6 +25,19 @@
 ///   the plan, which has only what is not in use, and Docker, which refuses a container or volume that is in use
 ///   again. It doesn't refuse every image that is, so mdoctor looks itself right before that command.
 /// - `docker builder prune` needs `--force` to skip its question (rule 4). No other command may have it.
+///
+/// Homebrew removes old versions and downloads, and packages that nothing needs. For such an `Item`:
+///
+/// - Its command can't be held to a folder (rule 1): Homebrew chooses what goes, and its settings files win
+///   over the environment. So the preview is Homebrew's own answer to `--dry-run`. The command runs only if
+///   that answer is the same after the user agreed and once more right before the run. Homebrew decides
+///   again when it runs, and some files are not in its answer: docs/safety.md says which.
+/// - mdoctor asks Homebrew where its folders are, only to leave more alone (rule 3). One whitelisted path
+///   in its prefix, Cellar or repository stops both commands. For `brew cleanup` its cache and each path
+///   in its answer count too. `Guard.allows` would refuse most of these, because they are not in the
+///   home folder.
+/// - A dry run can first download data that Homebrew itself needs, and no setting prevents that. One that
+///   takes too long means that the command is not offered.
 namespace mdoctor.tools
 
 /// Files that a command removes.
@@ -52,11 +65,18 @@ pub struct Tool {
     by_hand: str = ""
 }
 
+/// What an item is, by the tool that removes it.
+@derive(Copy, Eq)
+pub enum Kind {
+    Docker(mdoctor.docker.Kind)
+    Homebrew(mdoctor.homebrew.Kind)
+}
+
 /// Something with a name that a tool removes, instead of files in a folder.
 @derive(Eq)
 pub struct Item {
-    pub kind: mdoctor.docker.Kind
-    /// What the tool knows it by. Empty for the build cache: there is only one.
+    pub kind: Kind
+    /// What the tool knows it by. Empty when there is only one, such as the build cache.
     pub id: str
     /// What the preview, the log and a map of sizes call it.
     pub label: str
@@ -64,7 +84,15 @@ pub struct Item {
     pub after: Vec<str> = []
     /// It has no size of its own: its files are part of other items, which go before it.
     pub shared: bool = false
+    /// What the tool said that it would remove, without sizes. It is compared too, so a command whose list
+    /// has changed since the preview is dropped.
+    pub holds: Vec<str> = []
+    /// The paths that the whitelist must not protect, nor anything in them.
+    pub paths: Vec<str> = []
 }
+
+/// What a map of sizes calls `held`, one of the things in `i.holds`.
+pub fn Item.part(i: Item, held: str) -> str { "${i.label}: $held" }
 
 /// A command that the preview shows and a forced run starts. It is compared with one of a later plan,
 /// so it holds no size. An item that starts or stops being `shared` in between is left alone.
@@ -237,16 +265,25 @@ pub fn removable(dirs: Vec<str>, parts: Vec<Part>, limit: u64) -> u64 needs { st
     n
 }
 
+/// The program that `c` starts: the first word that is neither `env` nor a variable for it.
+priv fn Command.program(c: Command) -> str {
+    let word = c.argv.find { w => w != "env" && !w.contains("=") } ?? ""
+    std.path.file_name(word) ?? ""
+}
+
 /// Programs that give root.
 priv const BECOME_ROOT: [str; 3] = ["sudo", "doas", "su"]
 
 /// Why mdoctor doesn't run `c` whatever its folders are. The options that turn off a check are called
 /// `--force` in npm, uv and pnpm, and `--force-pkgs-dirs` in conda. Only `docker builder prune` may
 /// have one, in exactly the form that mdoctor gives it: there it skips the question. An image must be
-/// removed with `--no-prune`, or Docker also removes others that the preview doesn't name.
+/// removed with `--no-prune`, or Docker also removes others that the preview doesn't name. Homebrew gets
+/// no other words than those that `mdoctor.homebrew` has for the item.
 pub fn Command.refused(c: Command) -> Option<str> {
     if c.argv.len() > 4 && c.argv[4].starts_with("unix://") && c.argv == mdoctor.docker.prune_words(c.argv[4]) { return .None }
-    if c.item is .Some(item) && item.kind == .Image && (c.argv.len() < 7 || c.argv[5] != mdoctor.docker.NO_PRUNE) { return .Some("without '${mdoctor.docker.NO_PRUNE}' it can remove more than one image") }
+    if c.item is .Some(item) && item.kind == .Docker(.Image) && (c.argv.len() < 7 || c.argv[5] != mdoctor.docker.NO_PRUNE) { return .Some("without '${mdoctor.docker.NO_PRUNE}' it can remove more than one image") }
+    let brew: Vec<str> = if c.item is .Some(item) && item.kind is .Homebrew(kind) { kind.words() } else { [] }
+    if (!brew.is_empty() || c.program() == "brew") && c.argv != brew { return .Some("it is not a command that mdoctor has for Homebrew") }
     for word in c.argv {
         if word == "-f" || word.starts_with("--force") { return .Some("'$word' turns off a check of the tool") }
         for program in BECOME_ROOT {
@@ -258,7 +295,7 @@ pub fn Command.refused(c: Command) -> Option<str> {
 
 /// Why a command must not run.
 pub struct Blocked {
-    /// The folder that is the reason, or the first one, or the label of the item.
+    /// The folder or path that is the reason, or the first one, or the label of the item.
     pub folder: str
     /// Nothing is there any more.
     pub gone: bool = false
@@ -269,9 +306,11 @@ pub struct Blocked {
 /// Whether `c` may run right now: `.None`, or what is in the way.
 pub fn Command.blocked(c: Command, g: mdoctor.safety.Guard) -> Option<Blocked> needs { std.sys.Fs } {
     if c.refused() is .Some(why) { return .Some(Blocked { folder: c.place(), why, step: "Please report this as a bug in mdoctor." }) }
-    if c.item is .Some(_) {
-        let .Some(r) = g.allows_item() else { return .None }
-        return .Some(Blocked { folder: c.place(), why: r.why(), step: r.next_step() })
+    if c.item is .Some(item) {
+        if g.allows_item() is .Some(r) { return .Some(Blocked { folder: c.place(), why: r.why(), step: r.next_step() }) }
+        let .Some(path) = item.paths.find { p => g.whitelisted(p) } else { return .None }
+        let r = mdoctor.safety.Refusal.Whitelisted
+        return .Some(Blocked { folder: path, why: r.why(), step: r.next_step() })
     }
     for d in c.folders {
         match g.allows(d) {
@@ -327,7 +366,10 @@ pub fn Command.probe(c: Command) -> mdoctor.probe.Probe { mdoctor.probe.Probe { 
 pub fn Command.problem(c: Command, r: mdoctor.probe.Reply, before: u64, after: u64) -> Option<str> {
     if !r.started { return .Some("the command could not be started") }
     if r.timed_out { return .Some("the command was stopped after ${SECS / 60} minutes") }
-    if r.code != 0 { return .Some("the command failed: ${mdoctor.view.plain(mdoctor.probe.complaint(c.probe(), r))}") }
+    if r.code != 0 {
+        let brew = c.item is .Some(item) && item.kind is .Homebrew(_)
+        return .Some("the command failed: ${mdoctor.view.plain(if brew { mdoctor.homebrew.complaint(c.probe(), r) } else { mdoctor.probe.complaint(c.probe(), r) })}")
+    }
     if after >= before { return .Some("the command ended without an error, but removed nothing") }
     .None
 }
