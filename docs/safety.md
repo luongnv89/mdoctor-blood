@@ -6,7 +6,7 @@ What `mdoctor clean` can delete, how to protect a path from it, and what to do w
 
 This page is about this program, not about the original mdoctor, which cleans more and has other rules. Both are called `mdoctor`. `mdoctor version` must end with `(Blood)`. If you built this one yourself, use its path, such as `./mdoctor`.
 
-`mdoctor clean --force` is the only command that deletes files mdoctor didn't make itself, or lets another tool do it. `mdoctor fix` only prints commands, and the checks and the whitelist below don't cover those when you run them. The exception is `mdoctor clean` itself, which `mdoctor fix disk` prints with `--force`.
+`mdoctor clean --force` is the only command that deletes files mdoctor didn't make itself, or lets another tool do it. `mdoctor fix` only prints commands, and the checks and the whitelist below don't cover those when you run them. The exception is `mdoctor clean` itself, which `mdoctor fix disk` prints with `--force`. `mdoctor fix disk` exists on a Mac only.
 
 ## What can be deleted
 
