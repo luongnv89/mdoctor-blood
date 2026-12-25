@@ -2355,11 +2355,13 @@ test "a history that can't be read is not overwritten" {
         mdoctor.history.save("/h", e)?
         let file = mdoctor.history.file("/h")
         let damaged = std.sys.Fs.read(file)?
-        provide { std.sys.Fs.Unreadable } { assert (try mdoctor.history.save("/h", e)) is .Err(_) }
+        let unread: Option<()> = provide { std.sys.Fs.Unreadable } { try mdoctor.history.save("/h", e) }
+        assert unread is .None
         assert std.sys.Fs.read(file)? == damaged
         damaged.push(0xff)
         std.sys.Fs.write(file, damaged)?
-        assert (try mdoctor.history.save("/h", e)) is .Err(_)
+        let not_text: Option<()> = try mdoctor.history.save("/h", e)
+        assert not_text is .None
         assert std.sys.Fs.read(file)? == damaged
     }
 }

@@ -115,7 +115,7 @@ $ mdoctor check -m disk --json --debug > report.json
 
 `result` is `exit:` with the exit status, `timed-out`, `not-started` or `stopped` (by a signal to mdoctor). Programs that run together are listed when all of them have ended.
 
-A full check pings 1.1.1.1 and github.com, looks up google.com, and asks your package managers for updates. It saves the score in `~/.mdoctor-blood/history.jsonl` and a [report](#report).
+A full check pings 1.1.1.1 and github.com, looks up google.com, and asks your package managers for updates. It saves the score in `~/.mdoctor-blood/history.jsonl` and a [report](#report). If the score can't be saved, mdoctor says why and what to do on stderr. The earlier scores and the exit status don't change.
 
 ### Report
 

@@ -307,8 +307,27 @@ priv fn check(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>,
 priv fn keep(a: Args, h: mdoctor.host.Host, p: mdoctor.view.Paint, sections: Vec<mdoctor.report.Section>, score: mdoctor.report.Score, answers: mdoctor.probe.Answers, now: str, hostname: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if !a.module.is_empty() || h.home.is_empty() { return }
     let e = mdoctor.history.Entry { timestamp: now.clone(), score: score.score, rating: score.rating.clone(), warnings: score.warnings, failures: score.failures }
-    if (try mdoctor.history.save(h.home, e)) is .Err(_) { std.sys.Stdio.eprintln("mdoctor: could not save the score history") }
+    try { mdoctor.history.save(h.home, e)? } catch {
+        std.sys.IoError { kind, .. } => unsaved_score(h.home, kind.message(), save_again(kind)),
+        std.Malformed { .. } => unsaved_score(h.home, "not UTF-8 text", "Move this file to another folder to keep the earlier runs. The next full check starts a new one."),
+    }
     keep_report(a, h, p, mdoctor.markdown.render(sections, score, answers, now, hostname))?
+}
+
+/// Says why the score can't be saved and what to do. Like a report that can't be saved, it is only a
+/// message.
+priv fn unsaved_score(home: str, why: str, step: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("mdoctor: could not save the score history ${mdoctor.view.plain(mdoctor.history.file(home))}: $why. $step")
+}
+
+/// What to do before the next score can be saved. It must not cost the user the earlier runs.
+priv fn save_again(kind: std.sys.IoKind) -> str {
+    match kind {
+        // The folder can be what lacks the permission.
+        .Denied => "Make sure that your user can read and write this file and the folder that holds it, then run 'mdoctor check' again.",
+        .Other { code } if code == std.os.ENOSPC => "Free some space on this disk, then run 'mdoctor check' again.",
+        _ => "The earlier runs were not changed. Look at this file, the folder that holds it and the disk, then run 'mdoctor check' again.",
+    }
 }
 
 /// Saves `report` and says where it is, except in JSON output. A report that can't be saved is only
