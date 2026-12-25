@@ -100,6 +100,24 @@ priv fn padded(c: Cell, cells: u64) -> Cell { Cell { text: "${c.text}${std.text.
 
 priv fn broken(c: Cell, room: u64) -> Vec<str> { if c.exact { cut(c.text, room) } else { wrap(c.text, room) } }
 
+/// The width of each column of a table with at least one row, and the cells before the last column.
+priv fn columns(head: Vec<str>, rows: Vec<Vec<Cell>>) -> (Vec<u64>, u64) {
+    let widths: Vec<u64> = [if head.is_empty() { 0 } else { width(head[i]) } for i in 0..rows[0].len()]
+    for r in rows {
+        for i in 0..widths.len() { widths[i] = std.num.max(widths[i], width(r[i].text)) }
+    }
+    let before: u64 = 0
+    for i in 0..widths.len() - 1 { before += widths[i] + GAP }
+    (widths, before)
+}
+
+/// Whether `table` keeps these rows in columns.
+pub fn fits(p: mdoctor.view.Paint, head: Vec<str>, rows: Vec<Vec<Cell>>) -> bool {
+    if rows.is_empty() { return true }
+    let (widths, before) = columns(head, rows)
+    before + std.num.min(widths[widths.len() - 1], LAST_COLUMN) <= room(p)
+}
+
 /// The lines of a table; `head` may be empty. All rows have the same number of cells. Only the last
 /// column wraps. Where there is no room for that, each row, also `head`, becomes a block: its last
 /// cell goes below the others.
@@ -109,13 +127,8 @@ pub fn table(p: mdoctor.view.Paint, head: Vec<str>, rows: Vec<Vec<Cell>>) -> Vec
     let last = rows[0].len() - 1
     let all: Vec<Vec<Cell>> = if head.is_empty() { [] } else { [[cell(.Bold, h) for h in head]] }
     for r in rows { all.push(r.clone()) }
-    let widths: Vec<u64> = [0 for _ in 0..last + 1]
-    for r in all {
-        for i in 0..last + 1 { widths[i] = std.num.max(widths[i], width(r[i].text)) }
-    }
-    let before: u64 = 0
-    for i in 0..last { before += widths[i] + GAP }
-    if before + std.num.min(widths[last], LAST_COLUMN) > room(p) { return blocks(p, all) }
+    if !fits(p, head, rows) { return blocks(p, all) }
+    let (widths, before) = columns(head, rows)
     for r in all {
         let line: Vec<Cell> = []
         for i in 0..last { line.push(padded(r[i], widths[i] + GAP)) }

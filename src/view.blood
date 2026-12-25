@@ -559,7 +559,8 @@ pub fn info(p: Paint, hostname: str, sections: Vec<mdoctor.report.Section>, tool
 priv const METERS_FROM: u64 = 110
 
 /// The newest `n` runs, oldest first. In a pipe each is one record of six fields separated by tabs;
-/// what else there is to say is up to the caller, so that nothing but records goes there.
+/// what else there is to say is up to the caller, so that nothing but records goes there. A terminal
+/// that is too narrow for the table gets it without the ratings, then also without the findings.
 pub fn history(p: Paint, all: Vec<mdoctor.history.Entry>, n: u64) -> str {
     let from = all.len() - std.num.min(n, all.len())
     if !p.styled {
@@ -587,7 +588,16 @@ pub fn history(p: Paint, all: Vec<mdoctor.history.Entry>, n: u64) -> str {
     // One run has no trend: "same" would contradict its change.
     if from + 1 < all.len() { notes.push(words("Trend over these ${all.len() - from} runs: ${moved(mdoctor.history.change(all[from].score, all[all.len() - 1].score)).text}")) }
     if mdoctor.history.dropped(all) is .Some(drop) { notes.push(tinted(.Yellow, drop)) }
-    boxed(p, "Score history (last ${all.len() - from} of ${all.len()})", head, rows, notes)
+    let title = "Score history (last ${all.len() - from} of ${all.len()})"
+    let fewer: Vec<Vec<str>> = [[], ["Rating"], ["Rating", "Findings"]]
+    for without in fewer {
+        // By heading, not by position: only a wide terminal has the column of the meters.
+        let kept: Vec<u64> = [i for i in 0..head.len() if !without.contains(head[i])]
+        let names: Vec<str> = [head[i].clone() for i in kept]
+        let cells: Vec<Vec<mdoctor.layout.Cell>> = [[r[i].clone() for i in kept] for r in rows]
+        if mdoctor.layout.fits(p, names, cells) { return boxed(p, title, names, cells, notes) }
+    }
+    boxed(p, title, head, rows, notes)
 }
 
 /// A change of the score, in words.
