@@ -65,7 +65,7 @@ The new program is downloaded with `curl` into a private folder beside the insta
 curl -fsSL https://raw.githubusercontent.com/luongnv89/mdoctor-blood/main/uninstall.sh | sh
 ```
 
-Add the same `--name` and `--dir` if you chose them. This removes the program and nothing else. Your scores, the [reports](#report) and the cleanup log in `~/.mdoctor-blood` and your whitelist in `~/.config/mdoctor`, which the original also uses, are kept.
+Add the same `--name` and `--dir` if you chose them. This removes the program and nothing else. Your scores, the [reports](#report) and the cleanup log in `~/.mdoctor-blood` and your whitelist and scope file in `~/.config/mdoctor`, which the original also uses, are kept.
 
 ### Build from source
 
@@ -182,10 +182,12 @@ These work as in the original. An option wins over its variable, and an empty va
 |---|---|
 | `MDOCTOR_ASSUME_YES` | `true` skips the question of `clean --force`, like `--yes`. Without `--force` it changes nothing |
 | `DAYS_OLD_OVERRIDE` | Age limit in whole days for `clean`, like `--days` |
+| `DAYS_OLD_NODE_MODULES` | Age limit in whole days for [`node_modules` in your projects](docs/safety.md#old-node_modules), 30 without it. It wins over `--days` and the one above, which can only make this limit longer |
 | `MDOCTOR_DOCKER_SAFE_PRUNE` | `false` makes `clean` leave everything of [Docker](docs/safety.md#docker) alone. Without it, `clean` can remove containers, images and build cache |
 | `MDOCTOR_ALLOW_DOCKER_PRUNE` | `true` makes `dev_caches` also delete the Docker volumes that no container uses. Without it, `clean` only lists them. It has no effect when the one above is `false` |
 | `MDOCTOR_ALLOW_SIMULATOR_PRUNE` | `true` makes `xcode` also delete the [simulators](docs/safety.md#simulators) on older runtimes. Without it, `clean` only lists them |
 | `MDOCTOR_CLEANUP_WHITELIST_FILE` | Whitelist to use instead of `~/.config/mdoctor/cleanup_whitelist` |
+| `MDOCTOR_CLEANUP_SCOPE_FILE` | [Scope file](docs/safety.md#the-scope-file) to use instead of `~/.config/mdoctor/cleanup_scope.conf`. It must exist |
 | `MDOCTOR_DEBUG` | `true` does the same as `--debug` |
 | `NO_COLOR`, `MDOCTOR_NO_COLOR` | Any value turns colors off, like `--no-color`. The boxes stay, and every status is also a word |
 | `FORCE_COLOR` | Any value but `0`, `false`, `no` and `off` writes colors also to a pipe or with `TERM=dumb`. The two above win over it. A pipe still gets no boxes |
@@ -195,7 +197,7 @@ These work as in the original. An option wins over its variable, and an empty va
 
 For on and off, `true`, `1`, `yes` and `y` mean on, and `false`, `0`, `no` and `n` mean off, in any case.
 
-A value of the first five that can't be understood stops `clean` with status 2, also in a preview. In `MDOCTOR_DEBUG` it is reported and ignored.
+A value of the first six that can't be understood stops `clean` with status 2, also in a preview. In `MDOCTOR_DEBUG` it is reported and ignored.
 
 `MDOCTOR_PREFLIGHT_ONLY` stops the original before it deletes. This version has no such step, so `clean --force` is refused while it is on.
 
@@ -206,7 +208,7 @@ A value of the first five that can't be understood stops `clean` with status 2, 
 | Status | Meaning |
 |---|---|
 | 0 | Done. Also a preview, a cancelled menu, a "no" to the question whether to delete, and `check`, `diagnose` or `benchmark` whatever they find, also when a benchmark test failed or was skipped |
-| 1 | Something failed: a file could not be read or deleted, `history` could not read the saved scores, a tool could not clean its cache, `sudo` refused, Docker, Homebrew or Xcode could not remove something, the whitelist can't be used, a benchmark could not remove its test files, or an update failed. Also `clean --force` when nobody answered the question or there was no terminal to ask it |
+| 1 | Something failed: a file could not be read or deleted, `history` could not read the saved scores, a tool could not clean its cache, `sudo` refused, Docker, Homebrew or Xcode could not remove something, the whitelist or the scope file can't be used, a benchmark could not remove its test files, or an update failed. Also `clean --force` when nobody answered the question or there was no terminal to ask it |
 | 2 | Wrong command line, unknown command or module, wrong answer to the menu, a key for `--items` that is not in the list, or a variable that `clean` can't understand. Nothing was done |
 | 129, 130, 131, 143 | A HUP, INT (Ctrl-C), QUIT or TERM signal stopped `benchmark` or `update`, or `clean --force` while a tool cleaned its cache |
 
@@ -236,9 +238,9 @@ Where a tool has a command that cleans its own cache, and that command can be he
 
 mdoctor's own deleting is all in [`src/safety.blood`](src/safety.blood). A benchmark and an update remove only the files they made. For everything else there is one function, and it removes a path only if:
 
-- it is strictly inside one of 15 known cache, log or trash folders in your home directory, or an Android emulator that you named, after links in its parent folders are resolved
+- it is strictly inside one of 15 known cache, log or trash folders in your home directory, or an Android emulator that you named, or a folder called `node_modules` in one of your project folders, after links in its parent folders are resolved
 - it is not a protected folder, not a symbolic link, not in a cache that only its tool may clean, and not in `~/.cache/huggingface` or `~/.ollama`
-- your whitelist covers neither it nor anything inside it
+- your whitelist covers neither it nor anything inside it, and your scope file doesn't keep it if it is in a project
 - you passed `--force` and confirmed
 
 A command of a tool follows the same rules, in [`src/tools.blood`](src/tools.blood):
@@ -269,6 +271,8 @@ On Linux, crash reports and core dumps in `/var/crash` and `/var/lib/systemd/cor
 After you confirm, mdoctor plans again and deletes only what is in both plans, and runs only the commands that are in both. An app you opened in the meantime keeps its cache.
 
 To protect a path, add it to `~/.config/mdoctor/cleanup_whitelist`, one per line. This is the same file the original uses. Then look for "protected by your whitelist" in a [preview](docs/safety.md#protect-a-path): a comment behind a path or a typing mistake gives no message, and the path isn't protected. If a line is not a full path, mdoctor refuses to clean anything.
+
+`dev_caches` also deletes the `node_modules` in your project folders that were not changed for more than 30 days, also when you still use the project. `npm install` brings them back. `~/.config/mdoctor/cleanup_scope.conf`, which the original uses too, says where mdoctor looks for them and which it keeps. [How that works](docs/safety.md#old-node_modules).
 
 If something can't be deleted, mdoctor shows the reason and what to look at next, and goes on with the rest. A folder that could not be deleted may still have lost part of its contents.
 
@@ -322,7 +326,8 @@ Other differences:
 - **Simulators are deleted one at a time.** The original runs `simctl delete unavailable`, which chooses itself what goes. This version names each simulator, and shows it first.
 - **AI models are only listed.** The original deletes the models of Hugging Face and Ollama that you name with `--items`. This version leaves that to you, with [the command](docs/safety.md#ai-models-are-only-listed).
 - **Unused system packages are only listed.** The original removes them with `apt` or `pacman`. This version only cleans the caches, and [says why](docs/safety.md#why-packages-are-only-listed). It never asks for your password, so an unattended `clean --force --yes` without the right to use `sudo` ends with status 1 when there is something in the package cache to clean.
-- **Some cleanups are left out.** Git worktrees, old `node_modules` and build output.
+- **Some cleanups are left out.** Git worktrees and build output.
+- **The scope file is read more strictly.** The original ignores a line that it doesn't know, and uses its defaults when it can't read the file. This version then cleans nothing, because that line can be the one that keeps a folder. It also doesn't make the file for you, and an `EXCLUDE_GLOB` keeps [a little more](docs/safety.md#the-scope-file).
 - **Exit status 2 for a wrong command line.** The original mostly uses 1.
 - **An answer from a pipe doesn't count.** `echo y | mdoctor clean --force` is refused with status 1. Use `--yes` or `MDOCTOR_ASSUME_YES=true`.
 - **An unclear `MDOCTOR_ASSUME_YES` stops the run.** The original warns and asks.

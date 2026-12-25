@@ -14,8 +14,6 @@ priv const FIND_SECS: u64 = 60
 /// This many folders get a next step of their own, the largest first.
 priv const MAX_STEPS: u64 = 8
 
-/// Project folders searched for dependencies and build output.
-priv const PROJECT_DIRS: [str; 6] = ["Projects", "projects", "code", "workspace", "dev", "src"]
 /// Folders with the dependencies of a project.
 priv const DEPS: [str; 3] = ["node_modules", "venv", ".venv"]
 /// Folders with build output, each with a file that must be beside it. A folder that is only called
@@ -131,7 +129,7 @@ priv fn project_dirs(h: mdoctor.host.Host) -> Vec<str> needs { std.sys.Fs } { pr
 priv fn project_entries(h: mdoctor.host.Host, links: bool) -> Vec<str> needs { std.sys.Fs } {
     let v: Vec<str> = []
     let ids: Vec<str> = []
-    for d in PROJECT_DIRS {
+    for d in mdoctor.scope.PROJECT_DIRS {
         let path = "${h.home}/$d"
         let .Some(st) = (try std.sys.Fs.lstat(path)).ok() else { continue }
         let id = "${st.dev}:${st.inode}"

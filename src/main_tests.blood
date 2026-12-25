@@ -240,8 +240,8 @@ test "the help names the size of the file that the benchmark writes" {
 test "options and notes are in all help and on the page of their command" {
     let notes = [
         ("check", "--json"), ("clean", "--interactive"), ("clean", "--days N"), ("update", "--check"), ("version", "--no-color"), ("version", "--debug"), ("list", "FORCE_COLOR=1"),
-        ("clean", "DAYS_OLD_OVERRIDE"), ("clean", "MDOCTOR_ASSUME_YES"), ("clean", "MDOCTOR_CLEANUP_WHITELIST_FILE"),
-        ("clean", "\nCleanup settings (environment variables):\n  DAYS_OLD_OVERRIDE              A number: the same as --days\n  MDOCTOR_ASSUME_YES             true: the same as --yes\n  MDOCTOR_DOCKER_SAFE_PRUNE      false: leave all data of Docker alone\n  MDOCTOR_ALLOW_DOCKER_PRUNE     true: also delete the Docker volumes that no container uses (dev_caches)\n  MDOCTOR_ALLOW_SIMULATOR_PRUNE  true: also delete the simulators on older runtimes (xcode, on a Mac)\n\n"),
+        ("clean", "DAYS_OLD_OVERRIDE"), ("clean", "MDOCTOR_ASSUME_YES"), ("clean", "MDOCTOR_CLEANUP_WHITELIST_FILE"), ("clean", "MDOCTOR_CLEANUP_SCOPE_FILE"), ("clean", "~/.config/mdoctor/cleanup_scope.conf"),
+        ("clean", "\nCleanup settings (environment variables):\n  DAYS_OLD_OVERRIDE              A number: the same as --days\n  DAYS_OLD_NODE_MODULES          A number: age limit in days for node_modules in projects (dev_caches, default 30)\n  MDOCTOR_ASSUME_YES             true: the same as --yes\n  MDOCTOR_DOCKER_SAFE_PRUNE      false: leave all data of Docker alone\n  MDOCTOR_ALLOW_DOCKER_PRUNE     true: also delete the Docker volumes that no container uses (dev_caches)\n  MDOCTOR_ALLOW_SIMULATOR_PRUNE  true: also delete the simulators on older runtimes (xcode, on a Mac)\n\n"),
         ("clean", "~/.config/mdoctor/cleanup_whitelist"), ("clean", "~/.mdoctor-blood/cleanup.jsonl"), ("check", "~/.mdoctor-blood/report.md"), ("check", "~/.mdoctor-blood/report.1.md"),
         ("benchmark", "MDOCTOR_BENCH_HOST"), ("benchmark", "(default example.com)"), ("benchmark", "MDOCTOR_BENCH_DIR"), ("benchmark", "256 MB"),
     ]
@@ -315,7 +315,7 @@ test "the menu lists this machine's cleanup modules and says what the run does" 
         }
     }
     let linux = mdoctor.view.menu(plain, select(mdoctor.registry.modules(.Debian), .Clean, ""), false)
-    assert linux.contains("   7  dev_caches     Developer package caches, Homebrew, unused Docker data\n   8  reclaim        Stopped Docker containers, unused images\n   9  apt            Package cache of APT; only lists unused packages\n  10  large_items    Lists AI models, and Android emulators and Docker volumes, which --items can delete\n") && !linux.contains("xcode")
+    assert linux.contains("   7  dev_caches     Developer package caches, old node_modules, Homebrew, unused Docker data\n   8  reclaim        Stopped Docker containers, unused images\n   9  apt            Package cache of APT; only lists unused packages\n  10  large_items    Lists AI models, and Android emulators and Docker volumes, which --items can delete\n") && !linux.contains("xcode")
 }
 
 /// What one run of `mdoctor clean` did.
@@ -451,6 +451,8 @@ test "a setting for deleting that can't be understood stops every run" {
         ("DAYS_OLD_OVERRIDE", "-1", "DAYS_OLD_OVERRIDE must be a whole number of days, not '-1'"),
         ("DAYS_OLD_OVERRIDE", "+5", "DAYS_OLD_OVERRIDE must be a whole number of days, not '+5'"),
         ("DAYS_OLD_OVERRIDE", "7d", "DAYS_OLD_OVERRIDE must be a whole number of days, not '7d'"),
+        ("DAYS_OLD_NODE_MODULES", "x", "DAYS_OLD_NODE_MODULES must be a whole number of days, not 'x'"),
+        ("DAYS_OLD_NODE_MODULES", "-1", "DAYS_OLD_NODE_MODULES must be a whole number of days, not '-1'"),
         ("MDOCTOR_DOCKER_SAFE_PRUNE", "off", "MDOCTOR_DOCKER_SAFE_PRUNE must be true or false, not 'off'"),
         ("MDOCTOR_ALLOW_DOCKER_PRUNE", "all\n", "MDOCTOR_ALLOW_DOCKER_PRUNE must be true or false, not 'all?'"),
         ("MDOCTOR_ALLOW_SIMULATOR_PRUNE", "old", "MDOCTOR_ALLOW_SIMULATOR_PRUNE must be true or false, not 'old'"),
@@ -462,7 +464,7 @@ test "a setting for deleting that can't be understood stops every run" {
             assert r.err == "mdoctor: $why. Nothing was deleted.\n"
         }
         // Not UTF-8: that is a wrong value, not a variable that isn't set.
-        for name in ["MDOCTOR_ASSUME_YES", "DAYS_OLD_OVERRIDE", "MDOCTOR_CLEANUP_WHITELIST_FILE", "MDOCTOR_DOCKER_SAFE_PRUNE", "MDOCTOR_ALLOW_DOCKER_PRUNE", "MDOCTOR_ALLOW_SIMULATOR_PRUNE"] {
+        for name in ["MDOCTOR_ASSUME_YES", "DAYS_OLD_OVERRIDE", "DAYS_OLD_NODE_MODULES", "MDOCTOR_CLEANUP_WHITELIST_FILE", "MDOCTOR_CLEANUP_SCOPE_FILE", "MDOCTOR_DOCKER_SAFE_PRUNE", "MDOCTOR_ALLOW_DOCKER_PRUNE", "MDOCTOR_ALLOW_SIMULATOR_PRUNE"] {
             let r = provide { Machine, std.sys.Env.Overlay(std.sys.EnvPatch.set_bytes(std.sys.EnvPatch.new(), name, [49, 255])?) } { cleaned(line, "", false)? }
             assert r.status == 2 && r.trash && r.npm && r.out == "" && r.err.starts_with("mdoctor: $name ")
         }
@@ -504,6 +506,212 @@ test "MDOCTOR_CLEANUP_WHITELIST_FILE names the whitelist, and empty means the us
             let r = cleaned("clean --force --yes", "", false)?
             assert r.status == 0 && r.trash == trash && r.npm == npm
         }
+    }
+}
+
+/// Puts a package in the `node_modules` of each of `names` in the home folder, unchanged for `days` days.
+priv fn packages(names: Vec<str>, days: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let at = std.sys.FileTime.At(std.time.Timestamp { ns: std.sys.Clock.wall().ns - days * 86_400_000_000_000 })
+    for n in names {
+        std.sys.Fs.make_dir_all("/home/ada/$n/node_modules/left-pad")?
+        std.sys.write_text("/home/ada/$n/package.json", "{}")?
+        std.sys.Fs.set_times("/home/ada/$n/node_modules", at, at)?
+    }
+}
+
+/// The projects among `names` whose `node_modules` is still there.
+priv fn installed(names: Vec<str>) -> Vec<str> needs { std.sys.Fs } { [n.clone() for n in names if std.sys.Fs.exists("/home/ada/$n/node_modules/left-pad") ?? false] }
+
+priv fn configure(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/home/ada/.config/mdoctor")?
+    std.sys.write_text("/home/ada/.config/mdoctor/$file", text)?
+}
+
+test "old node_modules are listed and deleted, and the folder that holds them stays" {
+    let old: Vec<str> = ["code/app", "Projects/a/b/c/d", "src"]
+    // Too new, too deep, in no project folder, and of Git, for a branch of that name.
+    let kept: Vec<str> = ["code/new", "Projects/a/b/c/d/e", "Documents/app", "code/app/.git/refs/heads"]
+    for (line, gone) in [("clean -m dev_caches", false), ("clean --force --yes -m dev_caches", true), ("clean --force --yes", true), ("clean --force --yes -m caches", false)] {
+        provide { Machine } {
+            packages(old, 31)?
+            packages(kept, 40)?
+            packages(["code/new"], 30)?
+            // Old, but inside one that isn't: the package there still needs it.
+            packages(["code/new/node_modules/left-pad"], 40)?
+            packages(["code/new"], 30)?
+            let r = cleaned(line, "", false)?
+            assert r.status == 0 && installed(old).len() == (if gone { 0 } else { old.len() }) && installed(kept) == kept
+            assert installed(["code/new/node_modules/left-pad"]).len() == 1
+            for n in old { assert std.sys.Fs.exists("/home/ada/$n/package.json")? && r.out.contains("  ~/$n/node_modules\n") == (line != "clean --force --yes -m caches") }
+            for n in kept { assert !r.out.contains("~/$n/node_modules") }
+        }
+    }
+}
+
+test "DAYS_OLD_NODE_MODULES is the age limit for node_modules, and --days can only make the usual one longer" {
+    // (variable, options, oldest that stays, newest that goes)
+    let cases: Vec<(str, str, i64, i64)> = [("", "", 30, 31), ("60", "", 60, 61), ("7", "", 7, 8), ("0", "", 0, 1), ("", "--days 1", 30, 31), ("", "--days 90", 90, 91), ("7", "--days 90", 7, 8), ("60", "--days 1", 60, 61)]
+    for (value, options, stays, goes) in cases {
+        provide { Machine, std.sys.Env.Overlay(one("DAYS_OLD_NODE_MODULES", value)?) } {
+            packages(["code/new"], stays)?
+            packages(["code/old"], goes)?
+            assert cleaned("clean --force --yes -m dev_caches $options", "", false)?.status == 0
+            assert installed(["code/new", "code/old"]) == ["code/new"]
+        }
+    }
+}
+
+test "the scope file says where node_modules are looked for and which are kept" {
+    let all: Vec<str> = ["code/app", "work/app", "work/keep/web", "work/other"]
+    let cases: Vec<(str, Vec<str>)> = [
+        ("", ["code/app"]), ("# INCLUDE_PATH=~/work\n", ["code/app"]), ("INCLUDE_PATH=~/work\nEXCLUDE_GLOB=*keep*/node_modules*\n", ["work/app", "work/other"]),
+        ("INCLUDE_PATH=~/work/app\nINCLUDE_PATH=~/code\n", ["code/app", "work/app"]), ("INCLUDE_PATH=~/work\nINCLUDE_PATH=~/work/app\nEXCLUDE_GLOB=~/work/[ko]*\n", ["work/app"]),
+        ("EXCLUDE_GLOB=*\n", []), ("INCLUDE_PATH=~/gone\n", []),
+    ]
+    for (text, gone) in cases {
+        // The usual file, and another one that wins over it.
+        for (value, usual, mine) in [("", text.clone(), "nonsense"), ("/home/ada/mine", "nonsense", text.clone())] {
+            provide { Machine, std.sys.Env.Overlay(one("MDOCTOR_CLEANUP_SCOPE_FILE", value)?) } {
+                packages(all, 40)?
+                configure("cleanup_scope.conf", usual)?
+                std.sys.write_text("/home/ada/mine", mine)?
+                let r = cleaned("clean --force --yes -m dev_caches", "", false)?
+                assert r.status == 0 && installed(all) == [n.clone() for n in all if !gone.contains(n)]
+                if text.contains("keep") { assert r.out.contains("  ~/work/keep/web/node_modules — kept by your scope file\n") }
+                if text.contains("gone") { assert r.out.contains("  ~/gone — not searched for projects") }
+            }
+        }
+    }
+}
+
+test "a project that two lines of the scope file name is listed once, and kept under both names" {
+    let all: Vec<str> = ["work/app", "work/keep"]
+    // (scope file, what goes)
+    let cases: Vec<(str, Vec<str>)> = [
+        ("INCLUDE_PATH=~/work\nINCLUDE_PATH=~/link/keep\n", all.clone()), ("INCLUDE_PATH=~/work\nINCLUDE_PATH=~/link/keep\nEXCLUDE_GLOB=*/link/keep/*\n", ["work/app"]),
+        ("INCLUDE_PATH=~/work/keep\nINCLUDE_PATH=~/link/keep\nEXCLUDE_GLOB=*/link/keep/*\n", []), ("INCLUDE_PATH=~/work\nINCLUDE_PATH=~/ext\nEXCLUDE_GLOB=*/ext/*\n", ["work/app"]),
+        ("INCLUDE_PATH=~/work\nEXCLUDE_GLOB=~/mods/*\n", ["work/app"]),
+    ]
+    for (text, gone) in cases {
+        for (line, forced) in [("clean -m dev_caches", false), ("clean --force --yes -m dev_caches", true)] {
+            provide { Machine } {
+                packages(all, 40)?
+                for (to, link) in [("work", "link"), ("work/keep", "ext"), ("work/keep/node_modules", "mods")] { std.sys.Fs.symlink("/home/ada/$to", "/home/ada/$link")? }
+                configure("cleanup_scope.conf", text)?
+                let r = cleaned(line, "", false)?
+                assert r.status == 0 && installed(all) == [n.clone() for n in all if !(forced && gone.contains(n))]
+                for n in gone { assert r.out.split("  ~/$n/node_modules\n").len() == 2 }
+                assert r.out.split("/keep/node_modules").len() == 2
+                assert r.out.contains("  ~/work/keep/node_modules — kept by your scope file\n") == !gone.contains("work/keep")
+            }
+        }
+    }
+}
+
+test "a scope file that can't be read or understood stops every cleanup" {
+    for line in ["clean", "clean --force --yes", "clean --force --yes -m dev_caches", "clean --force --yes -m trash", "clean -i --force --yes"] {
+        for text in ["INCLUDE_PATH=code\n", "EXCLUDE_GLOB=*app*\nEXCLUDE=~/code\n", "EXCLUDE_GLOB=app\n"] {
+            provide { Machine } {
+                packages(["code/app"], 40)?
+                configure("cleanup_scope.conf", text)?
+                let r = cleaned(line, "all\n", false)?
+                assert r.status == 1 && r.trash && r.npm && installed(["code/app"]).len() == 1 && r.out == "" && r.log == ""
+                assert r.err.starts_with("mdoctor: scope file /home/ada/.config/mdoctor/cleanup_scope.conf: '") && r.err.ends_with(". Nothing can be cleaned until this is fixed.\n")
+            }
+        }
+        provide { Machine, std.sys.Env.Overlay(one("MDOCTOR_CLEANUP_SCOPE_FILE", "/home/ada/typo")?) } {
+            packages(["code/app"], 40)?
+            let r = cleaned(line, "all\n", false)?
+            assert r.status == 1 && r.trash && r.npm && installed(["code/app"]).len() == 1 && r.err.contains("scope file /home/ada/typo: ")
+        }
+    }
+}
+
+test "links and whitelisted folders keep node_modules, and the rest goes" {
+    provide { Machine } {
+        packages(["code/app", "code/inside", "code/above/web", "code/below", "Documents/app"], 40)?
+        std.sys.Fs.make_dir_all("/home/ada/code/link")?
+        std.sys.Fs.symlink("/home/ada/Documents/app/node_modules", "/home/ada/code/link/node_modules")?
+        std.sys.Fs.symlink("/home/ada/Documents", "/home/ada/code/docs")?
+        std.sys.Fs.symlink("/home/ada/Documents", "/home/ada/workspace")?
+        configure("cleanup_whitelist", "~/code/inside/node_modules/left-pad\n~/code/above\n~/code/below/node_modules\n")?
+        let r = cleaned("clean --force --yes -m dev_caches", "", false)?
+        assert r.status == 0
+        assert installed(["code/app", "code/inside", "code/above/web", "code/below", "Documents/app"]) == ["code/inside", "code/above/web", "code/below", "Documents/app"]
+        for n in ["code/inside", "code/above/web", "code/below"] { assert r.out.contains("  ~/$n/node_modules — protected by your whitelist\n") }
+        assert r.out.contains("  ~/workspace — not searched for projects") && !r.out.contains("~/code/link") && !r.out.contains("~/code/docs")
+        assert std.sys.Fs.lstat("/home/ada/code/link/node_modules")?.kind is .Symlink
+    }
+}
+
+test "a new package that leaves the date of node_modules alone still counts as a change" {
+    // npm changes only these when it adds a second package of a scope.
+    for (entry, stays) in [("@types/node", true), (".package-lock.json", true), ("other/@types", false)] {
+        provide { Machine } {
+            packages(["code/app"], 40)?
+            let dir = "/home/ada/code/app/node_modules"
+            let old = std.sys.FileTime.At(std.sys.Fs.lstat(dir)?.modified)
+            for e in ["@types/react", "other/x"] { std.sys.Fs.make_dir_all("$dir/$e")? }
+            for d in ["@types", "other"] { std.sys.Fs.set_times("$dir/$d", old, old)? }
+            let now = std.sys.FileTime.At(std.sys.Clock.wall())
+            std.sys.Fs.make_dir_all("$dir/$entry")?
+            std.sys.Fs.set_times("$dir/${std.path.parent(entry) ?? entry}", now, now)?
+            std.sys.Fs.set_times(dir, old, old)?
+            assert cleaned("clean --force --yes -m dev_caches", "", false)?.status == 0
+            assert installed(["code/app"]).is_empty() != stays
+        }
+    }
+}
+
+/// The `node_modules` of `code/closed` can't be listed, and nothing says how old a scope in that of `code/scoped` is.
+priv layer std.sys.Fs.Ageless: std.sys.Fs needs { std.sys.Fs } {
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if path == "/home/ada/code/closed/node_modules" { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.list(path)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == "/home/ada/code/scoped/node_modules/@types" { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+test "node_modules whose age can't be read stay" {
+    let all: Vec<str> = ["code/app", "code/closed", "code/scoped"]
+    for line in ["clean -m dev_caches", "clean --force --yes -m dev_caches"] {
+        provide { Machine, std.sys.Fs.Ageless } {
+            std.sys.Fs.make_dir_all("/home/ada/code/scoped/node_modules/@types")?
+            packages(all, 40)?
+            let r = cleaned(line, "", false)?
+            assert r.status == 0 && r.out.contains("  ~/code/app/node_modules\n") && installed(all) == [n.clone() for n in all if n != "code/app" || !line.contains("--force")]
+            for n in ["closed", "scoped"] { assert !r.out.contains("~/code/$n/node_modules") }
+        }
+    }
+}
+
+/// While mdoctor deletes the npm cache's file, the user installs a package in `code/busy` and one of a scope that is
+/// already there in `code/scoped`.
+priv layer std.sys.Fs.AtWork: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if path == CACHED {
+            let now = std.sys.FileTime.At(std.sys.Clock.wall())
+            for d in ["busy/node_modules", "scoped/node_modules/@types"] { std.sys.Fs.set_times("/home/ada/code/$d", now, now)? }
+        }
+        std.sys.Fs.remove_tree(path)?
+    }
+    ..
+}
+
+test "node_modules that change during the cleanup stay" {
+    provide { Machine, std.sys.Fs.AtWork } {
+        packages(["code/busy", "code/old", "code/scoped"], 40)?
+        let scoped = "/home/ada/code/scoped/node_modules"
+        let old = std.sys.FileTime.At(std.sys.Fs.lstat(scoped)?.modified)
+        std.sys.Fs.make_dir_all("$scoped/@types/react")?
+        for d in ["$scoped/@types", scoped.clone()] { std.sys.Fs.set_times(d, old, old)? }
+        let r = cleaned("clean --force --yes -m dev_caches", "", false)?
+        assert r.status == 0 && !r.npm && installed(["code/busy", "code/old", "code/scoped"]) == ["code/busy", "code/scoped"]
+        for n in ["busy", "scoped"] { assert logged(r)?.contains("1970-01-01T00:00:00Z dev_caches /home/ada/code/$n/node_modules skipped: changed since the preview") }
     }
 }
 
