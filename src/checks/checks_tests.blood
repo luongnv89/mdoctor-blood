@@ -378,6 +378,36 @@ test "mdoctor's own probes are neither zombies nor top processes" {
     assert !s.has(.Info, "PID 502") && !s.has(.Info, "PID 500")
 }
 
+/// What the report says about the load when a Mac with 8 cores gives `out`: its findings as "level: text", then its advice.
+priv fn on_load(out: str) -> Vec<str> {
+    let a = mdoctor.probe.Answers.new()
+    a.say("sysctl -n vm.loadavg", out)
+    a.say("sysctl -n hw.logicalcpu", "8")
+    let s = performance(mac(), a)
+    let said = ["${f.level.name()}: ${f.text}" for f in s.findings if f.text.contains("Load average")]
+    said.append_move(["advice: $x" for x in s.actions if x.contains("load")])
+    said
+}
+
+test "a load average above the core count gives a warning, with either decimal sign" {
+    for load in ["9,50", "9.50", "8,01", "8.01", "123,45", "123.45"] {
+        assert on_load("{ $load 8,00 7,00 }") == ["warn: Load average ($load) exceeds CPU core count (8)", "advice: System load is high. Check running processes with 'top'."]
+    }
+}
+
+test "a load average up to the core count is normal, with either decimal sign" {
+    for load in ["0,50", "0.50", "8,00", "8.00", "7,99", "7.99"] {
+        assert on_load("{ $load 9,00 9,00 }") == ["ok: Load average ($load) within normal range for 8 cores."]
+    }
+}
+
+test "a load average without a number is undetermined" {
+    // The first two hold no value at all. The others hold one that isn't a number.
+    for out in ["", "{ }", "{ high high high }", "{ , , , }", "{ . . . }", "{ élevée élevée élevée }"] {
+        assert on_load(out) == ["warn: Load average: could not determine"]
+    }
+}
+
 /// What the report says about zombies as a whole, as "level: text". The rows of single processes aren't part of it.
 priv fn on_zombies(s: mdoctor.report.Section) -> Vec<str> { ["${f.level.name()}: ${f.text}" for f in s.findings if f.text.contains("ombie")] }
 
