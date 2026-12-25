@@ -17,7 +17,7 @@ If there is none, ask the user before you [build it from source](https://github.
 
 ## Look
 
-These write nothing, and `list` shows which modules this machine has:
+These write nothing, and `list` shows which modules this machine has. One exception: for `clean`, Homebrew can first download data that it lacks.
 
 ```sh
 mdoctor list
@@ -39,8 +39,8 @@ Ask before `mdoctor benchmark`, which writes a 256 MB file, and before `mdoctor 
 `--force` deletes for good. Nothing goes to the Trash.
 
 1. Run the preview of one module: `mdoctor clean -m caches --verbose`.
-2. Show the user the paths, the commands of other tools that `dev_caches` and `reclaim` would run, and the total. Name what is slow or impossible to get back: the Trash, iOS backups, Xcode archives, AI models in `~/.cache`, their own packages in `~/.m2/repository`, files in stopped Docker containers, Docker images they built, also those that are only the base of an image in use, and Docker volumes. [The safety guide](https://github.com/luongnv89/mdoctor-blood/blob/main/docs/safety.md) lists what each module deletes.
-3. To keep something, the user can add its path to `~/.config/mdoctor/cleanup_whitelist`. Run the preview again: it should now list the path, the folder that holds it, or what is in it with "protected by your whitelist". Another reason, such as "is running", tells nothing about the whitelist. The whitelist holds paths and protects nothing in Docker: `MDOCTOR_DOCKER_SAFE_PRUNE=false` leaves all of that alone.
+2. Show the user the paths, the commands of other tools that `dev_caches` and `reclaim` would run, and the total. Name what is slow or impossible to get back: the Trash, iOS backups, Xcode archives, AI models in `~/.cache`, their own packages in `~/.m2/repository`, files in stopped Docker containers, Docker images they built, also those that are only the base of an image in use, Docker volumes, and old versions of Homebrew packages. Read them the packages that `brew autoremove` would remove: they may use one themselves. [The safety guide](https://github.com/luongnv89/mdoctor-blood/blob/main/docs/safety.md) lists what each module deletes.
+3. To keep something, the user can add its path to `~/.config/mdoctor/cleanup_whitelist`. Run the preview again: it should now list the path, the folder that holds it, or what is in it with "protected by your whitelist". Another reason, such as "is running", tells nothing about the whitelist. The whitelist holds paths and protects nothing in Docker: `MDOCTOR_DOCKER_SAFE_PRUNE=false` leaves all of that alone. One path in Homebrew's prefix, such as `/opt/homebrew`, stops both commands of Homebrew.
 4. Give the user the command to run in their own terminal, such as `mdoctor clean -m caches --verbose --force`. It shows a new list and asks. Without `--verbose`, that list has only the 10 largest files and folders, but every command of another tool.
 
 Run it yourself only if the user clearly asks you to, after they saw the preview. You have no terminal to answer in, so it needs `--yes`: `mdoctor clean -m caches --verbose --force --yes`. Before that, tell them that this run makes a new list and deletes it without a question, so it can delete items that were not in the preview. Always give one module with `-m`.
@@ -49,7 +49,7 @@ Run it yourself only if the user clearly asks you to, after they saw the preview
 - Never remove a line from the whitelist, unless the user asks for it.
 - Use `--days` only when the user names the number, and only with `-m`. It replaces the age limit of every module, also that of iOS backups.
 
-Afterwards, report the counts, every failure, and any deleted path that wasn't in the preview. The log `~/.mdoctor-blood/cleanup.jsonl` names them, with the outcome `deleted`, or `cleaned` when a tool cleaned its own cache or Docker removed something, unless mdoctor said that it could not write it or the run was interrupted. If something is missing, follow [the recovery steps](https://github.com/luongnv89/mdoctor-blood/blob/main/docs/safety.md#if-something-you-need-was-deleted).
+Afterwards, report the counts, every failure, and any deleted path that wasn't in the preview. The log `~/.mdoctor-blood/cleanup.jsonl` names them, with the outcome `deleted`, or `cleaned` when a tool cleaned its own cache, or Docker or Homebrew removed something, unless mdoctor said that it could not write it or the run was interrupted. If something is missing, follow [the recovery steps](https://github.com/luongnv89/mdoctor-blood/blob/main/docs/safety.md#if-something-you-need-was-deleted).
 
 ## Fix
 
