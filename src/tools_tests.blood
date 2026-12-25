@@ -318,3 +318,17 @@ test "an item is named by its label, and only the guard or a refusal blocks it" 
         assert removing("docker container rm --force ab").blocked(g) is .Some(b) && !b.gone && b.why.contains("'--force'")
     }
 }
+
+test "a command for an item doesn't run while AI models are where it can delete" {
+    provide { std.sys.MemFs } {
+        for d in ["$HOME/.ollama/models", "/data/models"] { std.sys.Fs.make_dir_all(d)? }
+        let g = mdoctor.safety.Guard.open(HOME, "/none")
+        for (dir, blocked) in [("$HOME/.ollama/models/x", true), ("$HOME/.ollama", true), ("$HOME/.cache/huggingface", true), ("/data/models", false), ("$HOME/other", false)] {
+            let b = simulating(UDID, "xcrun simctl delete $UDID", dir).blocked(g)
+            assert b is .Some(_) == blocked
+            if blocked { assert b is .Some(x) && x.folder == dir && x.why.contains("AI models") }
+        }
+        g.keep_models(["/data/models"])
+        assert simulating(UDID, "xcrun simctl delete $UDID", "/data").blocked(g) is .Some(_)
+    }
+}

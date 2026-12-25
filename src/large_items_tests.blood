@@ -1,0 +1,440 @@
+/// A machine with one large item of each kind, and what a cleanup does with them.
+namespace mdoctor
+
+/// What `ps` and `lsof` say on this machine.
+priv const PROCESSES: str = "/ps"
+priv const OPEN: str = "/lsof"
+
+priv const HUB: str = "/home/ada/.cache/huggingface/hub"
+priv const MANIFEST: str = "/home/ada/.ollama/models/manifests/registry.ollama.ai/library/tiny/1b"
+priv const PIXEL: str = "/home/ada/.android/avd/Pixel.avd"
+priv const PIXEL_INI: str = "/home/ada/.android/avd/Pixel.ini"
+priv const TOOL: str = "/home/ada/.cache/bigtool"
+
+/// One file of each model.
+priv const MODEL_FILES: [str; 3] = ["/home/ada/.cache/huggingface/hub/models--org--name/blobs/abc", "/home/ada/.cache/huggingface/token", "/home/ada/.ollama/models/blobs/sha256-1"]
+
+/// Writes `text` to `path`, two hours before the time that the clock of these tests shows.
+priv fn old_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+    let at = std.sys.FileTime.At(std.time.Timestamp { ns: -7_200_000_000_000 })
+    for p in [path.clone(), std.path.parent(path) ?? "/"] { std.sys.Fs.set_times(p, at, at)? }
+}
+
+/// Two models, an emulator, simulators, volumes and a cache folder.
+priv fn large_things() needs { std.sys.Fs } fails { std.sys.IoError } {
+    docker()?
+    simulators()?
+    // The fakes of these tests know no command of a tool that cleans a folder.
+    std.sys.Fs.remove("/tools/uv")?
+    for f in MODEL_FILES { old_file(f, "weights")? }
+    old_file(MANIFEST, "{\"schemaVersion\":2,\"config\":{\"digest\":\"sha256:1\",\"size\":1024},\"layers\":[{\"digest\":\"sha256:2\",\"size\":2147483648},{\"size\":1024}]}")?
+    old_file("$PIXEL/userdata-qemu.img", "data")?
+    old_file(PIXEL_INI, "avd.ini.encoding=UTF-8\npath=$PIXEL\npath.rel=avd/Pixel.avd\n")?
+    old_file("$TOOL/data", "x")?
+    std.sys.write_text(PROCESSES, "    1 /sbin/init\n  712 /usr/bin/zsh -l\n")?
+    std.sys.write_text(OPEN, "p712\nfcwd\nn/home/ada\nn/dev/null\n")?
+}
+
+/// Answers for Docker, Xcode, `du`, `ps` and `lsof`, and starts nothing. Right before the question number `turn` that has
+/// `words` in it, `from` becomes `to` in `file`. A forced run asks for the first plan, for the second one, and then right
+/// before it removes something.
+priv layer World(words: str, turn: u64, file: str, from: str, to: str): mdoctor.probe.Batch needs { mdoctor.probe.Batch, std.sys.Fs } {
+    fn ask(probes: Vec<mdoctor.probe.Probe>, mut into: mdoctor.probe.Answers) {
+        for p in probes {
+            std.sys.write_text(ASKED, "${asked()}${p.key()}\n") ?? ()
+            if p.key().contains(words) && mdoctor.text.count_with(asked(), words) == turn { change(file, from, to) ?? () }
+            into.put(p.key(), match p.argv[0] {
+                "docker" => told(p),
+                "xcode-select" => ok(["/Applications/Xcode.app/Contents/Developer"]),
+                "xcrun" => ok([devices_json()]),
+                "du" => ok(["2048\t$d" for d in p.argv[2..]]),
+                "ps" => reported(PROCESSES),
+                "lsof" => reported(OPEN),
+                _ => mdoctor.probe.Reply {},
+            })
+        }
+    }
+}
+
+/// What the file `path` holds as the answer of a program. Without the file, the program is not here.
+priv fn reported(path: str) -> mdoctor.probe.Reply needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.is_empty() { mdoctor.probe.Reply {} } else { mdoctor.probe.Reply { started: true, code: 0, out: text } }
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Whether both files of the emulator, the cache folder, the four simulators and the two volumes are there.
+priv fn all_there() -> bool needs { std.sys.Fs } { there(PIXEL) && there(PIXEL_INI) && there("$TOOL/data") && held(SIMULATORS).len() == 4 && held(VOLUMES).len() == 2 }
+
+priv fn models_there() -> bool needs { std.sys.Fs } { MODEL_FILES.all { f => there(f) } && there(MANIFEST) }
+
+/// The line of the log about something in `large_items`.
+priv fn noted(item: str, what: str) -> str { "1970-01-01T00:00:00Z large_items $item $what" }
+
+/// Saves `text` as the whitelist.
+priv fn protect(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/home/ada/.config/mdoctor")?
+    std.sys.write_text("/home/ada/.config/mdoctor/cleanup_whitelist", text)?
+}
+
+priv const MODELS: str = "\nHugging Face models\n  1 KB  model/org/name\n  (listed only — delete one with 'hf cache rm NAME --cache-dir ~/.cache/huggingface/hub')\n\nOllama models\n  2.00 GB  tiny:1b\n  (listed only — delete one with 'ollama rm NAME')\n"
+priv const KEYS_HOW: str = "  (listed only — to delete some, name their keys: mdoctor clean -m large_items --items KEY[,KEY])\n"
+
+test "large_items lists every item with its size, and a key for all but the models" {
+    provide { Machine, World("", 0, "", "", ""), Deleter(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        large_things()?
+        let mac = on_mac("clean -m large_items", "", false)?
+        assert mac.status == 0 && mac.err == "" && mac.log == "" && started() == "" && all_there() && models_there()
+        assert mac.out.contains("$MODELS\nLarge items\n  2.00 GB  sim:$LOST  $LOST_ITEM\n  1.00 GB  sim:$AGED  $AGED_ITEM\n  512.00 MB  sim:$FRESH  Simulator New Phone (iOS 18.2, 44444444)\n")
+        for l in ["2.00 MB  cache:bigtool  ~/.cache/bigtool", "2.00 MB  avd:Pixel  Android emulator", "2.00 MB  sim:$TV  $TV_ITEM", "1.22 MB  volume:data  Docker volume"] { assert mac.out.contains("\n  $l\n") }
+        assert mac.out.contains("\n$KEYS_HOW\nLeft alone\n  Docker volume share — its driver 'rclone' can keep the data on another machine\n\nTotal: 0 item(s), about 0 KB.\n")
+        // Only the volumes are a question for Docker here.
+        assert !asked().contains("container") && !asked().contains("image")
+    }
+    provide { Machine, World("", 0, "", "", ""), Deleter(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        large_things()?
+        let linux = cleaned("clean -m large_items", "", false)?
+        // `caches` empties ~/.cache there.
+        assert linux.out.contains("$MODELS\nLarge items\n  2.00 MB  avd:Pixel  Android emulator\n  1.22 MB  volume:data  Docker volume\n$KEYS_HOW") && !linux.out.contains("bigtool") && !asked().contains("lsof") && !asked().contains("xcrun")
+    }
+    provide { Machine, World("", 0, "", "", ""), Deleter(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        large_things()?
+        let boxes = cleaned_on(.MacOs, drawn(80), "clean -m large_items", "", true)?
+        assert boxes.out.contains("│ Size        Key ") && boxes.out.contains("volume:data")
+        for l in boxes.out.lines() { assert mdoctor.layout.width(l) <= 80 }
+    }
+}
+
+test "a full forced run only lists the large items, whatever the settings allow" {
+    for (os, more) in [(mdoctor.host.Os.MacOs, ""), (.Debian, ""), (.Arch, ""), (.MacOs, "true"), (.Debian, "true")] {
+        provide { Machine, World("", 0, "", "", ""), Deleter(.Cleans), Engine(""), std.sys.Env.Overlay(vars([("PATH", "/tools"), ("MDOCTOR_ALLOW_DOCKER_PRUNE", more.clone()), ("MDOCTOR_ALLOW_SIMULATOR_PRUNE", more.clone())])?) } {
+            large_things()?
+            let r = cleaned_on(os, mdoctor.view.Paint { on: false }, "clean --force --yes --days 0", "", false)?
+            assert r.status == 0 && r.trash == (os == .MacOs) && !r.npm && models_there() && there(PIXEL) && there(PIXEL_INI) && there("$TOOL/data") == (os == .MacOs)
+            assert r.out.contains("avd:Pixel") && !started().contains("huggingface") && !started().contains("ollama")
+            // What `xcode` and `dev_caches` delete by themselves is not listed here again.
+            let mac = os == .MacOs
+            let allowed = !more.is_empty()
+            assert started().contains(delete_one(LOST)) == mac && !r.out.contains("sim:$LOST") && r.out.contains("sim:$FRESH") == mac && there("$DEVICES/$FRESH/data")
+            assert started().contains("volume rm data") == allowed && r.out.contains("volume:data") == !allowed && r.out.contains("sim:$AGED") == (mac && !allowed) && there("$DEVICES/$AGED/data") == !(mac && allowed)
+            assert !(logged(r)?.any { l => l.contains(" large_items ") && (l.contains(" deleted:") || l.contains(" cleaned:")) })
+        }
+    }
+}
+
+test "no module deletes a model, whatever leads to its folder" {
+    let elsewhere = "/home/ada/.npm/models/weights"
+    let linked = "/home/ada/.cache/store/blobs/sha256-9"
+    let hub = "/home/ada/.gradle/caches/hub/models--a--b/blobs/x"
+    for os in [mdoctor.host.Os.MacOs, .Debian, .Arch] {
+        for name in ["OLLAMA_MODELS", "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"] {
+            provide { Machine, World("", 0, "", "", ""), Recorder(.Cleans), Engine(""), std.sys.Env.Overlay(vars([("PATH", "/tools"), ("UV_CACHE_DIR", "/home/ada/.cache/huggingface"), (name.clone(), "~/.npm/models"), ("MDOCTOR_ALLOW_DOCKER_PRUNE", "true")])?) } {
+                docker()?
+                for f in MODEL_FILES { old_file(f, "weights")? }
+                for f in [elsewhere.clone(), linked.clone(), hub.clone()] { old_file(f, "weights")? }
+                // The store of Ollama is a link to a folder that `caches` empties on Linux, the hub to one of `dev_caches`.
+                std.sys.Fs.remove_tree("/home/ada/.ollama/models")?
+                std.sys.Fs.symlink("/home/ada/.cache/store", "/home/ada/.ollama/models")?
+                std.sys.Fs.remove_tree(HUB)?
+                std.sys.Fs.symlink("/home/ada/.gradle/caches/hub", HUB)?
+                let r = cleaned_on(os, mdoctor.view.Paint { on: false }, "clean --force --yes --days 0", "", false)?
+                assert r.status == 0 && !r.npm && r.trash == (os == .MacOs) && !started().contains("huggingface")
+                for f in [elsewhere.clone(), linked.clone(), hub.clone(), "/home/ada/.cache/huggingface/token"] { assert there(f) }
+                assert r.out.contains("  ~/.cache/huggingface — it is, holds or is in a folder of AI models, which mdoctor never deletes, so 'env UV_NO_CACHE=0 UV_CACHE_DIR=/home/ada/.cache/huggingface")
+                assert r.out.contains("  ~/.npm/models — it is, holds or is in a folder of AI models, which mdoctor never deletes\n")
+            }
+        }
+    }
+}
+
+test "only what the user names goes" {
+    let volume = "$AT volume rm data"
+    // The key, the command that runs, the paths that go and the lines of the log.
+    let cases: Vec<(str, str, Vec<str>, Vec<str>)> = [
+        ("avd:Pixel", "", [PIXEL, PIXEL_INI], [noted(PIXEL, "deleted: "), noted(PIXEL_INI, "deleted: ")]),
+        ("cache:bigtool", "", [TOOL], [noted(TOOL, "deleted: ")]),
+        ("sim:$FRESH", "/ ${delete_one(FRESH)}\n", ["$DEVICES/$FRESH"], [noted("Simulator New Phone (iOS 18.2, 44444444)", "cleaned: ")]),
+        ("volume:data", "/ $volume\n", [], [noted("Docker volume data", "cleaned: ")]),
+    ]
+    for (key, command, gone, lines) in cases {
+        provide { Machine, World("", 0, "", "", ""), Deleter(.Cleans), Engine(""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            large_things()?
+            let preview = on_mac("clean -m large_items --items $key", "", false)?
+            assert preview.status == 0 && started() == "" && all_there() && preview.log == "" && !preview.out.contains("Hugging Face") && !preview.out.contains("Large items")
+            assert preview.out.contains("\nlarge_items — ${lines.len()} item(s)") && (command.is_empty() || preview.out.contains("               ${command[2..].trim()}\n"))
+            let r = on_mac("clean --force -m large_items --items $key", "y\n", true)?
+            assert r.status == 0 && r.out.contains("Delete these ${lines.len()} item(s) for good? [y/N]") && started() == command && logged(r)? == lines && r.npm && r.trash
+            for path in [PIXEL, PIXEL_INI, TOOL, "$DEVICES/$FRESH"] { assert there(path) == !gone.contains(path) }
+            assert held(VOLUMES).len() == (if key == "volume:data" { 1 } else { 2 }) && held(SIMULATORS).len() == (if gone.contains("$DEVICES/$FRESH") { 3 } else { 4 }) && models_there()
+        }
+        // A no is a no.
+        provide { Machine, World("", 0, "", "", ""), Deleter(.Cleans), Engine(""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            large_things()?
+            assert on_mac("clean --force -m large_items --items $key", "n\n", true)?.status == 0 && started() == "" && all_there()
+        }
+    }
+    provide { Machine, World("", 0, "", "", ""), Deleter(.Cleans), Engine(""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        large_things()?
+        let r = on_mac("clean --force --yes -m large_items --items volume:data,avd:Pixel --items cache:bigtool", "", false)?
+        assert r.status == 0 && r.out.contains("  large_items    4 deleted, 0 failed, 0 skipped\n") && !there(PIXEL) && !there(TOOL) && held(SIMULATORS).len() == 4
+    }
+}
+
+test "a key that names nothing stops the run before anything is deleted" {
+    for key in ["avd:pixel", "avd:Pixel.avd", "avd:", "Pixel", "avd:../avd/Pixel", "cache:huggingface", "cache:uv", "cache:nothing", "volume:none", "sim:all", "sim:${std.text.ascii_lower_str(LOST)}", "tiny:1b", "ollama:tiny:1b", "model/org/name", "hf:models--org--name", "\x1b[2J"] {
+        for items in ["$key,avd:Pixel,volume:data", "avd:Pixel,volume:data,$key"] {
+            provide { Machine, World("", 0, "", "", ""), Deleter(.Cleans), Engine(""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+                large_things()?
+                let r = on_mac("clean --force --yes -m large_items --items $items", "", false)?
+                assert r.status == 2 && r.log == "" && started() == "" && all_there() && models_there() && !r.out.contains("Total")
+                assert r.err == "mdoctor: there is no item with the key '${mdoctor.view.plain(key)}'.\nNothing was deleted. 'mdoctor clean -m large_items' shows the keys. AI models have none, because mdoctor never deletes them.\n"
+            }
+        }
+    }
+    // It can be there, but nobody could look.
+    for (key, why) in [("volume:data", "Docker: MDOCTOR_DOCKER_SAFE_PRUNE is off"), ("sim:$FRESH", "Simulators: simctl gave an error")] {
+        provide { Machine, std.sys.Env.Overlay(vars([("PATH", "/tools"), ("MDOCTOR_DOCKER_SAFE_PRUNE", "false")])?) } {
+            large_things()?
+            let r = on_mac("clean --force --yes -m large_items --items $key", "", false)?
+            assert r.status == 2 && r.log == "" && all_there() && r.err.starts_with("mdoctor: there is no item with the key '$key'") && (key != "volume:data" || r.err.contains(" ($why)."))
+        }
+    }
+}
+
+/// A change that puts an item to use: its key, the question before which it comes, the file, the new text, the item
+/// that then stays and why.
+priv struct Use {
+    key: str
+    words: str
+    file: str
+    from: str
+    to: str
+    item: str
+    why: str
+}
+
+priv fn uses() -> Vec<Use> {
+    let v: Vec<Use> = []
+    for (line, why) in [
+        ("/opt/emulator/emulator -avd Pixel -no-window", "it is running"), ("emulator @pixel", "it is running"), ("qemu-system-aarch64 --avd Pixel", "it is running"),
+        ("vim $PIXEL/config.ini", "a program uses its folder"), ("mc $PIXEL", "a program uses its folder"),
+    ] {
+        v.push(Use { key: "avd:Pixel", words: "ps -ww", file: PROCESSES, from: "/usr/bin/zsh -l", to: line.clone(), item: PIXEL, why: why.clone() })
+    }
+    v.push(Use { key: "avd:Pixel", words: "ps -ww", file: "$PIXEL/hardware-qemu.ini.lock", from: "", to: "712\n", item: PIXEL, why: "it is running: process 712 has locked it" })
+    v.push(Use { key: "avd:Pixel", words: "ps -ww", file: "$PIXEL/userdata-qemu.img.lock", from: "", to: "x", item: PIXEL, why: "it can be running: its file userdata-qemu.img.lock can't be understood" })
+    // A `ps` that says nothing.
+    v.push(Use { key: "avd:Pixel", words: "ps -ww", file: PROCESSES, from: "    1 /sbin/init\n  712 /usr/bin/zsh -l\n", to: "", item: PIXEL, why: "can't tell which emulators are running" })
+    v.push(Use { key: "cache:bigtool", words: "lsof", file: OPEN, from: "n/dev/null", to: "n$TOOL/data", item: TOOL, why: "a program has a file in it open" })
+    v.push(Use { key: "cache:bigtool", words: "lsof", file: OPEN, from: "p712\nfcwd\nn/home/ada\nn/dev/null\n", to: "", item: TOOL, why: "can't tell whether a program uses it: 'lsof' gave no answer" })
+    v.push(Use { key: "cache:bigtool", words: "lsof", file: "$TOOL/new", from: "", to: "x", item: TOOL, why: "something in it changed within the last hour, so a program may be using it" })
+    v.push(Use { key: "sim:$FRESH", words: "xcrun simctl list", file: SIMULATORS, from: "$FRESH|iOS-18-2|Shutdown", to: "$FRESH|iOS-18-2|Booted", item: "Simulator New Phone (iOS 18.2, 44444444)", why: "it can be in use: its state is 'Booted'" })
+    v
+}
+
+test "an item in use stays, whenever that begins, and the others go" {
+    for u in uses() {
+        // Before the first plan, before the second one, and right before it goes.
+        for turn in [1u64, 2, 3] {
+            provide { Machine, World(u.words, turn, u.file, u.from, u.to), Deleter(.Cleans), Engine(""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+                large_things()?
+                let r = on_mac("clean --force --yes -m large_items --items volume:data,${u.key}", "", false)?
+                assert r.status == 0 && started() == "/ $AT volume rm data\n" && there(PIXEL) && there(PIXEL_INI) && there(TOOL) && there("$DEVICES/$FRESH/data")
+                assert logged(r)?.contains(noted(u.item, "skipped: ${u.why}"))
+                if turn == 1 { assert r.out.contains("  ${mdoctor.text.tilde(u.item, "/home/ada")} — ${u.why}\n") }
+            }
+        }
+        // It is not offered.
+        provide { Machine, World(u.words, 1, u.file, u.from, u.to), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            large_things()?
+            let r = on_mac("clean -m large_items", "", false)?
+            assert !r.out.contains("  ${u.key}  ") && r.out.contains("  ${mdoctor.text.tilde(u.item, "/home/ada")} — ${u.why} (") && r.out.contains("volume:data")
+        }
+    }
+    // A lock that a crash left over, and other programs, are no use.
+    provide { Machine, World("", 0, "", "", ""), Deleter(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        large_things()?
+        old_file("$PIXEL/hardware-qemu.ini.lock", "71\n")?
+        std.sys.write_text(PROCESSES, "1 init Pixel\n712 emulator -avd Pixel2\n713 vim ${PIXEL}2/x\n")?
+        assert cleaned("clean --force --yes -m large_items --items avd:Pixel", "", false)?.status == 0 && !there(PIXEL) && !there(PIXEL_INI)
+    }
+}
+
+test "an attached volume is neither listed nor deleted" {
+    provide { Machine, World("volume ls", 2, VOLUMES, "data|local|1.28MB\n", ""), Deleter(.Cleans), Engine(""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        large_things()?
+        let r = cleaned("clean --force --yes -m large_items --items volume:data", "", false)?
+        assert r.status == 0 && started() == "" && logged(r)?.contains(noted("Docker volume data", "skipped: changed since the preview"))
+        // Docker names it no longer among those that nothing uses.
+        assert !cleaned("clean -m large_items", "", false)?.out.contains("volume:data") && cleaned("clean -m large_items --items volume:data", "", false)?.status == 2
+    }
+}
+
+test "the folder of an emulator goes only with the one .ini that names it" {
+    let avd = "/home/ada/.android/avd"
+    let odd = "Other.ini can't be understood, and it can name this folder"
+    // The .ini files, each with its text, and why Pixel.avd stays.
+    let cases: Vec<(Vec<(str, str)>, str)> = [
+        // Renamed: the folder kept its name, and holds the data of New.
+        ([("New.ini", "path=$PIXEL\n")], "there is no Pixel.ini, so it can belong to an emulator with another name"),
+        ([], "there is no Pixel.ini, so it can belong to an emulator with another name"),
+        ([("pixel.ini", "path=$PIXEL\n")], "there is no Pixel.ini, so it can belong to an emulator with another name"),
+        ([("Pixel.ini", "path=$avd/Old.avd\n")], "Pixel.ini names another folder"),
+        ([("Pixel.ini", "path=avd/Pixel.avd\n")], "Pixel.ini can't be understood"),
+        ([("Pixel.ini", "target=android-35\n")], "Pixel.ini can't be understood"),
+        ([("Pixel.ini", "path=$PIXEL\n"), ("Other.ini", "path=$PIXEL\n")], "Other.ini names this folder too"),
+        ([("Pixel.ini", "path=$PIXEL\n"), ("Other.ini", "path=/home/ada/.android/avd/PIXEL.avd\n")], "Other.ini names this folder too"),
+        ([("Pixel.ini", "path=$PIXEL\n"), ("Other.ini", "path=/old/home/Pixel.avd\npath.rel=avd/Pixel.avd\n")], "Other.ini names this folder too"),
+        ([("Pixel.ini", "path=$PIXEL\n"), ("Other.INI", "")], odd.clone()), ([("Pixel.ini", "path=$PIXEL\n"), ("Other.ini", "path=relative\n")], odd.clone()),
+        ([("Pixel.ini", "path=$PIXEL\n"), ("Other.ini", "path=$avd/Other.avd\npath.rel=../../x\n")], odd),
+    ]
+    for (files, why) in cases {
+        provide { Machine, World("", 0, "", "", ""), Deleter(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            large_things()?
+            std.sys.Fs.remove(PIXEL_INI)?
+            for f in files { old_file("$avd/${f.0}", f.1)? }
+            let r = cleaned("clean --force --yes -m large_items --items avd:Pixel", "", false)?
+            assert r.status == 0 && there(PIXEL) && r.out.contains("  ~/.android/avd/Pixel.avd — $why\n")
+            for f in files { assert there("$avd/${f.0}") }
+        }
+        // The same after the second plan. Only a change of what is there can be made by the fake.
+        if files.is_empty() || files[files.len() - 1].0 == "Pixel.ini" || files[0].0 != "Pixel.ini" || files[1].1.is_empty() { continue }
+        provide { Machine, World("ps -ww", 3, "$avd/${files[1].0}", "", files[1].1), Deleter(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            large_things()?
+            let r = cleaned("clean --force --yes -m large_items --items avd:Pixel", "", false)?
+            assert r.status == 0 && there(PIXEL) && there(PIXEL_INI) && logged(r)? == [noted(PIXEL, "skipped: $why"), noted(PIXEL_INI, "skipped: its emulator is still there")]
+        }
+    }
+    // Another emulator beside it doesn't matter, and stays.
+    provide { Machine, World("", 0, "", "", ""), Deleter(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        large_things()?
+        old_file("$avd/Other.avd/config.ini", "avd.ini.displayname=My \"é\" phone\n")?
+        old_file("$avd/Other.ini", "path=$avd/Other.avd\npath.rel=avd/Other.avd\n")?
+        assert cleaned("clean -m large_items", "", false)?.out.contains("  avd:Other  Android emulator \"My \"é\" phone\"\n")
+        assert cleaned("clean --force --yes -m large_items --items avd:Pixel", "", false)?.status == 0
+        assert !there(PIXEL) && !there(PIXEL_INI) && there("$avd/Other.avd/config.ini") && there("$avd/Other.ini")
+    }
+}
+
+/// Folders that can't be deleted.
+priv layer std.sys.Fs.Stuck(path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn remove_tree(dir: str) fails { std.sys.IoError } {
+        if dir == path { fail std.sys.io_of(std.os.EACCES, dir) }
+        std.sys.Fs.remove_tree(dir)?
+    }
+    ..
+}
+
+test "an item that can't be deleted is a failure" {
+    provide { Machine, std.sys.Fs.Stuck(PIXEL), World("", 0, "", "", ""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        large_things()?
+        let r = cleaned("clean --force --yes -m large_items --items avd:Pixel", "", false)?
+        // Its .ini stays with it.
+        assert r.status == 1 && there(PIXEL) && there(PIXEL_INI) && r.out.contains("  large_items    0 deleted, 1 failed, 1 skipped\n")
+    }
+    for (key, command) in [("volume:data", "$AT volume rm data"), ("sim:$FRESH", delete_one(FRESH))] {
+        provide { Machine, World("", 0, "", "", ""), Deleter(.Complains), Engine("volume"), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+            large_things()?
+            let r = on_mac("clean --force --yes -m large_items --items $key", "", false)?
+            assert r.status == 1 && r.out.contains("    Command: $command\n") && r.out.contains("  large_items    0 deleted, 1 failed, 0 skipped\n") && all_there()
+        }
+    }
+}
+
+test "the whitelist protects what it covers, what holds it and what is in it" {
+    let cases: Vec<(str, str, Vec<str>)> = [
+        ("avd:Pixel", "~/.android/avd/Pixel.avd", ["~/.android", "~/.android/avd/Pixel.avd", "~/.android/avd/Pixel.avd/userdata-qemu.img", "~/.android/avd/Pixel.ini", "~/.android/avd/Pix*"]),
+        ("cache:bigtool", "~/.cache/bigtool", ["~/.cache", "~/.cache/bigtool", "~/.cache/BigTool/data"]),
+        ("sim:$FRESH", "~/Library/Developer/CoreSimulator/Devices/$FRESH", ["~/Library/Developer/CoreSimulator", "~/Library/Developer/CoreSimulator/Devices/$FRESH/data/app"]),
+    ]
+    for (key, item, lines) in cases {
+        for line in lines {
+            provide { Machine, World("", 0, "", "", ""), Deleter(.Cleans), Engine(""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+                large_things()?
+                protect("$line\n")?
+                let list = on_mac("clean -m large_items", "", false)?
+                assert list.out.contains("  $item — protected by your whitelist (") && !list.out.contains("  $key  ")
+                let r = on_mac("clean --force --yes -m large_items --items $key,volume:data", "", false)?
+                // It holds paths, so it can't protect a volume.
+                assert r.status == 0 && r.out.contains("  $item — protected by your whitelist\n") && started() == "/ $AT volume rm data\n" && there(PIXEL) && there(PIXEL_INI) && there("$TOOL/data") && there("$DEVICES/$FRESH/data")
+            }
+        }
+    }
+}
+
+test "what mdoctor doesn't look for among the models is said" {
+    provide { Machine, World("", 0, "", "", ""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        install(["ollama"])?
+        let r = cleaned("clean -m large_items", "", false)?
+        assert r.out.contains("\nLeft alone\n  Ollama models — there are none in ~/.ollama/models, the only place where mdoctor looks. 'ollama list' shows others\n") && !asked().contains("ollama")
+    }
+    // Without Ollama there is nothing to say.
+    provide { Machine, World("", 0, "", "", ""), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
+        assert cleaned("clean -m large_items", "", false)?.out.ends_with("(0 entries)\n\nTotal: 0 item(s), about 0 KB.\n")
+    }
+}
+
+namespace mdoctor.large_items
+
+test "a model has the name that its own tool uses" {
+    for (path, name) in [
+        ("/registry.ollama.ai/library/gemma3/4b", "gemma3:4b"), ("/registry.ollama.ai/ada/tiny/latest", "ada/tiny:latest"),
+        ("/hf.co/org/name-GGUF/Q4_K_M", "hf.co/org/name-GGUF:Q4_K_M"), ("/registry.ollama.ai/odd", "registry.ollama.ai:odd"),
+    ] { assert model(path) == name }
+    for (folder, name) in [
+        ("models--org--name", "model/org/name"), ("models--gpt2", "model/gpt2"), ("datasets--org--set.v1", "dataset/org/set.v1"), ("spaces--org--app", "space/org/app"),
+        ("models--a--b--c", ""), ("models--", ""), ("models--a--b; rm x", ""), ("models--é", ""),
+    ] { assert (repository(folder) ?? "") == name }
+}
+
+test "the size of a model is that of its files, also of those that are shared, and unknown when nobody can tell" {
+    provide { std.sys.MemFs } {
+        let hub = "/home/ada/$HUB"
+        for d in ["models--a--b/blobs", "models--a--c/blobs", "models--a--d", "models--a--e/blobs", "version.txt"] { std.sys.Fs.make_dir_all("$hub/$d")? }
+        std.sys.Fs.make_dir_all("$hub/blobs")?
+        std.sys.write_text("$hub/blobs/one", std.text.repeat("x", 3000))?
+        std.sys.write_text("$hub/models--a--b/blobs/two", std.text.repeat("x", 6000))?
+        std.sys.Fs.symlink("$hub/blobs/one", "$hub/models--a--b/blobs/one")?
+        std.sys.Fs.symlink("$hub/blobs/one", "$hub/models--a--c/blobs/one")?
+        std.sys.Fs.symlink("$hub/blobs/none", "$hub/models--a--e/blobs/one")?
+        let p = mdoctor.clean.Plan.new()
+        hugging_face("/home/ada", mut p)
+        assert ["${n.size} ${n.path}" for n in p.notes] == ["9 KB model/a/b", "3 KB model/a/c", "unknown model/a/d", "unknown model/a/e"] && p.notes.all { n => n.key.is_empty() }
+        for (text, size) in [("{\"config\":{\"size\":1},\"layers\":[]}", "1 KB"), ("{}", "unknown"), ("", "unknown"), ("{\"config\":{\"size\":18446744073709551615},\"layers\":[{\"size\":18446744073709551615}]}", "unknown")] {
+            std.sys.Fs.make_dir_all("/home/ada/$MANIFESTS/registry.ollama.ai/library/a")?
+            std.sys.write_text("/home/ada/$MANIFESTS/registry.ollama.ai/library/a/b", text)?
+            let q = mdoctor.clean.Plan.new()
+            provide { std.sys.Env.Empty } { ollama("/home/ada", mut q) }
+            assert ["${n.size} ${n.path} ${n.key}" for n in q.notes] == ["$size a:b "]
+        }
+    }
+}
+
+test "a path that lsof and ps don't show as it is counts as in use" {
+    let late: i64 = 7_200_000_000_000
+    for (home, name, free) in [("/home/ada", "tool", true), ("/home/a b", "tool", true), ("/home/ada", "caché", false), ("/home/adé", "tool", false), ("/home/ada", "back\\slash", false)] {
+        provide { std.sys.MemFs } {
+            let dir = "$home/.cache/$name"
+            std.sys.Fs.make_dir_all(dir)?
+            assert cache_kept(dir, late, .Ok(["/dev/null"])) is .None == free
+            // What it is written like then is not looked for.
+            assert cache_kept(dir, late, .Ok(["$dir/x"])) is .Some(_)
+        }
+    }
+    // A link in the path leads to such a folder.
+    provide { std.sys.MemFs } {
+        for d in ["/data/é/tool", "/home/ada"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.Fs.symlink("/data/é", "/home/ada/.cache")?
+        assert cache_kept("/home/ada/.cache/tool", late, .Ok(["/dev/null"])) is .Some(why) && why.starts_with("can't tell whether a program uses it: its path")
+    }
+    for (home, name, free) in [("/home/ada", "Pixel_7-a.b", true), ("/home/adé", "Pixel", false), ("/home/ada", "Ñame", false), ("/home/ada", "a b", false), ("/home/ada", "a:b", false)] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("${avds(home)}/$name.avd")?
+            std.sys.write_text("${avds(home)}/$name.ini", "path=${avds(home)}/$name.avd\n")?
+            assert emulator_kept(home, name, .Some(["1 init", "2 sh"])) is .None == free
+        }
+    }
+}

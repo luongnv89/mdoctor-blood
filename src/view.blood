@@ -389,7 +389,8 @@ priv fn rank(x: mdoctor.tools.Command) -> u64 {
         .Homebrew(.Autoremove) => 6,
         .Simulator(.Unavailable) => 7,
         .Simulator(.OldRuntime) => 8,
-        .Package(_) => 9,
+        .Simulator(.Chosen) => 9,
+        .Package(_) => 10,
     }
 }
 
@@ -450,13 +451,17 @@ pub fn notes(p: Paint, list: Vec<mdoctor.clean.Note>) -> str {
         while to < list.len() && list[to].heading == heading { to += 1 }
         let remark = p.own(list[from].remark)
         let what = if is_path(list[from].path) { "Path" } else { "What" }
-        if p.styled && list[from].size.is_empty() {
+        let once = list[from].once
+        if p.styled && !list[from].key.is_empty() {
+            out.push(boxed(p, heading, ["Size", "Key", "What"], [[aligned(list[i].size), path(plain(list[i].key)), named(list[i].path)] for i in from..to], [tinted(.Dim, remark)]))
+        } else if p.styled && list[from].size.is_empty() {
             out.push(boxed(p, heading, [what], [[named(list[i].path)] for i in from..to], [tinted(.Dim, remark)]))
         } else if p.styled {
             out.push(boxed(p, heading, ["Size", what], [[aligned(list[i].size), named(list[i].path)] for i in from..to], [tinted(.Dim, remark)]))
         } else {
             out.push("\n${p.bold(heading)}\n")
             for i in from..to { out.push("  ${plain(list[i].text(remark))}\n") }
+            if once { out.push("  $remark\n") }
         }
         from = to
     }
@@ -683,6 +688,7 @@ priv fn options(name: str) -> Vec<(str, str)> {
         "clean" => [
             ("-m, --module M", "Plan one module"),
             ("-i, --interactive", "Choose the modules from a numbered list"),
+            ("--items KEYS", "With -m large_items: plan the items with these keys, separated by commas"),
             ("--days N", "Age limit for logs, crash reports, archives and backups"),
             ("--verbose", "List every item"),
             ("--force", "Delete, after asking"),

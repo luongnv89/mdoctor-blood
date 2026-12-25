@@ -39,7 +39,7 @@ test "a failed deletion keeps the kind of error, and a refusal stays a refusal" 
 
 test "every refusal and failure has a next step that is safe to follow" {
     let steps: Vec<str> = []
-    for r in [Refusal.NoHome, Refusal.NotAbsolute, Refusal.Traversal, Refusal.ControlCharacters, Refusal.Protected, Refusal.OutsideRoots, Refusal.ToolOwned, Refusal.SymbolicLink, Refusal.Whitelisted, Refusal.BadWhitelist] { steps.push(r.next_step()) }
+    for r in [Refusal.NoHome, Refusal.NotAbsolute, Refusal.Traversal, Refusal.ControlCharacters, Refusal.Protected, Refusal.OutsideRoots, Refusal.ToolOwned, Refusal.Models, Refusal.SymbolicLink, Refusal.Whitelisted, Refusal.BadWhitelist] { steps.push(r.next_step()) }
     let kinds: Vec<std.sys.IoKind> = [.NotFound, .Denied, .Exists, .NotDir, .IsDir, .Invalid, .NotEmpty, .TimedOut, .BrokenPipe, .UnexpectedEof, .WouldBlock]
     for code in [std.os.EROFS, std.os.EBUSY, std.os.EIO, 9999] { kinds.push(.Other { code }) }
     for k in kinds {
@@ -469,5 +469,58 @@ test "a command is refused for a folder that isn't what it seems" {
         std.sys.write_text(LIST, "not/absolute\n")?
         assert verdict(Guard.open(HOME, LIST), "$HOME/.cache/good") == "the whitelist could not be read"
         assert verdict(Guard.open("", LIST), "$HOME/.cache/good") == "the home directory is unknown"
+    }
+}
+
+test "nothing in a folder of AI models may go, by mdoctor or by a tool" {
+    for path in ["$HOME/.cache/huggingface", "$HOME/.cache/huggingface/hub/models--a--b", "$HOME/.cache/HuggingFace/token", "$HOME/.ollama", "$HOME/.ollama/models/blobs"] {
+        assert check_policy(HOME, path) == .Some(Refusal.Models) && check_tool_policy(HOME, path) == .Some(Refusal.Models)
+    }
+    for path in ["$HOME/.cache/huggingface2", "$HOME/.cache/hugging"] { assert check_policy(HOME, path) is .None && check_tool_policy(HOME, path) is .None }
+    provide { std.sys.MemFs } {
+        seed("")?
+        for d in [".cache/huggingface/hub", ".cache/a/hub", ".cache/b/store/blobs", ".cache/c", ".cache/d", ".ollama"] { std.sys.Fs.make_dir_all("$HOME/$d")? }
+        std.sys.Fs.symlink("$HOME/.cache/b/store", "$HOME/.ollama/models")?
+        let g = Guard.open(HOME, LIST)
+        for path in [".cache/huggingface", ".cache/huggingface/hub", ".cache/b", ".cache/b/store", ".cache/b/store/blobs"] {
+            assert refused(g.remove("$HOME/$path", .Force), .Models) && g.allows("$HOME/$path") == .Some(Outcome.Refused(.Models)) && std.sys.Fs.exists("$HOME/$path")?
+        }
+        // The folders that settings name, as written, with their links resolved, and before they exist.
+        std.sys.Fs.symlink("$HOME/.cache/a", "/link")?
+        assert g.remove("$HOME/.cache/a/hub", .DryRun) == Outcome.WouldRemove
+        g.keep_models(["~/.cache/c/new", "/link/hub", "relative", "", "/x/../y", "~other"])
+        for path in [".cache/a", ".cache/a/hub", ".cache/c"] { assert refused(g.remove("$HOME/$path", .Force), .Models) }
+        assert g.allows("$HOME/.cache/c/new/x") == .Some(Outcome.Refused(.Models))
+        // An item of a tool can be in any folder.
+        assert g.holds_models("/link") && g.holds_models("$HOME/.ollama") && g.holds_models("/") && g.holds_models(HOME) && !g.holds_models("/opt/x") && !g.holds_models("$HOME/.cache/d")
+        assert g.remove("$HOME/.cache/d", .Force) == Outcome.Removed && g.remove("$HOME/.cache/app", .Force) == Outcome.Removed
+        // The user's own list is the reason where both hold.
+        std.sys.write_text(LIST, "~/.cache/b\n")?
+        assert refused(Guard.open(HOME, LIST).remove("$HOME/.cache/b", .Force), .Whitelisted)
+        // A setting that names too much only leaves more alone.
+        for all in ["/", "~", "$HOME/.cache"] {
+            let h = Guard.open(HOME, "/none")
+            h.keep_models([all.clone()])
+            assert refused(h.remove("$HOME/.cache/c", .Force), .Models)
+        }
+    }
+}
+
+test "of the folder of the Android emulators, only their folders and .ini files may go, and not by a tool" {
+    let dir = "$HOME/$EMULATORS"
+    for name in ["Pixel.avd", "Pixel.ini", "a.b.avd"] { assert check_policy(HOME, "$dir/$name") is .None && check_tool_policy(HOME, "$dir/$name") == .Some(Refusal.OutsideRoots) }
+    for path in [dir.clone(), "$dir/", "$dir/Pixel", "$dir/.avd", "$dir/.ini", "$dir/Pixel.avd/data", "$dir/Pixel.avd/a.avd", "$dir/Pixel.avd.bak", "$HOME/.android", "$HOME/.android/a.avd", "$HOME/.android/adbkey", "/home/bob/.android/avd/Pixel.avd"] {
+        assert check_policy(HOME, path) == .Some(Refusal.OutsideRoots)
+    }
+    provide { std.sys.MemFs } {
+        for d in ["$dir/Real.avd", "/data/Far.avd", "/data/away/Pixel.avd"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.Fs.symlink("/data/Far.avd", "$dir/Far.avd")?
+        let g = Guard.open(HOME, "/none")
+        assert refused(g.remove("$dir/Far.avd", .Force), .SymbolicLink) && std.sys.Fs.exists("/data/Far.avd")?
+        assert g.remove("$dir/Real.avd", .Force) == Outcome.Removed
+        // The folder of all emulators is somewhere else.
+        std.sys.Fs.remove_tree(dir)?
+        std.sys.Fs.symlink("/data/away", dir)?
+        assert refused(g.remove("$dir/Pixel.avd", .Force), .OutsideRoots) && std.sys.Fs.exists("/data/away/Pixel.avd")?
     }
 }

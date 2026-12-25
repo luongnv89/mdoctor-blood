@@ -5,11 +5,12 @@
 ///
 /// 1. It is absolute, with no `..` and no control characters.
 /// 2. With the links in its parent folders resolved, it is strictly beneath one of `ROOTS`, and in
-///    none of `TOOL_FOLDERS`.
+///    none of `TOOL_FOLDERS`. Beside `ROOTS`, only the files of one Android emulator are accepted.
 /// 3. It is not on the list of protected system and home folders.
 /// 4. It is not a symbolic link.
 /// 5. The user's whitelist covers neither it nor anything inside it.
-/// 6. The run is `Mode.Force`. In `Mode.DryRun` nothing is ever removed.
+/// 6. It is no folder of AI models, is in none and holds none, as far as mdoctor knows where they are.
+/// 7. The run is `Mode.Force`. In `Mode.DryRun` nothing is ever removed.
 ///
 /// `Guard.allows` judges the folders that the command of another tool deletes in, and
 /// `Guard.allows_item` whether one may remove anything else. `Guard.whitelisted` only asks the whitelist.
@@ -54,6 +55,16 @@ pub const TOOL_FOLDERS: [str; 14] = [
     "anaconda3/pkgs",
 ]
 
+/// Folders under the home directory where Hugging Face and Ollama keep AI models. mdoctor only lists models:
+/// nothing in these folders is ever removed, also not by the command of another tool.
+priv const MODEL_FOLDERS: [str; 2] = [".cache/huggingface", ".ollama"]
+
+/// Folders in these that people often move to another place with a link.
+priv const MODEL_STORES: [str; 2] = [".cache/huggingface/hub", ".ollama/models"]
+
+/// Where Android keeps the emulators of a user, under the home directory.
+pub const EMULATORS: str = ".android/avd"
+
 /// System folders that are refused together with everything in them.
 priv const SYSTEM: [str; 21] = [
     "/bin", "/sbin", "/usr", "/System", "/Library", "/Applications", "/etc", "/var", "/opt",
@@ -83,6 +94,7 @@ pub enum Refusal {
     Protected
     OutsideRoots
     ToolOwned
+    Models
     SymbolicLink
     Whitelisted
     BadWhitelist
@@ -97,6 +109,7 @@ pub fn Refusal.why(r: Refusal) -> str {
         .Protected => "a protected folder",
         .OutsideRoots => "outside the folders mdoctor may clean",
         .ToolOwned => "only the tool that owns it may clean it",
+        .Models => "it is, holds or is in a folder of AI models, which mdoctor never deletes",
         .SymbolicLink => "a symbolic link",
         .Whitelisted => "protected by your whitelist",
         .BadWhitelist => "the whitelist could not be read",
@@ -113,6 +126,7 @@ pub fn Refusal.next_step(r: Refusal) -> str {
         .ControlCharacters => "Look at it in a file manager and give it a plain name there.",
         .Protected | .OutsideRoots => "Look where the folders above it lead: a link there can point out of the cache folders.",
         .ToolOwned => "Preview 'mdoctor clean -m dev_caches', which uses the tool's own command.",
+        .Models => "Preview 'mdoctor clean -m large_items', which shows how to delete a model. If there are none here, look at HF_HOME, HF_HUB_CACHE and OLLAMA_MODELS: they can name this folder.",
         .SymbolicLink => "Look where the link leads. mdoctor leaves links alone.",
         .Whitelisted => "Keep it, or look at your whitelist file if it should no longer be protected.",
         .BadWhitelist => "Check your whitelist file, then run the preview again.",
@@ -179,6 +193,8 @@ pub struct Guard {
     /// The home directory with its links resolved, or `""` when it can't be trusted.
     home: str
     whitelist: Vec<str>
+    /// Where AI models are, as written and with links resolved.
+    models: Vec<str>
     /// Set when the whitelist can't be trusted. Then nothing may be deleted.
     pub problem: Option<str>
     /// The whitelist file and how many entries it gave.
@@ -208,16 +224,29 @@ pub fn check_text(path: str) -> Option<Refusal> {
 /// The checks on a path whose links are already resolved, for the resolved home directory `home`.
 pub fn check_policy(home: str, path: str) -> Option<Refusal> {
     if protected(home, path) is .Some(r) { return .Some(r) }
+    if of_models(home, path) { return .Some(.Models) }
     for dir in TOOL_FOLDERS {
         if covers("$home/$dir", path) { return .Some(.ToolOwned) }
     }
-    if in_roots(home, path) { .None } else { .Some(.OutsideRoots) }
+    if in_roots(home, path) || emulator_file(home, path) { .None } else { .Some(.OutsideRoots) }
+}
+
+/// Whether `path` is one of `MODEL_FOLDERS` or in one. What holds one is judged by `models_at`.
+pub fn of_models(home: str, path: str) -> bool { MODEL_FOLDERS.any { d => covers("$home/$d", path) } }
+
+/// Whether `path` is the folder NAME.avd or the file NAME.ini of an Android emulator, directly in `EMULATORS`.
+priv fn emulator_file(home: str, path: str) -> bool {
+    let dir = "$home/$EMULATORS/"
+    if !path.starts_with(dir) { return false }
+    let name = path[dir.len()..].clone()
+    !name.contains("/") && name.len() > ".avd".len() && (name.ends_with(".avd") || name.ends_with(".ini"))
 }
 
 /// The checks on a folder that the command of another tool deletes in, for resolved paths. It may be
 /// a tool folder, or one that mdoctor may delete itself.
 pub fn check_tool_policy(home: str, path: str) -> Option<Refusal> {
     if protected(home, path) is .Some(r) { return .Some(r) }
+    if of_models(home, path) { return .Some(.Models) }
     for dir in TOOL_FOLDERS {
         if path == "$home/$dir" || path.starts_with("$home/$dir/") { return .None }
     }
@@ -265,7 +294,7 @@ priv fn before_star(p: str) -> str {
 /// Reads the whitelist at `file`. A file that isn't there is an empty whitelist; one that can't be
 /// read or understood sets `problem`.
 pub fn Guard.open(home: str, file: str) -> Guard needs { std.sys.Fs } {
-    let g = Guard { home: "", whitelist: [], problem: .None, file: file.clone(), entries: 0 }
+    let g = Guard { home: "", whitelist: [], models: [], problem: .None, file: file.clone(), entries: 0 }
     if check_text(home) is .Some(_) || std.path.normalize(home) == "/" {
         g.problem = .Some("the home directory is unknown")
         return g
@@ -275,6 +304,9 @@ pub fn Guard.open(home: str, file: str) -> Guard needs { std.sys.Fs } {
         g.problem = .Some("the home directory can't be read")
         return g
     }
+    let usual = ["$home/$d" for d in MODEL_FOLDERS]
+    for d in MODEL_STORES { usual.push("$home/$d") }
+    g.keep_models(usual)
     let text = try {
         if !std.sys.Fs.exists(file)? { return g }
         std.sys.Fs.read_text(file)?
@@ -302,6 +334,38 @@ pub fn Guard.open(home: str, file: str) -> Guard needs { std.sys.Fs } {
         }
     }
     g
+}
+
+/// Leaves the folders `dirs` alone too, because AI models can be in them. Settings of the user name them, so
+/// one that is not a full path is left out: what it means depends on the tool. This can only refuse more.
+pub fn Guard.keep_models(mut g: Guard, dirs: Vec<str>) needs { std.sys.Fs } {
+    for d in dirs {
+        let full = if d == "~" || d.starts_with("~/") { "${g.home}${d[1..]}" } else { d.clone() }
+        if check_text(full) is .Some(_) { continue }
+        let plain = std.path.normalize(full)
+        let real = std.sys.Fs.resolve(plain) ?? ""
+        if !real.is_empty() && real != plain { g.models.push(real) }
+        g.models.push(plain)
+    }
+}
+
+/// `path` is, holds or is in a folder of AI models.
+priv fn models_at(g: Guard, path: str) -> bool { g.models.any { m => covers(m, path) || covers(path, m) } }
+
+/// Whether AI models are at `path`, in it or in a folder above it, also through links. The path can be anywhere.
+/// When it can't tell, the answer is yes.
+pub fn Guard.holds_models(g: Guard, path: str) -> bool needs { std.sys.Fs } {
+    if unusable(g, path) is .Some(_) { return true }
+    let plain = std.path.normalize(path)
+    if models_at(g, plain) { return true }
+    try {
+        let place = real_place(plain)?
+        models_at(g, place) || models_at(g, std.sys.Fs.resolve(place)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        std.sys.IoError { .. } => true,
+        std.NotFound => true,
+    }
 }
 
 /// The whitelist covers `path`, or protects something inside it.
@@ -356,6 +420,7 @@ priv fn judge(g: Guard, path: str) -> Result<str, Outcome> needs { std.sys.Fs } 
         let real = std.path.join(std.sys.Fs.resolve(std.path.parent(plain)?)?, std.path.file_name(plain)?)
         if check_policy(g.home, real) is .Some(r) { return .Err(.Refused(r)) }
         if listed(g, real) { return .Err(.Refused(.Whitelisted)) }
+        if models_at(g, plain) || models_at(g, real) { return .Err(.Refused(.Models)) }
         if !std.sys.Fs.exists(real)? { return .Err(.Gone) }
         if std.sys.Fs.lstat(real)?.kind is .Symlink { return .Err(.Refused(.SymbolicLink)) }
         .Ok(real)
@@ -394,6 +459,7 @@ pub fn Guard.allows(g: Guard, folder: str) -> Option<Outcome> needs { std.sys.Fs
         let real = real_place(plain)?
         if check_tool_policy(g.home, real) is .Some(r) { return .Some(.Refused(r)) }
         if listed(g, real) { return .Some(.Refused(.Whitelisted)) }
+        if models_at(g, plain) || models_at(g, real) { return .Some(.Refused(.Models)) }
         // Tools differ in what they do with a link in place of their folder, or of one directly in it.
         if std.sys.Fs.lstat(real)?.kind is .Symlink { return .Some(.Refused(.SymbolicLink)) }
         for e in std.sys.Fs.list(real)? {

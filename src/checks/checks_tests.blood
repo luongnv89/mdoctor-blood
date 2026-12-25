@@ -871,21 +871,23 @@ test "a step names a cleanup module only for what that module cleans" {
         assert s.actions == [
             "~/Library/Developer/CoreSimulator/Devices (9.00 GB): preview which simulators can go with 'mdoctor clean -m xcode'",
             "~/Library/Developer/Xcode/Archives (8.00 GB): preview what can go with 'mdoctor clean -m xcode'; it only cleans what is older than 30 days",
-            "~/.ollama (7.00 GB): see your models with 'ollama list' and delete one with 'ollama rm NAME'",
+            "~/.ollama (7.00 GB): list your AI models, with the command to delete one, with 'mdoctor clean -m large_items'",
             "~/.gradle (6.00 GB): preview what can go with 'mdoctor clean -m dev_caches'; it only cleans what is in ~/.gradle/caches",
-            "~/.cache/huggingface (5.00 GB): a tool keeps its downloads here; delete it if you no longer use the tool",
+            "~/.cache/huggingface (5.00 GB): list your AI models, with the command to delete one, with 'mdoctor clean -m large_items'",
             "~/.cache/uv (4.00 GB): preview what can go with 'mdoctor clean -m dev_caches'",
             "~/Library/Caches/Homebrew (3.00 GB): run 'brew cleanup --prune=all' to delete the downloads of Homebrew",
             "The rest of ~/Library/Caches (2.00 GB): preview what can go with 'mdoctor clean -m caches'",
         ]
-        // On Linux, `caches` cleans ~/.cache but for the folders of tools, and nothing cleans ~/.Trash.
+        // On Linux, `caches` cleans ~/.cache but for the folders of tools and AI models, and nothing cleans ~/.Trash.
         let b = mdoctor.probe.Answers.new()
-        sized(mut b, [("/home/ada/.cache/uv/x", 0), ("/home/ada/.cache/uv", 2 * GB), ("/home/ada/.cache/huggingface", 2 * GB), ("/home/ada/.Trash/x", 0), ("/home/ada/.Trash", 2 * GB), ("/home/ada/.local/share/steam", GB), ("/home/ada/.local/share/pnpm/store", 0), ("/home/ada/.local/share/pnpm", 3 * GB)])?
+        sized(mut b, [("/home/ada/.android", 4 * GB), ("/home/ada/.cache/uv/x", 0), ("/home/ada/.cache/uv", 2 * GB), ("/home/ada/.cache/app", GB), ("/home/ada/.cache/huggingface", 3 * GB / 2), ("/home/ada/.Trash/x", 0), ("/home/ada/.Trash", 2 * GB), ("/home/ada/.local/share/steam", GB), ("/home/ada/.local/share/pnpm/store", 0), ("/home/ada/.local/share/pnpm", 3 * GB)])?
         assert storage(debian(), b).actions == [
+            "~/.android (4.00 GB): list the emulators in it with 'mdoctor clean -m large_items'; --items deletes those you name",
             "~/.local/share/pnpm (3.00 GB): run 'pnpm store prune' to delete the packages that no project uses",
             "~/.cache/uv (2.00 GB): preview what can go with 'mdoctor clean -m dev_caches'",
-            "The rest of ~/.cache (2.00 GB): preview what can go with 'mdoctor clean -m caches'",
             "~/.Trash (2.00 GB): review it and remove what you no longer need",
+            "~/.cache/huggingface (1.50 GB): list your AI models, with the command to delete one, with 'mdoctor clean -m large_items'",
+            "The rest of ~/.cache (1.00 GB): preview what can go with 'mdoctor clean -m caches'",
             "~/.local/share/steam (1.00 GB): an app keeps its data here, so delete what you no longer need in the app itself",
         ]
     }
