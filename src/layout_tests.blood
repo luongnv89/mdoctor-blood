@@ -60,6 +60,19 @@ test "the last column wraps beside the others, or goes below them where there is
     assert table(on(80, false), ["No."], []).is_empty() && table(on(20, false), ["No."], []).is_empty()
 }
 
+test "a table fits up to the last cell, with at most 20 cells for its last column" {
+    // The terminal, the cells of the first and of the last column, and whether they fit.
+    let cases: Vec<(u64, u64, u64, bool)> = [(20, 13, 5, true), (20, 14, 5, false), (30, 19, 5, true), (30, 20, 5, false), (80, 54, 30, true), (80, 55, 30, false), (80, 55, 19, true)]
+    for (cols, first, last, want) in cases {
+        let long: Vec<str> = [std.text.repeat("a", first), std.text.repeat("b", last)]
+        // A heading takes as much room as a value.
+        assert fits(on(cols, false), [], [[cell(.Plain, t) for t in long]]) == want
+        assert fits(on(cols, false), long, [[cell(.Plain, "a"), cell(.Plain, "b")]]) == want
+    }
+    // Without rows nothing is drawn.
+    assert fits(on(20, false), ["A heading that is too long", "Text"], [])
+}
+
 test "a frame is as wide as the terminal, and a narrow terminal gets none" {
     let lines: Vec<Vec<Cell>> = [[cell(.Plain, "日本 é")]]
     assert framed(on(30, false), "Title", lines) == "╭─ Title ────────────────────╮\n│ 日本 é                     │\n╰────────────────────────────╯\n"

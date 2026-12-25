@@ -102,7 +102,7 @@ The [guidebook](docs/guidebook.md) says which command fits which problem.
 | `mdoctor update` | Installs the latest release after verifying it. `--check` only says whether there is a newer one. |
 | `mdoctor info` | Shows the user, the shell, the CPU, the system, memory and disk, and the versions of installed tools such as Git, pip and Java. |
 | `mdoctor list` | Lists all modules. |
-| `mdoctor history` | Shows the last 10 scores, `mdoctor history 30` the last 30: how each differs from the run before, its rating, and whether the newest one dropped. |
+| `mdoctor history` | Shows the last 10 scores, `mdoctor history 30` the last 30: how each differs from the run before, its rating (left out on a narrow terminal), and whether the newest one dropped. |
 | `mdoctor help` | Shows the commands with their options, and the risk of each cleanup module and fix target. |
 | `mdoctor help clean` | Shows the help for one command, like `mdoctor clean --help`. |
 
@@ -146,7 +146,7 @@ A folder that can't be measured within 2 minutes is named and is not in the tota
 
 ### Output on a terminal and in a pipe
 
-On a terminal, `check`, `clean`, `list`, `history`, `info`, `fix`, `diagnose` and `benchmark` draw boxes, tables and meters that fit its width. Below 30 columns there are no frames. The commands that `fix` prints are never framed or wrapped, so you can copy them.
+On a terminal, `check`, `clean`, `list`, `history`, `info`, `fix`, `diagnose` and `benchmark` draw boxes, tables and meters that fit its width. Below 30 columns there are no frames. When the table of `history` doesn't fit, it leaves out the rating, then also the warnings and failures, so that the other values stay under their headings. If even that doesn't fit, each run takes several lines with all its values. The commands that `fix` prints are never framed or wrapped, so you can copy them.
 
 In a pipe or a file the output is plain text: no boxes, no colors unless `FORCE_COLOR` is on, and the same lines whatever the width. `list` and `history` are then separated by tabs. `--json` is never styled.
 
