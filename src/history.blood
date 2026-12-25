@@ -28,7 +28,12 @@ pub fn parse(text: str) -> Vec<Entry> {
     v
 }
 
-pub fn load(home: str) -> Vec<Entry> needs { std.sys.Fs } { parse(std.sys.Fs.read_text(file(home)) ?? "") }
+/// The entries kept, oldest first. Only a missing file counts as an empty history: one that can't be
+/// read is a failure.
+pub fn load(home: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(file(home))? { return [] }
+    parse(std.sys.Fs.read_text(file(home))?)
+}
 
 /// Adds `e` and keeps the newest `KEEP`. Only a missing file counts as an empty history: one that
 /// can't be read is left as it is.

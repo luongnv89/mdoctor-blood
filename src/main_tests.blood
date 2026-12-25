@@ -2275,7 +2275,7 @@ test "a full check saves its score and its report, and one check alone saves nei
             keep(a, mdoctor.host.Host { os: .MacOs, name: "", home: home.clone() }, mdoctor.view.Paint { on: false }, [s.clone()], score, answers, "2026-01-02T03:04:05Z", "host")?
             assert std.sys.Stdio.Capture.stderr_text()? == ""
             if full {
-                assert mdoctor.history.load(home) == [mdoctor.history.Entry { timestamp: "2026-01-02T03:04:05Z", score: score.score, rating: score.rating.clone(), warnings: 1, failures: 0 }]
+                assert mdoctor.history.load(home)? == [mdoctor.history.Entry { timestamp: "2026-01-02T03:04:05Z", score: score.score, rating: score.rating.clone(), warnings: 1, failures: 0 }]
                 assert std.sys.Fs.read_text(mdoctor.markdown.file(home))? == mdoctor.markdown.render([s.clone()], score, answers, "2026-01-02T03:04:05Z", "host")
             } else {
                 assert std.sys.Stdio.Capture.stdout_text()? == ""
@@ -2335,7 +2335,7 @@ test "history keeps the newest entries and skips broken lines" {
             e.score = i % 101
             mdoctor.history.save("/h", e)?
         }
-        let all = mdoctor.history.load("/h")
+        let all = mdoctor.history.load("/h")?
         assert all.len() == mdoctor.history.KEEP
         assert all[all.len() - 1].score == (mdoctor.history.KEEP + 4) % 101
         assert mdoctor.history.parse("junk\n{}\n").is_empty()
@@ -2397,6 +2397,54 @@ test "history in a pipe is one record of six fields per run, oldest first, and n
         for scores in quiet { assert after(scores, "history", false, 80)?.err.is_empty() }
         let none = after([], "history", false, 80)?
         assert none.status == 0 && none.out.is_empty() && none.err == "No history yet. Run 'mdoctor check' first.\n"
+    }
+}
+
+/// Doesn't let anyone read the score history in `home`.
+priv layer std.sys.Fs.Private(home: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        if path == mdoctor.history.file(home) { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.read_text(path)?
+    }
+    ..
+}
+
+/// What `history` says after a full check in `home`, when `tail` was added to the file and, if it is
+/// `private`, nobody may read it. Also whether the file is still the same.
+priv fn looked_up(home: str, tail: [u8], private: bool, terminal: bool) -> (Said, bool) needs { std.test.Asserts, std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.apply(std.sys.EnvMap.empty(), vars([("HOME", home.clone()), ("LANG", "C.UTF-8"), ("NO_COLOR", "1")])?)), std.sys.Clock.Fixed, std.sys.Stdio.Capture, mdoctor.probe.Trace.Off, std.sys.Signals.Test, Unstarted, Silent } {
+        mdoctor.history.save(home, mdoctor.history.Entry { timestamp: "2026-01-02T03:04:05Z", score: 80, rating: "Good", warnings: 1, failures: 2 })?
+        let file = mdoctor.history.file(home)
+        let before = std.sys.Fs.read(file)?
+        for b in tail { before.push(b) }
+        std.sys.Fs.write(file, before)?
+        let said = if private { provide { std.sys.Fs.Private(home) } { ran_on("history", terminal, 80)? } } else { ran_on("history", terminal, 80)? }
+        (said, std.sys.Fs.read(file)? == before)
+    }
+}
+
+test "a history that can't be read is reported with its path and status 1, not as an empty one" {
+    provide { std.sys.SystemProcess } {
+        let cases: Vec<(Vec<u8>, bool, str)> = [([], true, "Permission denied"), ([0xff], false, "not UTF-8 text"), ([0xc3, 0x0a], false, "not UTF-8 text")]
+        for (tail, private, why) in cases {
+            for (home, shown) in [("/h", "/h"), ("/home/zoé\x1b[2J", "/home/zoé?[2J")] {
+                for terminal in [false, true] {
+                    let (r, same) = provide { std.sys.MemFs } { looked_up(home, tail, private, terminal)? }
+                    assert r.err == "mdoctor: could not read the history $shown/.mdoctor-blood/history.jsonl: $why.\n"
+                    assert r.status == 1 && r.out.is_empty() && same
+                }
+            }
+        }
+    }
+}
+
+test "showing the history doesn't change its file" {
+    provide { std.sys.SystemProcess } {
+        // A line that is not an entry stays in the file too.
+        for tail in ["", "junk\n"] {
+            let (r, same) = provide { std.sys.MemFs } { looked_up("/h", std.bytes.of_str(tail), false, false)? }
+            assert r.status == 0 && r.out == "2026-01-02T03:04:05Z\t80\t-\tGood\t1\t2\n" && same
+        }
     }
 }
 

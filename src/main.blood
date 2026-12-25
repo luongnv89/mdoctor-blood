@@ -224,7 +224,10 @@ priv fn run(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std
         "history" => {
             let n = if a.operand.is_empty() { Option<u64>.Some(10) } else { mdoctor.text.uint(a.operand) }
             if n is .Some(count) && count > 0 {
-                let all = mdoctor.history.load(h.home)
+                let all = try { mdoctor.history.load(h.home)? } catch {
+                    std.sys.IoError { kind, .. } => return unread(h.home, kind.message()),
+                    std.Malformed { .. } => return unread(h.home, "not UTF-8 text"),
+                }
                 say(mdoctor.view.history(p, all, count))?
                 if !p.styled {
                     // Stdout has only records then.
@@ -244,6 +247,12 @@ priv fn run(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std
         "help" => help(a, mods, p)?,
         _ => unknown_command(a.command),
     }
+}
+
+/// Says why the score history can't be read, and gives the exit status for that.
+priv fn unread(home: str, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("mdoctor: could not read the history ${mdoctor.view.plain(mdoctor.history.file(home))}: $why.")
+    1
 }
 
 /// The page of one command, or all help. The page of `help` itself is all help.

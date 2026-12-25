@@ -158,6 +158,8 @@ $ mdoctor history 2 2> /dev/null | cut -f 2,3
 74	down
 ```
 
+If the history can't be read, mdoctor says why on stderr, with the path of the file. It then writes nothing to stdout, also on a terminal, and ends with status 1.
+
 ### Environment variables
 
 These work as in the original. An option wins over its variable, and an empty value is the same as none.
@@ -190,7 +192,7 @@ A value of the first five that can't be understood stops `clean` with status 2, 
 | Status | Meaning |
 |---|---|
 | 0 | Done. Also a preview, a cancelled menu, a "no" to the question whether to delete, and `check`, `diagnose` or `benchmark` whatever they find, also when a benchmark test failed or was skipped |
-| 1 | Something failed: a file could not be read or deleted, a tool could not clean its cache, Docker, Homebrew or Xcode could not remove something, the whitelist can't be used, a benchmark could not remove its test files, or an update failed. Also `clean --force` when nobody answered the question or there was no terminal to ask it |
+| 1 | Something failed: a file could not be read or deleted, `history` could not read the saved scores, a tool could not clean its cache, Docker, Homebrew or Xcode could not remove something, the whitelist can't be used, a benchmark could not remove its test files, or an update failed. Also `clean --force` when nobody answered the question or there was no terminal to ask it |
 | 2 | Wrong command line, unknown command or module, wrong answer to the menu, or a variable that `clean` can't understand. Nothing was done |
 | 129, 130, 131, 143 | A HUP, INT (Ctrl-C), QUIT or TERM signal stopped `benchmark` or `update`, or `clean --force` while a tool cleaned its cache |
 
