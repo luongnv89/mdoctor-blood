@@ -110,7 +110,8 @@ run install.sh
 ok
 prints "$bin/mdoctor" "mdoctor 1.2.3 (Blood)"
 says "Installed mdoctor 1.2.3 (Blood) as $bin/mdoctor"
-says "Add $bin to your PATH"
+says "Add $bin to your PATH to run it as mdoctor."
+if grep -q "still runs" "$work/out"; then fail "names another program"; fi
 [ "$(ls -A "$bin")" = mdoctor ] || fail "leaves something else in the folder"
 
 start "picks the file for the machine"
@@ -255,13 +256,31 @@ ok
 [ ! -e "$HOME/a/blood" ] || fail "does not remove the program"
 prints "$HOME/b/other" "mdoctor 1.2.3 (Blood)"
 
+start "says when its folder is not in PATH and another program has that name"
+mkdir "$HOME/tools"
+program 5.0.0 "$HOME/tools/mdoctor"
+PATH=$HOME/tools:$PATH
+# The last two are not in PATH either, though a pattern or a part of a path would match.
+for d in "$bin" "$HOME/t*" "$HOME/too"; do
+    run install.sh --dir "$d"
+    ok
+    says "Note: $d is not in your PATH, so mdoctor still runs $HOME/tools/mdoctor."
+    if grep -q "comes first" "$work/out"; then fail "says that the order in PATH is the reason"; fi
+done
+
 start "says when another program of that name comes first"
 mkdir "$HOME/first"
 program 5.0.0 "$HOME/first/mdoctor"
-PATH=$HOME/first:$PATH:$bin
-run install.sh
+others=$HOME/first:$PATH
+for entry in "$bin" "$bin/" "$HOME//.local/bin//"; do
+    PATH=$others:$entry
+    run install.sh
+    ok
+    says "Note: mdoctor still runs $HOME/first/mdoctor, which comes first in your PATH."
+done
+run install.sh --dir "$bin//"
 ok
-says "mdoctor still runs $HOME/first/mdoctor"
+says "Note: mdoctor still runs $HOME/first/mdoctor, which comes first in your PATH."
 PATH=$bin/:$PATH
 run install.sh
 ok
