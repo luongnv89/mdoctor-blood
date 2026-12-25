@@ -623,6 +623,22 @@ test "what the scope file keeps stays under each name that its folder has" {
     }
 }
 
+test "the scope file keeps a project also when the home folder has a character of patterns in its name" {
+    for home in ["/home/a[b]", "/home/a*", "/home/a\\b", "/home/ab"] {
+        for pattern in ["~/code/keep/*", "~/proj/*", "~/proj/node_modules/x"] {
+            provide { std.sys.MemFs } {
+                for d in ["code/keep/node_modules", "code/free/node_modules", ".config/mdoctor"] { std.sys.Fs.make_dir_all("$home/$d")? }
+                std.sys.Fs.symlink("$home/code/keep", "$home/proj")?
+                std.sys.write_text("$home/.config/mdoctor/cleanup_scope.conf", "INCLUDE_PATH=~/code\nEXCLUDE_GLOB=$pattern\n")?
+                let g = Guard.open(home, "$home/list")
+                g.allow_projects(mdoctor.scope.open(home, ""))
+                assert refused(g.remove("$home/code/keep/node_modules", .Force), .Excluded)
+                assert g.remove("$home/code/free/node_modules", .Force) == Outcome.Removed
+            }
+        }
+    }
+}
+
 test "a whitelist behind a link that leads nowhere is a problem, not a missing file" {
     for link in [".config", ".config/mdoctor"] {
         for (to, bad) in [("/mnt/gone", true), ("/mnt/there", false)] {

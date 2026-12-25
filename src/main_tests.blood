@@ -663,6 +663,32 @@ test "a new package that leaves the date of node_modules alone still counts as a
     }
 }
 
+/// The `node_modules` of `code/closed` can't be listed, and nothing says how old a scope in that of `code/scoped` is.
+priv layer std.sys.Fs.Ageless: std.sys.Fs needs { std.sys.Fs } {
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if path == "/home/ada/code/closed/node_modules" { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.list(path)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == "/home/ada/code/scoped/node_modules/@types" { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+test "node_modules whose age can't be read stay" {
+    let all: Vec<str> = ["code/app", "code/closed", "code/scoped"]
+    for line in ["clean -m dev_caches", "clean --force --yes -m dev_caches"] {
+        provide { Machine, std.sys.Fs.Ageless } {
+            std.sys.Fs.make_dir_all("/home/ada/code/scoped/node_modules/@types")?
+            packages(all, 40)?
+            let r = cleaned(line, "", false)?
+            assert r.status == 0 && r.out.contains("  ~/code/app/node_modules\n") && installed(all) == [n.clone() for n in all if n != "code/app" || !line.contains("--force")]
+            for n in ["closed", "scoped"] { assert !r.out.contains("~/code/$n/node_modules") }
+        }
+    }
+}
+
 /// While mdoctor deletes the npm cache's file, the user installs a package in `code/busy` and one of a scope that is
 /// already there in `code/scoped`.
 priv layer std.sys.Fs.AtWork: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {

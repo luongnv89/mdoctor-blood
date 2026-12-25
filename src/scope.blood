@@ -108,7 +108,7 @@ pub fn open(written_home: str, setting: str) -> Scope needs { std.sys.Fs } {
                 .Err(why) => why.clone(),
             }
         } else if line.starts_with(EXCLUDE) {
-            match patterns(tilde(line[EXCLUDE.len()..].clone(), home)) {
+            match patterns(tilde(line[EXCLUDE.len()..].clone(), escaped(home))) {
                 .Ok(all) => {
                     for text in all { s.globs.push(Glob { exact: pieces(text), lower: pieces(std.text.ascii_lower_str(text)) }) }
                     continue
@@ -233,18 +233,35 @@ priv fn whole(pattern: str) -> Option<str> {
     if rest > 0 { .Some(pattern[0..name + rest].clone()) } else { .None }
 }
 
+/// The pattern that only `path` matches: a folder can have a character in its name that means something in a pattern.
+priv fn escaped(path: str) -> str {
+    let p = path.clone()
+    for c in ["\\", "*", "?", "["] { p = p.replace(c, "\\$c") }
+    p
+}
+
 /// `pattern` with the links in the folders before its first wildcard resolved, if there are any.
 priv fn resolved(pattern: str) -> Option<str> needs { std.sys.Fs } {
-    let end = pattern.len()
-    for c in ["*", "?", "[", "\\"] { end = std.num.min(end, pattern.find(c) ?? end) }
-    if end < pattern.len() { end = std.text.rfind(pattern[0..end], "/") ?? 0 }
-    if end == 0 { return .None }
-    let folder = pattern[0..end].clone()
+    // The path before the wildcard. A character behind a `\` stands for itself.
+    let folder = ""
+    let from: u64 = 0
+    let end: u64 = 0
+    while end < pattern.len() && !(["*", "?", "["].any { c => pattern.byte(end) == c.byte(0) }) {
+        if pattern.byte(end) == '\\' && end + 1 < pattern.len() {
+            folder.push(pattern[from..end])
+            end += 1
+            from = end
+        }
+        end += 1
+    }
+    folder.push(pattern[from..end])
+    if end < pattern.len() {
+        end = std.text.rfind(pattern[0..end], "/") ?? 0
+        folder = folder[0..std.text.rfind(folder, "/") ?? 0].clone()
+    }
+    if folder.is_empty() { return .None }
     let real = std.sys.Fs.resolve(folder) ?? folder.clone()
-    if real == folder { return .None }
-    // The name of a folder can have a character that means something in a pattern.
-    for c in ["\\", "*", "?", "["] { real = real.replace(c, "\\$c") }
-    .Some("$real${pattern[end..]}")
+    if real == folder { .None } else { .Some("${escaped(real)}${pattern[end..]}") }
 }
 
 priv fn scalars(s: str) -> Vec<u32> {
