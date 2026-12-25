@@ -27,11 +27,12 @@ This page is about this program, not about the original mdoctor, which cleans mo
 | `xcode` | `~/Library/Developer/Xcode/Archives` | – | 30 days |
 | `xcode` | [Simulators](#simulators) that Xcode can't run. Those on an older runtime only with `MDOCTOR_ALLOW_SIMULATOR_PRUNE=true` | – | None |
 | `ios_backups` | `~/Library/Application Support/MobileSync/Backup` | – | 90 days |
+| `large_items` | [Large items](#large-items): only lists them, and deletes those that you name with `--items`. Never an AI model | The same, without simulators and `~/.cache` | None |
 | `downloads` | Never deletes. Lists files over 500 MB in `~/Downloads` | The same | 7 days |
 
 With an age limit, an item is deleted when its last change was more days ago. Without one, it is deleted however new it is.
 
-> **`--days N` replaces every limit in the table at once**, and so does `DAYS_OLD_OVERRIDE`. `mdoctor clean --force --days 1` also deletes iOS backups that are a few days old. Use `--days` together with `-m`. It changes nothing for simulators.
+> **`--days N` replaces every limit in the table at once**, and so does `DAYS_OLD_OVERRIDE`. `mdoctor clean --force --days 1` also deletes iOS backups that are a few days old. Use `--days` together with `-m`. It changes nothing for simulators and `large_items`.
 
 ### Risk levels
 
@@ -104,7 +105,7 @@ mdoctor doesn't know a folder that you set only in a settings file of the tool, 
 
 The preview shows each thing with its size and its command, also without `--verbose`. In each module, containers come first, then the build cache, volumes and images, the largest of each kind first. Images whose size is `shared` or `unknown` are the last. A full preview shows `dev_caches` before `reclaim`.
 
-- **What stays:** every container that is running, paused, restarting or in any other state, and its image. Volumes stay without the variable, and a volume whose driver isn't `local` stays also with it, because its data can be on another machine.
+- **What stays:** every container that is running, paused, restarting or in any other state, and its image. Volumes stay without the variable, unless you [name one](#large-items), and a volume whose driver isn't `local` stays also with it, because its data can be on another machine.
 - **Only what you saw goes.** Each command names one thing, and removes nothing else. After you confirm, mdoctor asks Docker again, and leaves out what changed. The build cache is the exception: it goes as a whole, as it is at that moment.
 - **A container uses the image it was made from and each image that it mounts.** Such an image stays with a container that runs, waits for one that is stopped, and is not in `dev_caches`.
 - **The base of an image in use can go.** If your container runs `app:1`, and you built that on `base:1`, only `app:1` counts as in use. `app:1` and the container keep working without `base:1`, because Docker keeps the layers that they share. But before you can build on `base:1` again, you have to pull it, or build it if it was your own. The preview says so when it offers an image, but not which images are a base, because Docker doesn't tell.
@@ -169,6 +170,61 @@ No Mac was available to try this, so two things are not known:
 - What `simctl` does with a simulator that starts in the moment after the last list. mdoctor doesn't rely on `simctl` to refuse, so such a simulator can be deleted. Close Xcode and the Simulator app first.
 - Whether the simulators that the list marks as not available are exactly those that `simctl delete unavailable` takes.
 
+### Large items
+
+> **`large_items` only lists. It deletes nothing without `--items`,** also in a full `mdoctor clean --force`. What you name there goes for good.
+
+`mdoctor clean -m large_items` lists large things that only you can judge, the largest first:
+
+| What | Key | What deletes it |
+|---|---|---|
+| Models, datasets and spaces of Hugging Face in `~/.cache/huggingface/hub`, and models of Ollama in `~/.ollama/models` | None | [Only you](#ai-models-are-only-listed) |
+| Android emulators in `~/.android/avd` | `avd:NAME` | mdoctor deletes the folder `NAME.avd`, then the file `NAME.ini` |
+| Docker volumes that no container uses, also no stopped one | `volume:NAME` | `docker volume rm NAME`, as [above](#docker) |
+| [Simulators](#simulators) of Xcode, also those on the newest runtime, on a Mac | `sim:UDID` | `xcrun simctl delete UDID` |
+| Folders in `~/.cache` on a Mac, except those that a [tool](#caches-that-their-own-tool-cleans) or another module cleans | `cache:NAME` | mdoctor deletes the folder |
+
+To delete some, copy their keys. This shows what would go, and `--force` deletes it after asking:
+
+```sh
+mdoctor clean -m large_items --items avd:Pixel_7,volume:old-data
+```
+
+- **You have to name each item.** `--items` works only together with `-m large_items`, so no other cleanup can delete one.
+- **A wrong key stops the run.** If one of the keys is not in the list, mdoctor deletes nothing at all, also none of the others, and ends with status 2.
+- **An item in use has no key in the list.** It is under "Left alone" with the reason. If you name it, it stays, and the others go. mdoctor looks again after you confirm and right before it deletes an emulator, a simulator or a cache folder. A very short time remains between that look and the deletion.
+  - An emulator is in use when a running process has locked it, has its name behind `-avd` or `@`, or has its folder among its arguments.
+  - A cache folder is in use when a program with its name runs, a program has a file in it open, or something in it changed within the last hour. mdoctor asks `lsof` for the open files, which sees only the programs of your own user.
+  - A simulator is in use when it isn't shut down.
+  - Docker itself refuses a volume that a container uses again.
+- **When in doubt, an item stays.** That is so when a program doesn't answer, or when the path of a cache folder or emulator has a character that isn't plain ASCII, because `lsof` and `ps` may show it differently.
+- **An emulator must be the only one with its folder.** A renamed emulator can keep its old folder, so that `New.ini` names `Old.avd`. mdoctor deletes `NAME.avd` only if `NAME.ini` names it and no other `.ini` file there does.
+- **Names with other characters than letters, digits and `-_./:+@%=` get no key.** You can only delete these yourself.
+- **On Linux, folders in `~/.cache` are not listed here.** `caches` deletes them there without a key.
+- **Your whitelist protects emulators, simulators and cache folders,** by the item itself, a folder above it or something in it. It can't protect a Docker volume. `MDOCTOR_DOCKER_SAFE_PRUNE=false` leaves all volumes alone.
+- **`xcode` and `dev_caches` keep their own rules.** A full cleanup still deletes the simulators that Xcode can't run, and with `MDOCTOR_ALLOW_DOCKER_PRUNE=true` the unused volumes. What they delete is not listed here again.
+
+Android has a command to delete an emulator, `avdmanager delete avd`. mdoctor doesn't use it, because it can't be held to one folder: it deletes the folder that the `.ini` file names, wherever that is.
+
+#### AI models are only listed
+
+No module deletes `~/.cache/huggingface`, `~/.ollama` or anything in them, also not with the command of a tool that a variable points there. mdoctor can't tell reliably where models are kept or whether a program uses one. The list shows the command for you, with the names to put in:
+
+| | Command | What to know |
+|---|---|---|
+| Hugging Face | `hf cache rm NAME --cache-dir ~/.cache/huggingface/hub` | It asks before it deletes. It looks for the revision of the model, so if you have a renamed copy with the same revision, the other one can go. Read what it says before you confirm |
+| Ollama | `ollama rm NAME` | It deletes at once, without a question. It asks the Ollama that runs, which can use another folder than the one that mdoctor lists |
+
+Other files in `~/.cache/huggingface`, such as those in `xet`, are neither listed nor deleted.
+
+**mdoctor doesn't recognise models that are kept in another folder.** It doesn't list them, and a cleanup can delete them if they are in a folder that it cleans, such as `~/.cache` on Linux or `~/Library/Caches` on a Mac. Examples are models of other programs, and those that you moved with `HF_HOME` or `OLLAMA_MODELS`:
+
+- **[Protect the folder](#protect-a-path) with your whitelist.** This is the only sure way.
+- mdoctor also leaves alone the folders that `HF_HOME`, `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE` and `OLLAMA_MODELS` name, and `huggingface` in the one of `XDG_CACHE_HOME`. But it sees these variables only if they are set where you run it, and a value that isn't a full path or starts with something else than `~/` is ignored. If one of them names a whole folder of caches, all of that stays.
+- On Linux, Ollama as a service keeps its models in `/usr/share/ollama`, where other users can't look. mdoctor never deletes there. `ollama list` shows them.
+- A Docker volume can hold models too. mdoctor doesn't know what is in a volume, so look before you name one.
+- The same goes for Android emulators that you moved with `ANDROID_AVD_HOME`: they are not listed, and only your whitelist protects them.
+
 ### System package caches
 
 > **These are the only commands that mdoctor runs with `sudo`.** Look for `sudo -n` in the preview.
@@ -217,14 +273,16 @@ To get the list, mdoctor runs `apt-get -s autoremove`, which only simulates, or 
 | **Gone for good** | Old versions of Homebrew packages | Homebrew usually installs only the current version |
 | **Gone for good** | Old versions in the cache of pacman, and packages in the cache of apt that no repository has any more | You can't go back to such a version from the cache. The [Arch Linux Archive](https://archive.archlinux.org/) keeps old versions for Arch itself |
 | **Gone for good** | Simulators with the apps and data in them | You can make a new, empty one in Xcode if you have its runtime |
-| **Slow** | Large downloads, such as AI models in `~/.cache/huggingface` and Docker images, and package caches | When they are downloaded again. Until then you can't work offline |
+| **Gone for good** | Android emulators with the apps and data in them, if you named them | You can make a new, empty one in Android Studio |
+| **Slow** | Large downloads, such as Docker images and AI models in a [folder that mdoctor doesn't recognise](#ai-models-are-only-listed), and package caches | When they are downloaded again. Until then you can't work offline |
 | **Easy** | Other caches, `DerivedData` and Docker's build cache | When the program needs them |
 
 ## What is never deleted
 
 A path is deleted only if it passes every check in [`src/safety.blood`](../src/safety.blood), once for the preview and again right before the deletion. The folder of a [tool's command](#caches-that-their-own-tool-cleans) is checked there too, both times. This leaves alone:
 
-- everything outside 15 known cache, log and trash folders and the caches of the tools above, all in your home directory. The 15 folders themselves stay too
+- everything outside 15 known cache, log and trash folders, the caches of the tools above and the emulators in `~/.android/avd`, all in your home directory. The folders themselves stay too
+- the [AI models](#ai-models-are-only-listed) in `~/.cache/huggingface` and `~/.ollama`
 - system folders, and standard folders such as `Documents`, `Desktop` and `.ssh`
 - a tool's cache that is a symbolic link, or has one directly in it
 - otherwise what a symbolic link leads to. A link directly in one of the folders stays too. One deeper inside goes with its folder, but is never followed
@@ -239,6 +297,7 @@ Some modules leave more alone:
 - `caches` and `browser` skip the cache of a program that is running, if they recognize it by its name. If mdoctor can't list the running programs, it skips all of them. The other modules don't look at running programs, except `dev_caches` for yay. So `dev_caches` can empty the cache of another package manager that is working.
 - No module removes an installed package of your system. `apt` and `pacman` [only list](#why-packages-are-only-listed) those that nothing needs.
 - No module deletes the cache of [Homebrew](#homebrew) when Homebrew is installed. `caches` also skips a folder called `Homebrew` that isn't the cache in use.
+- `large_items` only [lists](#large-items). It deletes an item only if you name its key.
 - `crash_reports` only lists core dumps, and everything in `/var/crash` and `/var/lib/systemd/coredump`.
 
 mdoctor uses `sudo` only for the two commands of the [package caches](#system-package-caches), and only in a forced run after you confirmed.
@@ -248,8 +307,8 @@ mdoctor uses `sudo` only for the two commands of the [package caches](#system-pa
 Add it to `~/.config/mdoctor/cleanup_whitelist`, one path per line. Create the file if it isn't there. The original mdoctor reads the same file.
 
 ```text
-# AI models: slow to download again
-~/.cache/huggingface
+# AI models of Whisper: slow to download again
+~/.cache/whisper
 # Packages from mvn install
 ~/.m2/repository
 ```
@@ -265,7 +324,7 @@ caches — 1 item(s), 8 KB
          8 KB  ~/.cache/fontconfig
 
 Left alone
-  ~/.cache/huggingface — protected by your whitelist
+  ~/.cache/whisper — protected by your whitelist
 
 Total: 1 item(s), about 8 KB.
 Nothing was deleted. Run again with --force to delete these items.
@@ -275,15 +334,15 @@ Another reason, such as "is running", tells you nothing about your whitelist. Cl
 
 These mistakes give no message, and nothing is protected:
 
-- **A comment behind a path.** In `~/.cache/huggingface # models` the comment becomes part of the path. Give it a line of its own.
+- **A comment behind a path.** In `~/.cache/whisper # models` the comment becomes part of the path. Give it a line of its own.
 - **A typing mistake.** A path that doesn't exist still counts as an entry.
 - **A missing file.** This also goes for one that `MDOCTOR_CLEANUP_WHITELIST_FILE` names, which is then used instead of the usual file.
 
 The other rules:
 
 - Start a path with `/` or `~/`. mdoctor doesn't understand `$HOME`, and cleans nothing until such a line is fixed. The same goes for a file that it can't read.
-- A path protects itself and everything in it. mdoctor deletes a listed item as a whole or not at all, and runs a tool's command only if nothing in its folder is protected, so `~/.cache/huggingface/hub` protects all of `~/.cache/huggingface`.
-- A `*` protects the whole folder that holds it: `~/.cache/hug*` protects all of `~/.cache`.
+- A path protects itself and everything in it. mdoctor deletes a listed item as a whole or not at all, and runs a tool's command only if nothing in its folder is protected, so `~/.cache/whisper/base.pt` protects all of `~/.cache/whisper`.
+- A `*` protects the whole folder that holds it: `~/.cache/whis*` protects all of `~/.cache`.
 - Upper and lower case are the same.
 
 ## Before you use `--force`
@@ -329,6 +388,7 @@ mdoctor can't restore anything. What you can do is find out what is gone, and ge
    | `apt`, `pacman` | Nothing to do for installed packages: they stay as they are. apt and pacman download a package again when they need it |
    | yay in `dev_caches` | Nothing to do: yay downloads and builds the package again with the next update |
    | `xcode` | `DerivedData` comes back with the next build, an archive only from a backup. Make a new simulator in Xcode. For the data in the old one, use a backup |
+   | `large_items` | Make a new emulator in Android Studio, or a new simulator in Xcode. For the data in the old one or in a volume, use a backup |
    | `trash`, `ios_backups`, `logs`, `crash_reports` | Use a backup |
 
    Look in your backups soon, because old ones are often removed over time. Many backup programs leave out caches and the Trash.
@@ -352,3 +412,4 @@ If mdoctor deleted something that this page says is left alone, please [report i
 - The commands for apt, pacman and yay were tried only in containers: apt on Debian 12 and 13 and Ubuntu 24.04 and 26.04, pacman and yay on an emulated Arch.
 - The package caches are looked for only in their default folders.
 - Xcode's `simctl` was never run on a real Mac by this project, also not for a preview. What mdoctor expects from it comes from public sources, and [some things are not known](#simulators).
+- `large_items` was tried on Linux only, with made-up emulators. That goes for `lsof` and `ps` on a Mac too, which mdoctor asks whether an item is in use.

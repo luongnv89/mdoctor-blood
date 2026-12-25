@@ -16,6 +16,7 @@ The first version: [mdoctor](https://github.com/luongnv89/mdoctor) 5.0.0, rewrit
 - `clean` deletes the [simulators](docs/safety.md#simulators) that Xcode can't run, with `xcode`. Those on older runtimes are only listed with their size, and go with `MDOCTOR_ALLOW_SIMULATOR_PRUNE=true`. A simulator that isn't shut down stays.
 - `clean` empties the [package cache](docs/safety.md#system-package-caches) of apt with the new module `apt`, and removes old versions from that of pacman with `pacman`. These two commands use `sudo`, only after you confirmed and without asking for a password. An unattended full cleanup without the right to use `sudo` therefore ends with status 1 when there is something to clean there. Installed packages are never removed: those that nothing needs are only listed.
 - `clean` empties the build folders of yay with yay's own command, with `dev_caches`. paru has no command that can be held to a preview, so `caches` deletes `~/.cache/paru` like any other folder there.
+- `clean` lists AI models, Android emulators, simulators, unused Docker volumes and, on a Mac, folders in `~/.cache` with the new module [`large_items`](docs/safety.md#large-items). It deletes only those that you name with `--items`. AI models in `~/.cache/huggingface` and `~/.ollama` are never deleted, also not by `caches`: the list shows the command for you.
 - `fix` prints the commands that solve a problem, and never runs them.
 - `diagnose` finds out why a machine is slow.
 - `benchmark` measures disk, network and CPU speed.

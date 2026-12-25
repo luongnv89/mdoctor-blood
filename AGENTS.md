@@ -25,6 +25,7 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 | `src/homebrew.blood` | Asks Homebrew what it would remove, and holds its two commands |
 | `src/packages.blood` | Looks at the package caches of apt and pacman, lists unused packages, and holds the only two commands with `sudo` |
 | `src/simulators.blood` | Finds the simulators of Xcode that can go, and their commands |
+| `src/large_items.blood` | Lists AI models, emulators, simulators, volumes and caches, and plans those that the user names |
 | `src/cleanup_log.blood` | Records what a forced cleanup did, in a file of limited size |
 | `src/benchmark.blood` | The speed tests |
 | `src/info.blood` | The user, shell, CPU and tool versions in `mdoctor info` |
@@ -42,6 +43,7 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 - Only `Guard.remove` in `src/safety.blood` may call `remove_tree`. CI checks this.
 - Clean through the tool's own command where it has one. Add it to `src/tools.blood` under the rules at the top of that file. `docs/safety.md` says why a cache has no command.
 - A test never starts a tool. Put a layer in place of `mdoctor.probe.Solo`, such as `Recorder` in `src/main_tests.blood`, and in place of `mdoctor.probe.Batch`, which asks Docker, Homebrew, simctl and the package managers. Try a command by hand only with `env -i HOME=…` and a throw-away folder.
+- AI models are only listed. Nothing may delete in `~/.cache/huggingface` or `~/.ollama`, and no command for a model may get into a plan.
 - Root gets only the exact words in `src/packages.blood`. No command removes a package of the system. Try package managers and `sudo` only in a container.
 - Never run `mdoctor clean --force` on a real home directory to test it. Use `std.sys.MemFs` in a test, or a container.
 - A change to `src/safety.blood` needs a test for what it refuses.

@@ -37,9 +37,12 @@ A full `check` uses the network, and saves its score and a [report](../README.md
 | Old crash reports | `mdoctor clean -m crash_reports` | all |
 | Xcode builds and archives | `mdoctor clean -m xcode` | Mac |
 | Simulators that Xcode can't run, or on older runtimes | `mdoctor clean -m xcode` | Mac |
+| AI models of Hugging Face and Ollama | `mdoctor clean -m large_items` | all |
+| Android emulators, unused Docker volumes | `mdoctor clean -m large_items` | all |
+| Simulators that you no longer need, folders in `~/.cache` | `mdoctor clean -m large_items` | Mac |
 | Old iPhone and iPad backups | `mdoctor clean -m ios_backups` | Mac |
 
-These are previews. Before you add `--force` to one, read [what it deletes and how to protect a path](safety.md). `downloads` never deletes. `apt` and `pacman` only clean the cache and need [`sudo`](safety.md#system-package-caches) for that. They never remove an installed package.
+These are previews. Before you add `--force` to one, read [what it deletes and how to protect a path](safety.md). `downloads` never deletes. `large_items` deletes only what you name with [`--items`](safety.md#large-items), and never an AI model. `apt` and `pacman` only clean the cache and need [`sudo`](safety.md#system-package-caches) for that. They never remove an installed package.
 
 ## Speed and startup
 
