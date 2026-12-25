@@ -54,6 +54,6 @@ Afterwards, report the counts, every failure, and any deleted path that wasn't i
 
 ## Fix
 
-`mdoctor fix dns` and `mdoctor diagnose` print commands and run none. Many of them need `sudo` or change the system, and `mdoctor fix disk` prints `mdoctor clean --force`. Explain them and let the user run them.
+`mdoctor fix dns` and `mdoctor diagnose` print commands and run none. Many of them need `sudo` or change the system, and `mdoctor fix disk`, which exists on a Mac only, prints `mdoctor clean --force`. Explain them and let the user run them.
 
 The [guidebook](https://github.com/luongnv89/mdoctor-blood/blob/main/docs/guidebook.md) says which command fits which problem.
