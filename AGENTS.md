@@ -58,7 +58,7 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 
 1. Add it to `src/registry.blood`.
 2. In `src/checks/`, write `NAME_probes` (the commands) and `NAME` (the report made from `Answers`).
-3. Add both to `src/checks/dispatch.blood`. Commands that depend on the first answers go into `NAME_follow_up`, also there. Add the answers that they need to `busy` in `src/checks/checks_tests.blood`.
+3. Add both to `src/checks/dispatch.blood`. Commands that depend on the first answers go into `NAME_follow_up`, also there. Add the answers that every branch of it needs to `busy` in `src/checks/checks_tests.blood`.
 4. Test the report with sample output: `a.say("command line", "its output")`.
 
 ## Release

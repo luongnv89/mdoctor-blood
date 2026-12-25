@@ -8,7 +8,7 @@ priv fn arch() -> mdoctor.host.Host { mdoctor.host.Host { os: .Arch, name: "Arch
 
 priv const MEMINFO: str = "MemTotal:       16000000 kB\nMemFree:         1000000 kB\nMemAvailable:    8000000 kB\nSwapTotal:       2000000 kB\nSwapFree:        1500000 kB\n"
 
-test "every registered check has a report, and commands its report can find" {
+test "every registered check has a report" {
     provide { std.sys.MemFs, std.sys.Env.Empty } {
         for h in [mac(), debian(), arch()] {
             for m in mdoctor.registry.of_kind(mdoctor.registry.modules(h.os), .Check) {
@@ -22,10 +22,11 @@ test "every registered check has a report, and commands its report can find" {
 }
 
 /// Fills the machine `h` so that the checks have something to ask about, and answers their first
-/// commands so that every second step has commands too.
+/// commands so that every branch of a second step gives its commands too.
 priv fn busy(h: mdoctor.host.Host) -> mdoctor.probe.Answers needs { std.sys.Fs } fails { std.sys.IoError } {
     let home = h.home.clone()
     for d in [".cache/uv", ".local/share/pnpm", ".npm", "miniconda3/envs/ml", "code/a/node_modules", "code/b/venv", "code/c/.venv", "code/d/target"] { std.sys.Fs.make_dir_all("$home/$d")? }
+    for d in ["Library/Caches/pip", "Library/Developer/Xcode/DerivedData"] { std.sys.Fs.make_dir_all("$home/$d")? }
     for d in ["/Applications/Example.app", "/tmp/claude-501"] { std.sys.Fs.make_dir_all(d)? }
     std.sys.write_text("$home/code/d/Cargo.toml", "")?
     for f in SHELL_FILES { std.sys.write_text("$home/${f.0}", "x")? }
@@ -44,7 +45,7 @@ test "no check uses sudo, neither at first nor in its second step" {
             for m in mdoctor.registry.of_kind(mdoctor.registry.modules(h.os), .Check) {
                 let asked = probes(m.name, h)
                 if follow_up(m.name, h, a) is .Some(next) {
-                    // If this fails for a new second step, add the answers that it needs to `busy`.
+                    // If this fails for a new second step, add the answers that all its branches need to `busy`.
                     assert !next.is_empty()
                     asked.append_move(next)
                 }
