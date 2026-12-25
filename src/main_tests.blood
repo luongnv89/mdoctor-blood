@@ -2285,6 +2285,74 @@ test "a full check saves its score and its report, and one check alone saves nei
     }
 }
 
+/// Why a score can't be saved.
+@derive(Copy, Eq)
+priv enum Trouble { Private, NotText, Full, Broken }
+
+/// A disk that is full after one more byte.
+priv layer std.sys.Fs.Full: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[0..1])?
+        fail std.sys.io_of(std.os.ENOSPC, "")
+    }
+    ..
+}
+
+/// Ends a full check in `home` as `line` does, when an earlier score is there and `trouble` keeps the
+/// new one from being saved. Returns what it wrote to stdout and stderr, and whether the history file
+/// is still the same.
+priv fn unsaved(line: str, home: str, trouble: Trouble) -> (str, str, bool) needs { std.test.Asserts, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let .Ok(a) = parse(mdoctor.text.words(line)) else {
+        assert false
+        return ("", "", false)
+    }
+    mdoctor.history.save(home, mdoctor.history.Entry { timestamp: "2026-01-01T03:04:05Z", score: 80, rating: "Good", warnings: 1, failures: 2 })?
+    let file = mdoctor.history.file(home)
+    let before = std.sys.Fs.read(file)?
+    if trouble == .NotText {
+        before.push(0xff)
+        std.sys.Fs.write(file, before)?
+    }
+    let h = mdoctor.host.Host { os: .Debian, name: "", home: home.clone() }
+    let s = mdoctor.report.Section.new("disk", "Disk")
+    s.ok("fine")
+    let p = mdoctor.view.Paint { on: false }
+    let score = mdoctor.report.score([s.clone()])
+    let answers = mdoctor.probe.Answers.new()
+    match trouble {
+        .Private => provide { std.sys.Fs.Private(home) } { keep(a, h, p, [s.clone()], score, answers, "2026-01-02T03:04:05Z", "host")? },
+        .NotText => keep(a, h, p, [s.clone()], score, answers, "2026-01-02T03:04:05Z", "host")?,
+        .Full => provide { std.sys.Fs.Full } { keep(a, h, p, [s.clone()], score, answers, "2026-01-02T03:04:05Z", "host")? },
+        .Broken => provide { std.sys.Fs.Unreadable } { keep(a, h, p, [s.clone()], score, answers, "2026-01-02T03:04:05Z", "host")? },
+    }
+    // The report doesn't need the history.
+    assert std.sys.Fs.exists(mdoctor.markdown.file(home))? == (trouble != .Full)
+    (std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?, std.sys.Fs.read(file)? == before)
+}
+
+test "a score that can't be saved is reported on stderr with its file, the reason and a safe next step" {
+    let cases: Vec<(Trouble, str, str)> = [
+        (.Private, "Permission denied", "Make sure that your user can read and write this file and the folder that holds it, then run 'mdoctor check' again."),
+        (.NotText, "not UTF-8 text", "Move this file to another folder to keep the earlier runs. The next full check starts a new one."),
+        (.Full, "No space left on device", "Free some space on this disk, then run 'mdoctor check' again."),
+        (.Broken, "Input/output error", "The earlier runs were not changed. Look at this file, the folder that holds it and the disk, then run 'mdoctor check' again."),
+    ]
+    for (trouble, why, step) in cases {
+        for word in ["sudo", "rm ", "chmod", "chown", "`"] { assert !step.contains(word) }
+        for (home, shown) in [("/home/ada", "/home/ada"), ("/home/zoé\x1b[2J", "/home/zoé?[2J")] {
+            for line in ["check", "check --json"] {
+                let (out, err, same) = provide { std.sys.MemFs, std.sys.Stdio.Capture } { unsaved(line, home, trouble)? }
+                assert same
+                let said = "mdoctor: could not save the score history $shown/.mdoctor-blood/history.jsonl: $why. $step\n"
+                // A full disk has no room for the report either.
+                let more = if trouble == .Full { "mdoctor: could not save the report $shown/.mdoctor-blood/report.md: $why.\n" } else { "" }
+                assert err == "$said$more"
+                assert out == if trouble == .Full || line == "check --json" { "" } else { "Report: ~/.mdoctor-blood/report.md\n" }
+            }
+        }
+    }
+}
+
 test "a report that can't be saved is reported once on stderr, and the check goes on" {
     for line in ["check", "check --json"] {
         provide { std.sys.MemFs, std.sys.Stdio.Capture } {
