@@ -1013,8 +1013,8 @@ test "the output of a package manager is kept only when it reports something" {
     good.say("dpkg --audit", "")
     bad.say("apt-get -s autoremove", "Remv foo [1]\n")
     good.say("apt-get -s autoremove", "Reading package lists...\n")
-    bad.say("pacman -Qtdq", "foo\n")
-    good.say("pacman -Qtdq", "")
+    bad.say(ORPHANS, "foo\n")
+    good.say(ORPHANS, "")
     bad.say(PACNEW, "/etc/foo.pacnew\n")
     good.say(PACNEW, "")
     bad.say(APT_LIST, "Listing...\nfoo/stable 2 amd64 [upgradable from: 1]\n")
@@ -1027,12 +1027,12 @@ test "the output of a package manager is kept only when it reports something" {
     assert node(bad).outputs == ["npm doctor", NPM_OUTDATED]
     assert python(bad).outputs == ["pip3 check", PIP_OUTDATED]
     assert apt(bad).outputs == ["dpkg --audit", "apt-get -s autoremove"]
-    assert pacman(bad).outputs == ["pacman -Qtdq", PACNEW]
+    assert pacman(bad).outputs == [ORPHANS, PACNEW]
     assert updates(debian(), bad).outputs == [APT_LIST, "apt-get -s upgrade"]
     assert updates(arch(), bad).outputs == ["pacman -Qu"]
     let slow = mdoctor.probe.Answers.new()
     for tool in ["brew --version", "npm -v", "pip3 --version"] { slow.say(tool, "1") }
-    for tool in ["brew doctor", BREW_OUTDATED, "npm doctor", NPM_OUTDATED, "pip3 check", PIP_OUTDATED, "dpkg --audit", "apt-get -s autoremove", "pacman -Qtdq", PACNEW, APT_LIST, "apt-get -s upgrade", "pacman -Qu"] { slow.say_timeout(tool) }
+    for tool in ["brew doctor", BREW_OUTDATED, "npm doctor", NPM_OUTDATED, "pip3 check", PIP_OUTDATED, "dpkg --audit", "apt-get -s autoremove", ORPHANS, PACNEW, APT_LIST, "apt-get -s upgrade", "pacman -Qu"] { slow.say_timeout(tool) }
     let missing = mdoctor.probe.Answers.new()
     for a in [good, slow, missing] {
         for s in [homebrew(a), node(a), python(a), apt(a), pacman(a), updates(debian(), a), updates(arch(), a)] { assert s.outputs.is_empty() }
@@ -1077,7 +1077,7 @@ test "package managers" {
     assert s.has(.Info, "Installed packages: 2") && s.has(.Warn, "Broken") && s.has(.Info, "1.00 GB")
     let b = mdoctor.probe.Answers.new()
     b.say("pacman -Q", "a 1\nb 1\n")
-    b.say("pacman -Qtdq", "b\n")
+    b.say(ORPHANS, "b\n")
     let t = pacman(b)
     assert t.has(.Info, "Installed packages: 2") && t.has(.Info, "Orphan packages: 1")
 }
@@ -1113,18 +1113,23 @@ test "orphan packages: none, some, and a query that failed" {
     a.say("du -sk /var/cache/pacman/pkg", "1048576\t/var/cache/pacman/pkg\n")
     a.say(PACNEW, "/etc/foo.pacnew\n")
     // Without orphans, pacman ends with 1 and writes nothing.
-    a.say_code("pacman -Qtdq", 1, "")
+    a.say_code(ORPHANS, 1, "")
     assert pacman(a).has(.Ok, "No orphan packages.") && pacman(a).count(.Ok) == 1
-    a.say("pacman -Qtdq", "libfoo\nzlib\n")
+    let unsynced = "warning: database file for 'core' does not exist (use '-Sy' to download)\n"
+    a.put(ORPHANS, mdoctor.probe.Reply { started: true, code: 1, err: unsynced.clone() })
+    assert pacman(a).has(.Ok, "No orphan packages.")
+    a.put(ORPHANS, mdoctor.probe.Reply { started: true, code: 1, err: "${unsynced}error: could not open file /var/lib/pacman/local/a-1/desc\n" })
+    assert pacman(a).has(.Info, "Orphan packages: could not determine") && pacman(a).count(.Ok) == 0
+    a.say(ORPHANS, "libfoo\nzlib\n")
     assert pacman(a).has(.Info, "Orphan packages: 2") && pacman(a).count(.Ok) == 0
     for r in failures(1, "error: failed to initialize alpm library\n", "libfoo\n") {
-        a.put("pacman -Qtdq", r.clone())
+        a.put(ORPHANS, r.clone())
         let s = pacman(a)
         assert s.has(.Info, "Orphan packages: could not determine") && s.count(.Ok) == 0
         assert s.has(.Info, "Installed packages: 2") && s.has(.Info, "Package cache size: 1.00 GB") && s.has(.Warn, "1 unmerged")
         assert s.outputs == [PACNEW]
     }
-    a.say_timeout("pacman -Qtdq")
+    a.say_timeout(ORPHANS)
     let s = pacman(a)
     assert s.has(.Info, "pacman -Qtdq timed out") && !s.has(.Info, "Orphan packages") && s.count(.Ok) == 0
     assert s.has(.Info, "Package cache size: 1.00 GB") && s.has(.Warn, "1 unmerged")

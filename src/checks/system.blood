@@ -153,7 +153,7 @@ pub fn updates(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.report
         },
         .Arch => {
             let r = a.get("pacman -Qu")
-            if !late(mut s, r, "pacman -Qu") { pending(mut s, pacman_count(r), "pacman -Qu", "sudo pacman -Syu") }
+            if !late(mut s, r, "pacman -Qu") { pending(mut s, pacman_updates(r), "pacman -Qu", "sudo pacman -Syu") }
         },
         .OtherLinux => s.info("Update status: not supported on this distribution."),
     }

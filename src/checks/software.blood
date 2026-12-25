@@ -334,16 +334,27 @@ pub fn apt(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
     s
 }
 
+/// In English, so that a warning can be told from an error.
+priv const ORPHANS: str = "env LC_ALL=C pacman -Qtdq"
 priv const PACNEW: str = "find /etc ( -name *.pacnew -o -name *.pacsave )"
 
 pub fn pacman_probes() -> Vec<mdoctor.probe.Probe> {
-    [mdoctor.probe.cmd("pacman -Q", 60), mdoctor.probe.cmd("pacman -Qu", 60), mdoctor.probe.cmd("pacman -Qtdq", 10), mdoctor.probe.cmd("du -sk /var/cache/pacman/pkg", 30), mdoctor.probe.cmd(PACNEW, 10)]
+    [mdoctor.probe.cmd("pacman -Q", 60), mdoctor.probe.cmd("pacman -Qu", 60), mdoctor.probe.cmd(ORPHANS, 10), mdoctor.probe.cmd("du -sk /var/cache/pacman/pkg", 30), mdoctor.probe.cmd(PACNEW, 10)]
 }
 
-/// How many packages a query of pacman listed, or None when it failed.
-priv fn pacman_count(r: mdoctor.probe.Reply) -> Option<u64> {
-    // Without a match, pacman ends with 1 and writes nothing.
+/// How many updates `pacman -Qu` listed, or None when it failed.
+priv fn pacman_updates(r: mdoctor.probe.Reply) -> Option<u64> {
+    // Without updates, pacman ends with 1 and writes nothing.
     let none = r.code == 1 && r.out.trim().is_empty() && r.err.trim().is_empty()
+    if r.ok() || none { .Some(mdoctor.text.count_lines(r.out)) } else { .None }
+}
+
+/// How many orphans pacman listed, or None when it failed.
+priv fn orphan_count(r: mdoctor.probe.Reply) -> Option<u64> {
+    // Without orphans, pacman ends with 1. A warning, such as one about a database that was never downloaded, changes
+    // nothing about the installed packages.
+    let trouble = [l.clone() for l in r.err.lines() if !l.trim().is_empty() && !l.starts_with("warning: ")]
+    let none = r.code == 1 && r.out.trim().is_empty() && trouble.is_empty()
     if r.ok() || none { .Some(mdoctor.text.count_lines(r.out)) } else { .None }
 }
 
@@ -353,17 +364,17 @@ pub fn pacman(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
     installed(mut s, all, "pacman -Q", mdoctor.text.count_lines(all.out))
     let updates = a.get("pacman -Qu")
     if !late(mut s, updates, "pacman -Qu") {
-        if pacman_count(updates) is .Some(n) { s.info("Available package updates: $n (as of the last database sync)") } else { s.info("Available package updates: could not determine") }
+        if pacman_updates(updates) is .Some(n) { s.info("Available package updates: $n (as of the last database sync)") } else { s.info("Available package updates: could not determine") }
     }
-    let orphans = a.get("pacman -Qtdq")
+    let orphans = a.get(ORPHANS)
     if !late(mut s, orphans, "pacman -Qtdq") {
-        match pacman_count(orphans) {
+        match orphan_count(orphans) {
             .None => s.info("Orphan packages: could not determine"),
             .Some(0) => s.ok("No orphan packages."),
             .Some(n) => {
                 s.info("Orphan packages: $n")
                 s.advise("Review orphan packages with 'pacman -Qtdq', then remove them with 'sudo pacman -Rns'.")
-                s.attach("pacman -Qtdq")
+                s.attach(ORPHANS)
             },
         }
     }
