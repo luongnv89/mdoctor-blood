@@ -117,24 +117,24 @@ priv fn progress(p: mdoctor.view.Paint, s: str) needs { std.sys.Env, std.sys.Std
 
 priv fn unknown_module(name: str, mods: Vec<mdoctor.registry.Module>, kind: mdoctor.registry.Kind) -> u8 needs { std.sys.Stdio } {
     let all = if kind == .Fix { ", ${mdoctor.fix.ALL}" } else { "" }
-    std.sys.Stdio.eprintln("mdoctor: unknown module '$name'. Choose from: ${mdoctor.registry.names(mdoctor.registry.of_kind(mods, kind))}$all")
+    std.sys.Stdio.eprintln("mdoctor: unknown module '${mdoctor.view.plain(name)}'. Choose from: ${mdoctor.registry.names(mdoctor.registry.of_kind(mods, kind))}$all")
     2
 }
 
 priv fn unknown_command(name: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("mdoctor: unknown command '$name'. Choose from: ${std.text.join([c.name.clone() for c in mdoctor.registry.commands()], ", ")}")
+    std.sys.Stdio.eprintln("mdoctor: unknown command '${mdoctor.view.plain(name)}'. Choose from: ${std.text.join([c.name.clone() for c in mdoctor.registry.commands()], ", ")}")
     2
 }
 
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Tty, mdoctor.probe.Solo, mdoctor.probe.Batch, mdoctor.probe.Trace } {
     match parse(std.os.args()) {
         .Err(why) => {
-            std.sys.Stdio.eprintln("mdoctor: $why. Run 'mdoctor help'.")
+            std.sys.Stdio.eprintln("mdoctor: ${mdoctor.view.plain(why)}. Run 'mdoctor help'.")
             2
         },
         .Ok(a) => try { traced(a)? } catch {
             std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("mdoctor: $path: ${kind.message()}")
+                std.sys.Stdio.eprintln("mdoctor: ${mdoctor.view.plain(path)}: ${kind.message()}")
                 1
             },
         },
@@ -236,7 +236,7 @@ priv fn run(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std
                 }
                 0
             } else {
-                std.sys.Stdio.eprintln("mdoctor: history needs a number, not '${a.operand}'")
+                std.sys.Stdio.eprintln("mdoctor: history needs a number, not '${mdoctor.view.plain(a.operand)}'")
                 2
             }
         },
@@ -533,7 +533,7 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
     if list.is_empty() { list = "${h.home}/.config/mdoctor/cleanup_whitelist" }
     let guard = mdoctor.safety.Guard.open(h.home, list)
     if guard.problem is .Some(why) {
-        std.sys.Stdio.eprintln("mdoctor: $why. Nothing can be cleaned until this is fixed.")
+        std.sys.Stdio.eprintln("mdoctor: ${mdoctor.view.plain(why)}. Nothing can be cleaned until this is fixed.")
         return 1
     }
     if a.interactive {
