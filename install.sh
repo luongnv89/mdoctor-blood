@@ -134,10 +134,15 @@ main() {
 
     # A folder in PATH may end in a slash.
     found=$(command -v "$name" | tr -s /)
+    installed=$(printf '%s' "$target" | tr -s /)
     if [ -z "$found" ]; then
         printf 'Add %s to your PATH to run it as %s.\n' "$dir" "$name"
-    elif [ "$found" != "$(printf '%s' "$target" | tr -s /)" ]; then
-        printf 'Note: %s still runs %s, which comes first in your PATH.\n' "$name" "$found"
+    elif [ "$found" != "$installed" ]; then
+        folder=${installed%/*}
+        case ":$(printf '%s' "$PATH" | tr -s /):" in
+            *":$folder:"* | *":$folder/:"*) printf 'Note: %s still runs %s, which comes first in your PATH.\n' "$name" "$found" ;;
+            *) printf 'Note: %s is not in your PATH, so %s still runs %s.\n' "$dir" "$name" "$found" ;;
+        esac
     fi
 }
 
