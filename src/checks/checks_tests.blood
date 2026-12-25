@@ -1013,8 +1013,8 @@ test "the output of a package manager is kept only when it reports something" {
     good.say("dpkg --audit", "")
     bad.say("apt-get -s autoremove", "Remv foo [1]\n")
     good.say("apt-get -s autoremove", "Reading package lists...\n")
-    bad.say("pacman -Qtdq", "foo\n")
-    good.say("pacman -Qtdq", "")
+    bad.say("env LC_ALL=C pacman -Qtdq", "foo\n")
+    good.say("env LC_ALL=C pacman -Qtdq", "")
     bad.say(PACNEW, "/etc/foo.pacnew\n")
     good.say(PACNEW, "")
     bad.say(APT_LIST, "Listing...\nfoo/stable 2 amd64 [upgradable from: 1]\n")
@@ -1027,12 +1027,12 @@ test "the output of a package manager is kept only when it reports something" {
     assert node(bad).outputs == ["npm doctor", NPM_OUTDATED]
     assert python(bad).outputs == ["pip3 check", PIP_OUTDATED]
     assert apt(bad).outputs == ["dpkg --audit", "apt-get -s autoremove"]
-    assert pacman(bad).outputs == ["pacman -Qtdq", PACNEW]
+    assert pacman(bad).outputs == ["env LC_ALL=C pacman -Qtdq", PACNEW]
     assert updates(debian(), bad).outputs == [APT_LIST, "apt-get -s upgrade"]
     assert updates(arch(), bad).outputs == ["pacman -Qu"]
     let slow = mdoctor.probe.Answers.new()
     for tool in ["brew --version", "npm -v", "pip3 --version"] { slow.say(tool, "1") }
-    for tool in ["brew doctor", BREW_OUTDATED, "npm doctor", NPM_OUTDATED, "pip3 check", PIP_OUTDATED, "dpkg --audit", "apt-get -s autoremove", "pacman -Qtdq", PACNEW, APT_LIST, "apt-get -s upgrade", "pacman -Qu"] { slow.say_timeout(tool) }
+    for tool in ["brew doctor", BREW_OUTDATED, "npm doctor", NPM_OUTDATED, "pip3 check", PIP_OUTDATED, "dpkg --audit", "apt-get -s autoremove", "env LC_ALL=C pacman -Qtdq", PACNEW, APT_LIST, "apt-get -s upgrade", "pacman -Qu"] { slow.say_timeout(tool) }
     let missing = mdoctor.probe.Answers.new()
     for a in [good, slow, missing] {
         for s in [homebrew(a), node(a), python(a), apt(a), pacman(a), updates(debian(), a), updates(arch(), a)] { assert s.outputs.is_empty() }
@@ -1077,7 +1077,7 @@ test "package managers" {
     assert s.has(.Info, "Installed packages: 2") && s.has(.Warn, "Broken") && s.has(.Info, "1.00 GB")
     let b = mdoctor.probe.Answers.new()
     b.say("pacman -Q", "a 1\nb 1\n")
-    b.say("pacman -Qtdq", "b\n")
+    b.say("env LC_ALL=C pacman -Qtdq", "b\n")
     let t = pacman(b)
     assert t.has(.Info, "Installed packages: 2") && t.has(.Info, "Orphan packages: 1")
 }
@@ -1096,6 +1096,96 @@ test "an unreadable list of installed packages is not zero packages" {
     a.say_timeout("pacman -Q")
     assert apt(a).has(.Info, "dpkg -l timed out") && !apt(a).has(.Info, "Installed packages")
     assert pacman(a).has(.Info, "pacman -Q timed out") && !pacman(a).has(.Info, "Installed packages")
+}
+
+/// Replies of a query that failed: `code` with a complaint on the standard error only, a death by a signal, half an
+/// answer, and no start at all.
+priv fn failures(code: i64, complaint: str, half: str) -> Vec<mdoctor.probe.Reply> {
+    [
+        mdoctor.probe.Reply { started: true, code, err: complaint.clone() }, mdoctor.probe.Reply { started: true, code: 137 },
+        mdoctor.probe.Reply { started: true, code: 137, out: half.clone() }, mdoctor.probe.Reply {},
+    ]
+}
+
+/// Gives the reply under the command line of today and under the one from before #60, so that this test also shows the bug
+/// in the old code.
+priv fn put_orphans(mut a: mdoctor.probe.Answers, r: mdoctor.probe.Reply) {
+    a.put("env LC_ALL=C pacman -Qtdq", r.clone())
+    a.put("pacman -Qtdq", r.clone())
+}
+
+test "orphan packages: none, some, and a query that failed" {
+    let a = mdoctor.probe.Answers.new()
+    a.say("pacman -Q", "a 1\nb 1\n")
+    a.say("du -sk /var/cache/pacman/pkg", "1048576\t/var/cache/pacman/pkg\n")
+    a.say(PACNEW, "/etc/foo.pacnew\n")
+    // Without orphans, pacman ends with 1 and writes nothing.
+    put_orphans(mut a, mdoctor.probe.Reply { started: true, code: 1 })
+    assert pacman(a).has(.Ok, "No orphan packages.") && pacman(a).count(.Ok) == 1
+    let unsynced = "warning: database file for 'core' does not exist (use '-Sy' to download)\n"
+    put_orphans(mut a, mdoctor.probe.Reply { started: true, code: 1, err: unsynced.clone() })
+    assert pacman(a).has(.Ok, "No orphan packages.")
+    put_orphans(mut a, mdoctor.probe.Reply { started: true, code: 1, err: "${unsynced}error: could not open file /var/lib/pacman/local/a-1/desc\n" })
+    assert pacman(a).has(.Info, "Orphan packages: could not determine") && pacman(a).count(.Ok) == 0
+    put_orphans(mut a, mdoctor.probe.Reply { started: true, code: 0, out: "libfoo\nzlib\n" })
+    assert pacman(a).has(.Info, "Orphan packages: 2") && pacman(a).count(.Ok) == 0
+    for r in failures(1, "error: failed to initialize alpm library\n", "libfoo\n") {
+        put_orphans(mut a, r)
+        let s = pacman(a)
+        assert s.has(.Info, "Orphan packages: could not determine") && s.count(.Ok) == 0
+        assert s.has(.Info, "Installed packages: 2") && s.has(.Info, "Package cache size: 1.00 GB") && s.has(.Warn, "1 unmerged")
+        assert s.outputs == [PACNEW]
+    }
+    put_orphans(mut a, mdoctor.probe.Reply { started: true, timed_out: true })
+    let s = pacman(a)
+    assert s.has(.Info, "pacman -Qtdq timed out") && !s.has(.Info, "Orphan packages") && s.count(.Ok) == 0
+    assert s.has(.Info, "Package cache size: 1.00 GB") && s.has(.Warn, "1 unmerged")
+}
+
+test "broken packages: none, some, and a query that failed" {
+    let a = mdoctor.probe.Answers.new()
+    a.say("dpkg -l", "ii  a 1\nii  b 1\n")
+    a.say("du -sk /var/cache/apt/archives", "1048576\t/var/cache/apt/archives\n")
+    a.say("apt-get -s autoremove", "Remv foo [1]\n")
+    a.say("dpkg --audit", "")
+    assert apt(a).has(.Ok, "No broken packages.") && apt(a).count(.Ok) == 1
+    // dpkg ends with 0 also when it lists something.
+    a.say("dpkg --audit", "The following packages are only half installed:\n foo  a made-up package\n")
+    assert apt(a).has(.Warn, "Broken packages detected") && apt(a).count(.Ok) == 0
+    for r in failures(2, "dpkg: error: unable to access the dpkg database directory\n", "The following packages") {
+        a.put("dpkg --audit", r.clone())
+        let s = apt(a)
+        assert s.has(.Info, "Broken packages: could not determine") && s.count(.Ok) == 0 && s.count(.Warn) == 0
+        assert s.has(.Info, "Installed packages: 2") && s.has(.Info, "Package cache size: 1.00 GB") && s.has(.Info, "Auto-removable packages: 1")
+        assert s.outputs == ["apt-get -s autoremove"]
+    }
+    a.say_timeout("dpkg --audit")
+    let s = apt(a)
+    assert s.has(.Info, "dpkg --audit timed out") && !s.has(.Info, "Broken packages") && s.count(.Ok) == 0
+    assert s.has(.Info, "Package cache size: 1.00 GB") && s.has(.Info, "Auto-removable packages: 1")
+}
+
+test "outdated global npm packages: none, some, and a query that failed" {
+    let a = mdoctor.probe.Answers.new()
+    a.say("node -v", "v24.0.0")
+    a.say("npm -v", "11.0.0")
+    a.say_code("npm doctor", 1, "")
+    let table = "Package  Current  Wanted  Latest\nfoo  1  2  2\n"
+    a.say(NPM_OUTDATED, "")
+    assert node(a).has(.Ok, "No outdated global npm packages")
+    // npm ends with 1 when it lists something.
+    a.say_code(NPM_OUTDATED, 1, table)
+    assert node(a).has(.Warn, "1 outdated global npm package(s).") && !node(a).has(.Ok, "outdated")
+    for r in failures(1, "npm error code ENOTFOUND\nnpm error network request failed\n", table) {
+        a.put(NPM_OUTDATED, r.clone())
+        let s = node(a)
+        assert s.has(.Info, "Outdated global npm packages: could not determine") && !s.has(.Ok, "outdated") && !s.has(.Warn, "outdated")
+        assert s.has(.Ok, "Node.js: v24.0.0") && s.has(.Ok, "npm: 11.0.0") && s.has(.Warn, "npm doctor reported issues")
+        assert s.outputs == ["npm doctor"]
+    }
+    a.say_timeout(NPM_OUTDATED)
+    let s = node(a)
+    assert s.has(.Info, "npm outdated timed out") && !s.has(.Ok, "outdated") && s.has(.Warn, "npm doctor reported issues")
 }
 
 /// Stages one file for each CPU: the threads that share its core.

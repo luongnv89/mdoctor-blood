@@ -92,7 +92,9 @@ pub fn node(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
     let r = a.get(NPM_OUTDATED)
     if late(mut s, r, "npm outdated") { return s }
     let old = body(r.out, 1)
-    if old.is_empty() { s.ok("No outdated global npm packages (or none installed).") } else {
+    // npm ends with 1 when it lists something, but also when it fails, and then it lists nothing.
+    let known = r.ok() || r.code == 1 && !old.is_empty()
+    if !known { s.info("Outdated global npm packages: could not determine") } else if old.is_empty() { s.ok("No outdated global npm packages (or none installed).") } else {
         s.warn("${old.len()} outdated global npm package(s).")
         sample(mut s, "Sample outdated global npm packages:", [mdoctor.text.words(l)[0].clone() for l in old], 5)
         s.advise("Update global npm packages: 'npm outdated -g', then 'npm update -g'.")
@@ -311,7 +313,7 @@ pub fn apt(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
     if held > 0 { s.info("Held-back packages: $held") }
     let audit = a.get("dpkg --audit")
     if !late(mut s, audit, "dpkg --audit") {
-        if audit.out.trim().is_empty() { s.ok("No broken packages.") } else {
+        if !audit.ok() { s.info("Broken packages: could not determine") } else if audit.out.trim().is_empty() { s.ok("No broken packages.") } else {
             s.warn("Broken packages detected")
             s.advise("Fix broken packages: sudo dpkg --configure -a && sudo apt --fix-broken install")
             s.attach("dpkg --audit")
@@ -332,16 +334,27 @@ pub fn apt(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
     s
 }
 
+/// In English, so that a warning can be told from an error.
+priv const ORPHANS: str = "env LC_ALL=C pacman -Qtdq"
 priv const PACNEW: str = "find /etc ( -name *.pacnew -o -name *.pacsave )"
 
 pub fn pacman_probes() -> Vec<mdoctor.probe.Probe> {
-    [mdoctor.probe.cmd("pacman -Q", 60), mdoctor.probe.cmd("pacman -Qu", 60), mdoctor.probe.cmd("pacman -Qtdq", 10), mdoctor.probe.cmd("du -sk /var/cache/pacman/pkg", 30), mdoctor.probe.cmd(PACNEW, 10)]
+    [mdoctor.probe.cmd("pacman -Q", 60), mdoctor.probe.cmd("pacman -Qu", 60), mdoctor.probe.cmd(ORPHANS, 10), mdoctor.probe.cmd("du -sk /var/cache/pacman/pkg", 30), mdoctor.probe.cmd(PACNEW, 10)]
 }
 
 /// How many updates `pacman -Qu` listed, or None when it failed.
 priv fn pacman_updates(r: mdoctor.probe.Reply) -> Option<u64> {
     // Without updates, pacman ends with 1 and writes nothing.
     let none = r.code == 1 && r.out.trim().is_empty() && r.err.trim().is_empty()
+    if r.ok() || none { .Some(mdoctor.text.count_lines(r.out)) } else { .None }
+}
+
+/// How many orphans pacman listed, or None when it failed.
+priv fn orphan_count(r: mdoctor.probe.Reply) -> Option<u64> {
+    // Without orphans, pacman ends with 1. A warning, such as one about a database that was never downloaded, changes
+    // nothing about the installed packages.
+    let trouble = [l.clone() for l in r.err.lines() if !l.trim().is_empty() && !l.starts_with("warning: ")]
+    let none = r.code == 1 && r.out.trim().is_empty() && trouble.is_empty()
     if r.ok() || none { .Some(mdoctor.text.count_lines(r.out)) } else { .None }
 }
 
@@ -353,13 +366,17 @@ pub fn pacman(a: mdoctor.probe.Answers) -> mdoctor.report.Section {
     if !late(mut s, updates, "pacman -Qu") {
         if pacman_updates(updates) is .Some(n) { s.info("Available package updates: $n (as of the last database sync)") } else { s.info("Available package updates: could not determine") }
     }
-    let orphans = mdoctor.text.count_lines(a.text("pacman -Qtdq"))
-    if orphans > 0 {
-        s.info("Orphan packages: $orphans")
-        s.advise("Review orphan packages with 'pacman -Qtdq', then remove them with 'sudo pacman -Rns'.")
-        s.attach("pacman -Qtdq")
-    } else {
-        s.ok("No orphan packages.")
+    let orphans = a.get(ORPHANS)
+    if !late(mut s, orphans, "pacman -Qtdq") {
+        match orphan_count(orphans) {
+            .None => s.info("Orphan packages: could not determine"),
+            .Some(0) => s.ok("No orphan packages."),
+            .Some(n) => {
+                s.info("Orphan packages: $n")
+                s.advise("Review orphan packages with 'pacman -Qtdq', then remove them with 'sudo pacman -Rns'.")
+                s.attach(ORPHANS)
+            },
+        }
     }
     package_cache(mut s, a.get("du -sk /var/cache/pacman/pkg"), "sudo paccache -r")
     let unmerged = mdoctor.text.count_lines(a.get(PACNEW).out)
