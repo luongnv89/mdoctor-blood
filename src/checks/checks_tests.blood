@@ -799,6 +799,20 @@ test "a step names a cleanup module only for what that module cleans" {
     }
 }
 
+test "the folder of the simulators gets a step for each folder in it" {
+    provide { std.sys.MemFs } {
+        let a = mdoctor.probe.Answers.new()
+        let dir = "/Users/ada/Library/Developer/CoreSimulator"
+        sized(mut a, [("$dir/Caches/x", 0), ("$dir/Caches", 2 * GB), ("$dir/Devices/x", 0), ("$dir/Devices", 9 * GB), (dir.clone(), 11 * GB)])?
+        let s = storage(mac(), a)
+        // `xcode` cleans both in its own way, so there is no single step for the folder they are in.
+        assert s.actions == [
+            "~/Library/Developer/CoreSimulator/Devices (9.00 GB): preview which simulators can go with 'mdoctor clean -m xcode'",
+            "~/Library/Developer/CoreSimulator/Caches (2.00 GB): preview what can go with 'mdoctor clean -m xcode'",
+        ]
+    }
+}
+
 test "every folder without a size is named" {
     provide { std.sys.MemFs } {
         let a = mdoctor.probe.Answers.new()

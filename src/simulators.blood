@@ -29,6 +29,7 @@ pub struct Kept {
 
 /// A simulator that could go, but is left alone.
 pub struct Left {
+    /// Its name, or its folder when the whitelist protects that.
     pub label: str
     pub why: str
 }
@@ -73,7 +74,7 @@ pub fn look(old: bool, home: str, g: mdoctor.safety.Guard) -> Found needs { std.
     if !r.ok() || !xcode(r.out.trim()) { return without_xcode(home) }
     match list() {
         .Err(why) => Found { trouble: .Some(why.clone()) },
-        .Ok(all) => sorted(all, old, home),
+        .Ok(all) => sorted(all, old, home, g),
     }
 }
 
@@ -133,7 +134,7 @@ priv struct Runtime {
 priv const RUNTIME: str = "com.apple.CoreSimulator.SimRuntime."
 
 /// The runtime that `key` names, such as `com.apple.CoreSimulator.SimRuntime.iOS-17-5`. `.None` for any other
-/// form, such as that of a beta: then it can't be compared.
+/// form: then it can't be compared.
 priv fn runtime(key: str) -> Option<Runtime> {
     if !key.starts_with(RUNTIME) { return .None }
     let parts = key[RUNTIME.len()..].clone().split("-")
@@ -243,13 +244,21 @@ priv fn Simulator.at_home(s: Simulator, home: str) -> bool needs { std.sys.Fs } 
     } catch { std.sys.IoError { .. } => false }
 }
 
-/// What can go of `all`, what is kept until the user allows it, and what is left alone.
-priv fn sorted(all: Vec<Simulator>, old: bool, home: str) -> Found needs { std.sys.Fs, mdoctor.probe.Batch } {
+/// What can go of `all`, what is kept until the user allows it, and what is left alone. The whitelist is asked
+/// here only about a simulator that isn't offered: `Command.blocked` asks it about the others.
+priv fn sorted(all: Vec<Simulator>, old: bool, home: str, g: mdoctor.safety.Guard) -> Found needs { std.sys.Fs, mdoctor.probe.Batch } {
     let f = Found {}
     let free: Vec<Simulator> = []
     for s in all {
         if s.kind is .None { continue }
-        if s.busy(home) is .Some(why) { f.left.push(Left { label: s.label.clone(), why }) } else { free.push(s.clone()) }
+        let dir = folder(home, s.udid)
+        if s.busy(home) is .Some(why) {
+            f.left.push(Left { label: s.label.clone(), why })
+        } else if s.kind == .Some(.OldRuntime) && !old && g.whitelisted(dir) {
+            f.left.push(Left { label: dir, why: mdoctor.safety.Refusal.Whitelisted.why() })
+        } else {
+            free.push(s.clone())
+        }
     }
     let sizes = measured([folder(home, s.udid) for s in free if s.kb is .None])
     for s in free {

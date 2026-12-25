@@ -2173,6 +2173,23 @@ test "a whitelisted simulator stays, and the others go" {
     }
 }
 
+test "a whitelisted simulator on an older runtime is left alone, whatever the setting says" {
+    // Only an offered one has a command to name.
+    for (value, end) in [("false", ""), ("true", ", so '${delete_one(AGED)}' is not run")] {
+        for line in ["~/Library/Developer/CoreSimulator/Devices/$AGED", "~/Library/Developer/CoreSimulator/Devices/$AGED/data/app"] {
+            provide { Machine, Simctl(0, 0, "", ""), Deleter(.Cleans), std.sys.Env.Overlay(vars([("PATH", "/tools"), ("MDOCTOR_ALLOW_SIMULATOR_PRUNE", value.clone())])?) } {
+                simulators()?
+                std.sys.Fs.make_dir_all("/home/ada/.config/mdoctor")?
+                std.sys.write_text("/home/ada/.config/mdoctor/cleanup_whitelist", "$line\n")?
+                let r = on_mac("clean -m xcode", "", false)?
+                assert r.status == 0 && started() == "" && r.out.contains("\nTotal: 3 item(s), about 2.00 GB.\n")
+                assert r.out.contains("\nLeft alone\n  ~/Library/Developer/CoreSimulator/Devices/$AGED — protected by your whitelist$end\n")
+                assert !r.out.contains(AGED_ITEM) && !r.out.contains("MDOCTOR_ALLOW_SIMULATOR_PRUNE") && mdoctor.text.count_with(r.out, "protected by your whitelist") == 1
+            }
+        }
+    }
+}
+
 test "simctl is asked only on a Mac and only for xcode" {
     for (os, line) in [(mdoctor.host.Os.Debian, "clean"), (.MacOs, "clean -m trash"), (.MacOs, "clean -m dev_caches")] {
         provide { Machine, Simctl(0, 0, "", ""), Deleter(.Cleans), std.sys.Env.Overlay(one("PATH", "/tools")?) } {
