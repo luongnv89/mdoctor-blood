@@ -81,6 +81,7 @@ start() {
     mkdir -p "$work/home" "$work/release"
     export HOME="$work/home" RELEASE="$work/release" SYSTEM=Linux MACHINE=x86_64 PATH="$work/fake:$clean_path"
     unset MDOCTOR_BIN_DIR MDOCTOR_BINARY_NAME
+    locale=
     bin=$HOME/.local/bin
     release 1.2.3
 }
@@ -91,12 +92,12 @@ fail() {
     sed 's/^/      /' "$work/out"
 }
 
-# Runs script $1 with the other arguments and keeps its output and exit status.
+# Runs script $1 with the other arguments and keeps its output and exit status. In the language setting $locale, if set.
 run() {
     script=$1
     shift
     status=0
-    sh "$root/$script" "$@" >"$work/out" 2>&1 </dev/null || status=$?
+    env ${locale:+"LC_ALL=$locale"} sh "$root/$script" "$@" >"$work/out" 2>&1 </dev/null || status=$?
 }
 
 ok() { [ "$status" = 0 ] || fail "exit status $status instead of 0"; }
@@ -110,7 +111,8 @@ run install.sh
 ok
 prints "$bin/mdoctor" "mdoctor 1.2.3 (Blood)"
 says "Installed mdoctor 1.2.3 (Blood) as $bin/mdoctor"
-says "Add $bin to your PATH"
+says "Add $bin to your PATH to run it as mdoctor."
+if grep -q "still runs" "$work/out"; then fail "names another program"; fi
 [ "$(ls -A "$bin")" = mdoctor ] || fail "leaves something else in the folder"
 
 start "picks the file for the machine"
@@ -242,6 +244,14 @@ ok
 [ -d "$HOME/my tools" ] || fail "removes the folder"
 [ -z "$(ls -A "$HOME/my tools")" ] || fail "does not remove the program"
 
+start "a name may have every kind of allowed character"
+run install.sh --name My_tool-1.2
+ok
+prints "$bin/My_tool-1.2" "mdoctor 1.2.3 (Blood)"
+run uninstall.sh --name My_tool-1.2
+ok
+[ ! -e "$bin/My_tool-1.2" ] || fail "does not remove the program"
+
 start "the variables choose too, and an option wins"
 export MDOCTOR_BIN_DIR="$HOME/a" MDOCTOR_BINARY_NAME=blood
 run install.sh
@@ -255,13 +265,31 @@ ok
 [ ! -e "$HOME/a/blood" ] || fail "does not remove the program"
 prints "$HOME/b/other" "mdoctor 1.2.3 (Blood)"
 
+start "says when its folder is not in PATH and another program has that name"
+mkdir "$HOME/tools"
+program 5.0.0 "$HOME/tools/mdoctor"
+PATH=$HOME/tools:$PATH
+# The last two are not in PATH either, though a pattern or a part of a path would match.
+for d in "$bin" "$HOME/t*" "$HOME/too"; do
+    run install.sh --dir "$d"
+    ok
+    says "Note: $d is not in your PATH, so mdoctor still runs $HOME/tools/mdoctor."
+    if grep -q "comes first" "$work/out"; then fail "says that the order in PATH is the reason"; fi
+done
+
 start "says when another program of that name comes first"
 mkdir "$HOME/first"
 program 5.0.0 "$HOME/first/mdoctor"
-PATH=$HOME/first:$PATH:$bin
-run install.sh
+others=$HOME/first:$PATH
+for entry in "$bin" "$bin/" "$HOME//.local/bin//"; do
+    PATH=$others:$entry
+    run install.sh
+    ok
+    says "Note: mdoctor still runs $HOME/first/mdoctor, which comes first in your PATH."
+done
+run install.sh --dir "$bin//"
 ok
-says "mdoctor still runs $HOME/first/mdoctor"
+says "Note: mdoctor still runs $HOME/first/mdoctor, which comes first in your PATH."
 PATH=$bin/:$PATH
 run install.sh
 ok
@@ -287,6 +315,14 @@ for script in install.sh uninstall.sh; do
         refused 2
         says "the name may only have"
     done
+    # Here a range such as a-z can hold accented letters. A machine without this setting uses plain ones.
+    locale=en_US.UTF-8
+    for n in é É ñ; do
+        run "$script" --name "$n"
+        refused 2
+        says "the name may only have"
+    done
+    locale=
     run "$script" --help
     ok
     says "--name NAME"
