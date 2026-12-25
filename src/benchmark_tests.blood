@@ -102,7 +102,7 @@ test "memory is never measured as a disk" {
 test "reads on ZFS are never measured, not even past the page cache" {
     let a = good()
     let out = provide { Fakes, Canned(a.clone(), "") } { output("zfs", false, .Ok("example.com"), false)? }
-    assert out.contains("Write: 512.0 MB/s") && out.contains("Read: skipped, ZFS ") && !out.contains("Read: 1024")
+    assert out.contains("Write: 512.0 MB/s") && out.contains("Read: skipped, ZFS can answer reads from its own cache in memory") && !out.contains("Read: 1024")
     // On a Mac, `purge` doesn't help either.
     failed(mut a, TRY_DIRECT, 1, "dd: unknown iflag direct")
     took(mut a, "purge", 10)
@@ -302,6 +302,7 @@ test "escaped characters in mounts" {
     // The folder of a tmpfs, and the same folder in `upperdir`.
     for pair in [
         ("/m/a\\040b", "/m/a\\040b"),
+        ("/m/a\\040", "/m/a\\040"),
         ("/m/a,b", "/m/a\\054b"),
         ("/m/é\\040ü", "/m/é\\040ü"),
         ("/m/a=b", "/m/a=b"),
