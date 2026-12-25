@@ -30,6 +30,7 @@ mdoctor info
 A full check, `mdoctor check --json`, can take minutes. It uses the network, asks the package managers for updates, and saves the score and a report in `~/.mdoctor-blood`. Prefer single modules when the question is narrow.
 
 - `check` and `diagnose` end with status 0 whatever they find, so read their output. Status 1 means that something failed, and 2 that the command line is wrong or this machine doesn't have the module.
+- In `list` and the help, `SAFE` only shows information, `LOW` is a small step, `MED` a bigger one, and `HIGH` can delete things that can't be made again. No level promises that a deleted file comes back.
 - The output, `report.md` and `cleanup.jsonl` can hold user names, folders and installed packages. Don't put them in an issue, a chat or a commit without asking.
 
 Ask before `mdoctor benchmark`, which writes a 256 MB file, and before `mdoctor update`, which replaces the program.

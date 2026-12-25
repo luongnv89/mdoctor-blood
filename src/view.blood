@@ -633,6 +633,14 @@ priv fn rated(p: Paint, name: str, r: mdoctor.registry.Risk, about: str) -> str 
     out
 }
 
+/// What the levels in `shown` mean, for a page with more than one. Otherwise empty.
+priv fn legend(p: Paint, shown: Vec<mdoctor.registry.Risk>) -> str {
+    let levels: Vec<mdoctor.registry.Risk> = [.Safe, .Low, .Med, .High]
+    let rows = ["  ${risk(p, r, 8)}${r.meaning()}\n" for r in levels if shown.contains(r)]
+    if rows.len() < 2 { return "" }
+    "\n${p.bold("Risk levels say how much a command or module can change:")}\n${std.text.join(rows, "")}No level promises that a deleted file comes back.\n"
+}
+
 /// One line of a list in the help without a risk. The text starts in the same column as in `rated`.
 priv fn entry(name: str, about: str) -> str { entry_at(22, name, about) }
 
@@ -672,22 +680,27 @@ priv fn common_options() -> str {
 /// Where a full check leaves its report.
 priv fn report_note() -> str { "A full check saves a report in ${mdoctor.markdown.file("~")}, which only you can read.\nIt has the complete output of the package managers that reported something.\nThe report before it is kept in ${mdoctor.markdown.older_file("~")}.\n" }
 
+/// The kind of modules that the page of the command called `name` lists.
+priv fn kind_of(name: str) -> Option<mdoctor.registry.Kind> {
+    match name {
+        "check" => .Some(.Check),
+        "clean" => .Some(.Clean),
+        "fix" => .Some(.Fix),
+        _ => .None,
+    }
+}
+
 /// What there is to know about the command called `name` besides its options. Often empty.
 priv fn details(p: Paint, name: str, mods: Vec<mdoctor.registry.Module>) -> str {
-    let list = ""
-    let kind: mdoctor.registry.Kind = match name {
-        "check" => .Check,
-        "clean" => .Clean,
-        "fix" => .Fix,
-        "benchmark" => {
-            // The host that an empty setting stands for.
-            let fallback = if mdoctor.benchmark.host("") is .Ok(known) { known.clone() } else { "" }
-            let host = entry("MDOCTOR_BENCH_HOST", "Host to look up and fetch (default $fallback)")
-            let dir = entry("MDOCTOR_BENCH_DIR", "Existing folder for the test files, never in /tmp (default: mdoctor's cache folder)")
-            return "\n${p.bold("Benchmark settings (environment variables):")}\n$host$dir\nThe disk test writes a 256 MB file, then removes it.\n"
-        },
-        _ => return "",
+    if name == "benchmark" {
+        // The host that an empty setting stands for.
+        let fallback = if mdoctor.benchmark.host("") is .Ok(known) { known.clone() } else { "" }
+        let host = entry("MDOCTOR_BENCH_HOST", "Host to look up and fetch (default $fallback)")
+        let dir = entry("MDOCTOR_BENCH_DIR", "Existing folder for the test files, never in /tmp (default: mdoctor's cache folder)")
+        return "\n${p.bold("Benchmark settings (environment variables):")}\n$host$dir\nThe disk test writes a ${mdoctor.benchmark.DISK_MB} MB file, then removes it.\n"
     }
+    let .Some(kind) = kind_of(name) else { return "" }
+    let list = ""
     for m in mdoctor.registry.of_kind(mods, kind) { list.push(rated(p, m.name, m.risk, m.about)) }
     match kind {
         .Check => "\n${p.bold("Checks:")}\n$list\n${report_note()}",
@@ -721,13 +734,15 @@ pub fn start(p: Paint) -> str {
 pub fn help(p: Paint, mods: Vec<mdoctor.registry.Module>) -> str {
     let out = "${title(p)}\nUsage: mdoctor <command> [options]\n\n${p.bold("Commands:")}\n"
     let more = ""
+    let shown = [m.risk for m in mods if m.kind != .Check]
     for c in mdoctor.registry.commands() {
+        shown.push(c.risk)
         out.push(rated(p, usage(c), c.risk, c.about))
         for o in options(c.name) { out.push(entry("  ${o.0}", o.1)) }
         // All checks have the same risk, so their names are enough here.
         more.push(if c.name == "check" { "\n${p.bold("Checks:")} ${mdoctor.registry.names(mdoctor.registry.of_kind(mods, .Check))}\n${report_note()}" } else { details(p, c.name, mods) })
     }
-    out.push("\n${p.bold("Options for every command:")}\n${common_options()}$more")
+    out.push("\n${p.bold("Options for every command:")}\n${common_options()}${legend(p, shown)}$more")
     p.own(out)
 }
 
@@ -735,6 +750,8 @@ pub fn help(p: Paint, mods: Vec<mdoctor.registry.Module>) -> str {
 pub fn command(p: Paint, c: mdoctor.registry.Command, mods: Vec<mdoctor.registry.Module>) -> str {
     let out = "${p.bold("mdoctor ${c.name}")} — ${c.about}\n\nUsage: mdoctor ${usage(c)} [options]\nRisk:  ${risk(p, c.risk, 0)}\n\n${p.bold("Options:")}\n"
     for o in options(c.name) { out.push(entry(o.0, o.1)) }
-    out.push("${common_options()}${details(p, c.name, mods)}")
+    let shown = if kind_of(c.name) is .Some(kind) { [m.risk for m in mods if m.kind == kind] } else { [] }
+    shown.push(c.risk)
+    out.push("${common_options()}${legend(p, shown)}${details(p, c.name, mods)}")
     p.own(out)
 }

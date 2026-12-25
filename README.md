@@ -103,7 +103,7 @@ The [guidebook](docs/guidebook.md) says which command fits which problem.
 | `mdoctor info` | Shows the user, the shell, the CPU, the system, memory and disk, and the versions of installed tools such as Git, pip and Java. |
 | `mdoctor list` | Lists all modules. |
 | `mdoctor history` | Shows the last 10 scores, `mdoctor history 30` the last 30: how each differs from the run before, its rating (left out on a narrow terminal), and whether the newest one dropped. |
-| `mdoctor help` | Shows the commands with their options, and the risk of each cleanup module and fix target. |
+| `mdoctor help` | Shows the commands with their options, the risk of each cleanup module and fix target, and what the [risk levels](#risk-levels) mean. |
 | `mdoctor help clean` | Shows the help for one command, like `mdoctor clean --help`. |
 
 `--debug` works with every command. It writes a line to stderr for each program mdoctor ran, so `--json` output stays valid:
@@ -116,6 +116,19 @@ $ mdoctor check -m disk --json --debug > report.json
 `result` is `exit:` with the exit status, `timed-out`, `not-started` or `stopped` (by a signal to mdoctor). Programs that run together are listed when all of them have ended.
 
 A full check pings 1.1.1.1 and github.com, looks up google.com, and asks your package managers for updates. It saves the score in `~/.mdoctor-blood/history.jsonl` and a [report](#report). If the score can't be saved, mdoctor says why and what to do on stderr. The earlier scores and the exit status don't change.
+
+### Risk levels
+
+The level beside a command or module says how much it can change:
+
+| Level | Meaning |
+|---|---|
+| `SAFE` | only shows information; writes nothing but mdoctor's own files |
+| `LOW` | a small step, such as clearing a cache or restarting a service |
+| `MED` | a bigger step, such as emptying the Trash or rebuilding an index |
+| `HIGH` | can delete things that can't be made again |
+
+No level promises that a deleted file comes back. The [safety guide](docs/safety.md#risk-levels) says more.
 
 ### Report
 

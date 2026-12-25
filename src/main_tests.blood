@@ -194,6 +194,31 @@ test "the help lists the risk of each cleanup module and fix target of this mach
     for name in ["", "fix"] { assert page(name, .Debian, false).contains("\nmdoctor only prints the commands.\nThe risk beside a target is that of running them.\n") }
 }
 
+test "a help page with more than one level of risk explains the levels it shows, once" {
+    let head = "\nRisk levels say how much a command or module can change:\n"
+    let safe = "  [SAFE]  only shows information; writes nothing but mdoctor's own files\n"
+    let low = "  [LOW]   a small step, such as clearing a cache or restarting a service\n"
+    let med = "  [MED]   a bigger step, such as emptying the Trash or rebuilding an index\n"
+    let high = "  [HIGH]  can delete things that can't be made again\n"
+    let foot = "No level promises that a deleted file comes back.\n"
+    for os in [mdoctor.host.Os.MacOs, mdoctor.host.Os.Debian, mdoctor.host.Os.Arch, mdoctor.host.Os.OtherLinux] {
+        let all = "$head$safe$low$med$high$foot"
+        let fix = if os == .MacOs { "$head$safe$low$med$foot" } else { "$head$safe$low$foot" }
+        for (name, want) in [("", all.clone()), ("clean", all.clone()), ("fix", fix)] {
+            let text = page(name, os, false)
+            assert text.contains(want) && text.split("Risk levels").len() == 2
+            for l in want.lines() { assert l.len() <= 80 }
+        }
+        for c in mdoctor.registry.commands() {
+            if c.name != "clean" && c.name != "fix" { assert !page(c.name, os, false).contains("Risk levels") && !page(c.name, os, false).contains("No level promises") }
+        }
+    }
+}
+
+test "the help names the size of the file that the benchmark writes" {
+    for name in ["", "benchmark"] { assert page(name, .Debian, false).contains("\nThe disk test writes a ${mdoctor.benchmark.DISK_MB} MB file, then removes it.\n") }
+}
+
 test "options and notes are in all help and on the page of their command" {
     let notes = [
         ("check", "--json"), ("clean", "--interactive"), ("clean", "--days N"), ("update", "--check"), ("version", "--no-color"), ("version", "--debug"), ("list", "FORCE_COLOR=1"),

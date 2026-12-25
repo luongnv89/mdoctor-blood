@@ -31,6 +31,19 @@ With an age limit, an item is deleted when its last change was more days ago. Wi
 
 > **`--days N` replaces every limit in the table at once**, and so does `DAYS_OLD_OVERRIDE`. `mdoctor clean --force --days 1` also deletes iOS backups that are a few days old. Use `--days` together with `-m`. It changes nothing for simulators.
 
+### Risk levels
+
+`mdoctor list` and the help show a level beside each module. It says how much the module can change:
+
+| Level | Meaning |
+|---|---|
+| `SAFE` | only shows information; writes nothing but mdoctor's own files |
+| `LOW` | a small step, such as clearing a cache or restarting a service |
+| `MED` | a bigger step, such as emptying the Trash or rebuilding an index |
+| `HIGH` | can delete things that can't be made again |
+
+No level promises that a deleted file comes back. `trash` and `logs`, for example, are `MED`, but what they delete comes back only from a backup. See [what comes back and what doesn't](#what-comes-back-and-what-doesnt).
+
 ### Caches that their own tool cleans
 
 `dev_caches` runs these commands, and those for [Docker](#docker) and [Homebrew](#homebrew). The preview shows each one in full, with its folder and size:
