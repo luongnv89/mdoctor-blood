@@ -109,7 +109,7 @@ If `brew` is on your `PATH`, `dev_caches` runs these two commands last, in this 
 
 | Command | What goes |
 |---|---|
-| `brew cleanup -s` | Old versions of installed packages. Downloads that are older than 120 days by default, or belong to a package or version that isn't installed. Logs older than 30 days. In Homebrew's own folders, also broken links, empty folders, unused compiled Python files, leftovers of builds, and an old Ruby of Homebrew |
+| `brew cleanup -s` | Old versions of installed packages. Downloads that are older than 120 days by default, or belong to a package or version that isn't installed. Logs older than 30 days. In its cache, whatever the age: what package managers such as Go, pip and npm saved there while packages were built, and saved data about single packages or for other systems. In Homebrew's own folders, also broken links, empty folders, unused compiled Python files, leftovers of builds, and an old Ruby of Homebrew |
 | `brew autoremove` | Packages that came only because another one needed them, and that none needs any more |
 
 - **Homebrew chooses, and the preview shows its answer.** mdoctor asks both commands with `--dry-run`, and shows everything they list, with the sizes that Homebrew gives. It gives none for packages, so their size is `unknown` and not in the total.
@@ -117,7 +117,7 @@ If `brew` is on your `PATH`, `dev_caches` runs these two commands last, in this 
 - **A changed list stops the command.** mdoctor asks again after you confirm, and once more right before each command. If the list differs by then, that command isn't run. Another size alone doesn't matter. A very short time remains between the last answer and the run, and Homebrew decides again when it runs.
 - **Your whitelist protects Homebrew as a whole.** One entry for its prefix, its Cellar or its repository, for a folder above them or for anything in them, stops both commands. You see these folders with `brew --prefix`, `brew --cellar` and `brew --repository`. For `brew cleanup`, its cache and every path in the list count too. On a Mac with an Intel processor the prefix is `/usr/local`, so any entry in there stops both, also one that has nothing to do with Homebrew.
 - **To keep one package,** name it in `HOMEBREW_NO_CLEANUP_FORMULAE`, which both commands of Homebrew follow. If you use a package yourself that came for another one, `brew tab --installed-on-request NAME` tells Homebrew so, and `brew autoremove` keeps it.
-- **When in doubt, nothing goes.** If an answer fails, takes more than a minute or has a line that mdoctor doesn't know, the preview gives the reason, and the rest of the cleanup goes on. The same goes if your Homebrew settings make `brew cleanup` remove packages too.
+- **When in doubt, nothing goes.** If an answer fails, takes too long or has a line that mdoctor doesn't know, the preview gives the reason, and the rest of the cleanup goes on. The same goes if your Homebrew settings make `brew cleanup` remove packages too.
 - **The preview can make Homebrew download something.** If it has no package data or no matching Ruby yet, it gets them first, also for a dry run. No setting prevents that.
 - **No module deletes Homebrew's cache itself** as long as Homebrew is installed, also if you moved it with `HOMEBREW_CACHE`. mdoctor asks `brew --cache` where it is. If that gives no answer, only the folder called `Homebrew` among your caches is left alone.
 
