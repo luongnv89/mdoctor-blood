@@ -19,6 +19,7 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 | `src/probe.blood` | Runs commands in one parallel batch, or one alone to measure it, and notes each for `--debug` |
 | `src/checks/` | The health checks; `dispatch.blood` finds them by name |
 | `src/markdown.blood` | Writes the Markdown report of a full check, and saves it |
+| `src/scope.blood` | Reads the scope file: where projects are looked for, and what is kept there |
 | `src/clean.blood` | Plans a cleanup; only reads |
 | `src/tools.blood` | The commands of tools that clean their own cache, and the rules for them |
 | `src/docker.blood` | Finds the containers, images, build cache and volumes of Docker that nothing uses, and their commands |
@@ -47,6 +48,7 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 - Root gets only the exact words in `src/packages.blood`. No command removes a package of the system. Try package managers and `sudo` only in a container.
 - Never run `mdoctor clean --force` on a real home directory to test it. Use `std.sys.MemFs` in a test, or a container.
 - A change to `src/safety.blood` needs a test for what it refuses.
+- In the projects of the user, only a folder with a name in `PROJECT_FOLDERS` of `src/safety.blood` may go, never the one that holds it. The scope file gives the projects, through `Guard.allow_projects`.
 - Checks only read. They must not change the machine, use `sudo` or start a process themselves.
 - `install.sh` and `uninstall.sh` know the program by the text `/.mdoctor-blood/history.jsonl` in it. Keep that path in the program.
 - A change to a command, a module, an age limit or a path also goes into the README, `docs/` and the skill. Run the commands you write there.

@@ -18,6 +18,7 @@ This page is about this program, not about the original mdoctor, which cleans mo
 | `caches` | Everything in `~/Library/Caches`, with [exceptions](#what-is-never-deleted) | Everything in `~/.cache`, with the same exceptions | None |
 | `browser` | Caches of Chrome, Safari and Firefox | Caches of Chrome, Chromium and Firefox | None |
 | `dev_caches` | Package caches, unused images and build cache of [Docker](#docker), and what [Homebrew](#homebrew) has no use for, see below | The same | None |
+| `dev_caches` | [Old `node_modules`](#old-node_modules) in your project folders | The same | 30 days, see below |
 | `reclaim` | Stopped containers and unused images of [Docker](#docker) | The same | None |
 | `apt` | – | On Debian and Ubuntu: every file in `/var/cache/apt/archives`. Unused packages are [only listed](#why-packages-are-only-listed) | None |
 | `pacman` | – | On Arch: [old versions](#system-package-caches) in `/var/cache/pacman/pkg`. Unused packages are only listed | None |
@@ -32,7 +33,7 @@ This page is about this program, not about the original mdoctor, which cleans mo
 
 With an age limit, an item is deleted when its last change was more days ago. Without one, it is deleted however new it is.
 
-> **`--days N` replaces every limit in the table at once**, and so does `DAYS_OLD_OVERRIDE`. `mdoctor clean --force --days 1` also deletes iOS backups that are a few days old. Use `--days` together with `-m`. It changes nothing for simulators and `large_items`.
+> **`--days N` replaces every limit in the table at once**, except that for `node_modules`, and so does `DAYS_OLD_OVERRIDE`. `mdoctor clean --force --days 1` also deletes iOS backups that are a few days old. Use `--days` together with `-m`. It changes nothing for simulators and `large_items`. The limit for `node_modules` can only get longer with it.
 
 ### Risk levels
 
@@ -90,6 +91,41 @@ mdoctor doesn't know a folder that you set only in a settings file of the tool, 
 | `.yarn/cache` | The command of Yarn 2 and later cleans the cache of the current project or the one in `~/.yarn/berry`, not this folder |
 | `.m2/repository`, `.gradle/caches`, `.cargo/registry/cache` | Maven, Gradle and Cargo have no command that empties it |
 | `.cache/puppeteer` | Its command comes through `npx`, which can download it first |
+
+### Old node_modules
+
+> **"Old" doesn't mean unused.** The date is that of the last change in the `node_modules` folder itself, such as a new package. A project that you use every day is listed too if its packages stayed the same for more than 30 days.
+
+`dev_caches` deletes the folders called `node_modules` in your projects that were not changed for more than 30 days. `DAYS_OLD_NODE_MODULES=60` changes that number. `npm install`, or the same command of your package manager, brings the packages back. It can install newer versions if the project has no lock file, and it needs a network. What you changed by hand in `node_modules` is gone for good.
+
+mdoctor looks in `~/Projects`, `~/projects`, `~/code`, `~/workspace`, `~/dev` and `~/src`, up to 5 levels deep, so that `~/code/a/b/c/d/node_modules` is the deepest one.
+
+- **Only the folder `node_modules` goes.** The folder that holds it stays, with everything else in it.
+- **One inside another is not looked at.** It goes together with the outer one or stays with it.
+- **Nothing goes in `.git`,** where a branch can have such a name.
+- **Links are not followed.** A `node_modules` that is a link is not listed. A project folder that is a link itself is not searched, and the preview says so.
+- **mdoctor looks at the date again** right before it deletes each one. If you installed something in the meantime, it stays.
+- **It doesn't notice a program that runs from the folder.** Stop your development servers first.
+- **Your [whitelist](#protect-a-path) protects** a project, its `node_modules` or something in it.
+
+#### The scope file
+
+`~/.config/mdoctor/cleanup_scope.conf` says where mdoctor looks and what it keeps. The original mdoctor reads the same file. `MDOCTOR_CLEANUP_SCOPE_FILE` names another one.
+
+```text
+# Look here instead of in the usual folders
+INCLUDE_PATH=~/work
+INCLUDE_PATH=~/code
+# Keep these
+EXCLUDE_GLOB=*important*/node_modules*
+```
+
+- **`INCLUDE_PATH` replaces the usual folders.** Give each folder a line of its own. It must be in your home folder. One that is missing, is elsewhere or is a link is not searched, and the preview gives the reason.
+- **`EXCLUDE_GLOB` is compared with the full path,** such as `/home/ada/work/app/node_modules`. `*` stands for any text, also with a `/`, `?` for one character, and `[a-z]` for one of these. A pattern that matches a folder keeps everything in it, and upper and lower case are the same. The original compares only the path of `node_modules` itself, and its case. The preview shows what is kept with "kept by your scope file".
+- **Start a path with `/` or `~/`,** and a pattern with one of these or with `*`. Don't use quotes or `$HOME`.
+- **Lines that start with `#` are comments.** Behind a path or a pattern, a comment becomes part of it.
+- **A file that mdoctor can't read or understand stops every cleanup,** with status 1 and the line that is wrong. The same goes if `MDOCTOR_CLEANUP_SCOPE_FILE` names a file that doesn't exist. Without the usual file, the usual folders are searched.
+- **Name your project folders, not your whole home folder.** With `INCLUDE_PATH=~`, mdoctor leaves out `~/Library` and the folders directly in your home folder whose name starts with a dot, where programs keep their own `node_modules`. It can't know all such places: Conda, for example, has one in `~/miniconda3/lib`.
 
 ### Docker
 
@@ -274,6 +310,8 @@ To get the list, mdoctor runs `apt-get -s autoremove`, which only simulates, or 
 | **Gone for good** | Old versions in the cache of pacman, and packages in the cache of apt that no repository has any more | You can't go back to such a version from the cache. The [Arch Linux Archive](https://archive.archlinux.org/) keeps old versions for Arch itself |
 | **Gone for good** | Simulators with the apps and data in them | You can make a new, empty one in Xcode if you have its runtime |
 | **Gone for good** | Android emulators with the apps and data in them, if you named them | You can make a new, empty one in Android Studio |
+| **Gone for good** | What you changed by hand in `node_modules` | Only from a backup |
+| **Slow** | `node_modules` | With `npm install` in the project. Until then it doesn't run |
 | **Slow** | Large downloads, such as Docker images and AI models in a [folder that mdoctor doesn't recognise](#ai-models-are-only-listed), and package caches | When they are downloaded again. Until then you can't work offline |
 | **Easy** | Other caches, `DerivedData` and Docker's build cache | When the program needs them |
 
@@ -281,12 +319,12 @@ To get the list, mdoctor runs `apt-get -s autoremove`, which only simulates, or 
 
 A path is deleted only if it passes every check in [`src/safety.blood`](../src/safety.blood), once for the preview and again right before the deletion. The folder of a [tool's command](#caches-that-their-own-tool-cleans) is checked there too, both times. This leaves alone:
 
-- everything outside 15 known cache, log and trash folders, the caches of the tools above and the emulators in `~/.android/avd`, all in your home directory. The folders themselves stay too
+- everything outside 15 known cache, log and trash folders, the caches of the tools above, the emulators in `~/.android/avd` and the [`node_modules` in your projects](#old-node_modules), all in your home directory. The folders themselves stay too
 - the [AI models](#ai-models-are-only-listed) in `~/.cache/huggingface` and `~/.ollama`
 - system folders, and standard folders such as `Documents`, `Desktop` and `.ssh`
 - a tool's cache that is a symbolic link, or has one directly in it
 - otherwise what a symbolic link leads to. A link directly in one of the folders stays too. One deeper inside goes with its folder, but is never followed
-- what your [whitelist](#protect-a-path) protects
+- what your [whitelist](#protect-a-path) protects, and the `node_modules` that your [scope file](#the-scope-file) keeps
 
 What Docker keeps is in no folder that these checks know. It has [its own rules](#docker). So has [Homebrew](#homebrew), whose commands also delete in its own folders outside your home directory, so have [simulators](#simulators), which only Xcode deletes, and the [package caches](#system-package-caches) of apt and pacman. mdoctor itself never deletes anything in `/var`.
 
@@ -382,7 +420,7 @@ mdoctor can't restore anything. What you can do is find out what is gone, and ge
    | Module | What to do |
    |---|---|
    | `caches`, `browser` | Start the program again. It makes or downloads its cache again. For anything else, use a backup |
-   | `dev_caches` | Install or build your project again. For your own Maven packages, run `mvn install` in their projects |
+   | `dev_caches` | Install or build your project again: `npm install` brings back `node_modules`. For your own Maven packages, run `mvn install` in their projects |
    | `reclaim`, and Docker in `dev_caches` | Pull or build the image again, and start a new container from it. The log has the name of each. For files in a container or volume, use a backup |
    | Homebrew in `dev_caches` | Run `brew install NAME` for a package. It installs the current version |
    | `apt`, `pacman` | Nothing to do for installed packages: they stay as they are. apt and pacman download a package again when they need it |

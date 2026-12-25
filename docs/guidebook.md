@@ -28,6 +28,7 @@ A full `check` uses the network, and saves its score and a [report](../README.md
 | Caches of browsers | `mdoctor clean -m browser` | all |
 | Caches of npm, pip, Gradle, Cargo and others | `mdoctor clean -m dev_caches` | all |
 | Stopped Docker containers and unused images | `mdoctor clean -m reclaim` | all |
+| `node_modules` of projects that didn't change for a month | `mdoctor clean -m dev_caches` | all |
 | Docker's build cache | `mdoctor clean -m dev_caches` | all |
 | Old versions and downloads of Homebrew packages | `mdoctor clean -m dev_caches` | all |
 | Packages that APT downloaded | `mdoctor clean -m apt` | Debian |
