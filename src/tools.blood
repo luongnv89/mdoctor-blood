@@ -15,6 +15,16 @@
 ///    asking for a password. None needs it yet.
 /// 6. A tool that is missing, fails or removes nothing is reported. mdoctor never deletes the files
 ///    instead.
+///
+/// Docker keeps things that are in no folder of the user, such as containers. For such an `Item`:
+///
+/// - The command names the Docker that it talks to and the one thing that it removes (rule 1). Only the
+///   build cache goes as a whole. No command makes its own choice, as most kinds of `docker prune` do,
+///   and `docker image rm` without `--no-prune`.
+/// - There is no path for the guard or the whitelist (rule 3). In their place stand `Guard.allows_item`,
+///   the plan, which has only what is not in use, and Docker, which refuses a container or volume that is in use
+///   again. It doesn't refuse every image that is, so mdoctor looks itself right before that command.
+/// - `docker builder prune` needs `--force` to skip its question (rule 4). No other command may have it.
 namespace mdoctor.tools
 
 /// Files that a command removes.
@@ -42,7 +52,22 @@ pub struct Tool {
     by_hand: str = ""
 }
 
-/// A command that the preview shows and a forced run starts.
+/// Something with a name that a tool removes, instead of files in a folder.
+@derive(Eq)
+pub struct Item {
+    pub kind: mdoctor.docker.Kind
+    /// What the tool knows it by. Empty for the build cache: there is only one.
+    pub id: str
+    /// What the preview, the log and a map of sizes call it.
+    pub label: str
+    /// The containers that must be gone before it, by ID.
+    pub after: Vec<str> = []
+    /// It has no size of its own: its files are part of other items, which go before it.
+    pub shared: bool = false
+}
+
+/// A command that the preview shows and a forced run starts. It is compared with one of a later plan,
+/// so it holds no size. An item that starts or stops being `shared` in between is left alone.
 @derive(Eq)
 pub struct Command {
     pub module: str
@@ -55,6 +80,8 @@ pub struct Command {
     pub folders: Vec<str>
     /// Those that hold something to remove.
     pub filled: Vec<str>
+    /// What it removes when that is not in folders. Then there are none.
+    pub item: Option<Item> = .None
 }
 
 /// The variables that say where a tool keeps its cache.
@@ -214,8 +241,12 @@ pub fn removable(dirs: Vec<str>, parts: Vec<Part>, limit: u64) -> u64 needs { st
 priv const BECOME_ROOT: [str; 3] = ["sudo", "doas", "su"]
 
 /// Why mdoctor doesn't run `c` whatever its folders are. The options that turn off a check are called
-/// `--force` in npm, uv and pnpm, and `--force-pkgs-dirs` in conda.
+/// `--force` in npm, uv and pnpm, and `--force-pkgs-dirs` in conda. Only `docker builder prune` may
+/// have one, in exactly the form that mdoctor gives it: there it skips the question. An image must be
+/// removed with `--no-prune`, or Docker also removes others that the preview doesn't name.
 pub fn Command.refused(c: Command) -> Option<str> {
+    if c.argv.len() > 4 && c.argv[4].starts_with("unix://") && c.argv == mdoctor.docker.prune_words(c.argv[4]) { return .None }
+    if c.item is .Some(item) && item.kind == .Image && (c.argv.len() < 7 || c.argv[5] != mdoctor.docker.NO_PRUNE) { return .Some("without '${mdoctor.docker.NO_PRUNE}' it can remove more than one image") }
     for word in c.argv {
         if word == "-f" || word.starts_with("--force") { return .Some("'$word' turns off a check of the tool") }
         for program in BECOME_ROOT {
@@ -227,7 +258,7 @@ pub fn Command.refused(c: Command) -> Option<str> {
 
 /// Why a command must not run.
 pub struct Blocked {
-    /// The folder that is the reason, or the first one.
+    /// The folder that is the reason, or the first one, or the label of the item.
     pub folder: str
     /// Nothing is there any more.
     pub gone: bool = false
@@ -238,6 +269,10 @@ pub struct Blocked {
 /// Whether `c` may run right now: `.None`, or what is in the way.
 pub fn Command.blocked(c: Command, g: mdoctor.safety.Guard) -> Option<Blocked> needs { std.sys.Fs } {
     if c.refused() is .Some(why) { return .Some(Blocked { folder: c.place(), why, step: "Please report this as a bug in mdoctor." }) }
+    if c.item is .Some(_) {
+        let .Some(r) = g.allows_item() else { return .None }
+        return .Some(Blocked { folder: c.place(), why: r.why(), step: r.next_step() })
+    }
     for d in c.folders {
         match g.allows(d) {
             .None => (),
@@ -250,8 +285,14 @@ pub fn Command.blocked(c: Command, g: mdoctor.safety.Guard) -> Option<Blocked> n
     .None
 }
 
-/// The folder to name when the command as a whole is meant.
-pub fn Command.place(c: Command) -> str { if c.folders.is_empty() { "" } else { c.folders[0].clone() } }
+/// The folder or item to name when the command as a whole is meant.
+pub fn Command.place(c: Command) -> str {
+    if c.item is .Some(item) { return item.label.clone() }
+    if c.folders.is_empty() { "" } else { c.folders[0].clone() }
+}
+
+/// Everything it removes something from, or the item itself.
+pub fn Command.places(c: Command) -> Vec<str> { if c.item is .Some(item) { [item.label.clone()] } else { c.filled.clone() } }
 
 /// The words that are started.
 priv fn Command.words(c: Command) -> Vec<str> {
@@ -281,7 +322,8 @@ priv const SECS: u64 = 600
 pub fn Command.probe(c: Command) -> mdoctor.probe.Probe { mdoctor.probe.Probe { argv: c.words(), secs: SECS, cwd: "/" } }
 
 /// What went wrong in a run of `c`, or `.None` when it did its work. `before` and `after` are the
-/// numbers of removable files: a tool can end without an error and have cleaned nothing.
+/// numbers of removable files, or how much of an item is left: a tool can end without an error and have
+/// cleaned nothing.
 pub fn Command.problem(c: Command, r: mdoctor.probe.Reply, before: u64, after: u64) -> Option<str> {
     if !r.started { return .Some("the command could not be started") }
     if r.timed_out { return .Some("the command was stopped after ${SECS / 60} minutes") }

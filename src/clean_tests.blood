@@ -11,7 +11,7 @@ priv fn ctx(os: mdoctor.host.Os, running: Vec<str>) -> Context {
     for t in tools {
         if !t.programs.is_empty() { programs.insert(t.name.clone(), t.programs[0].clone()) }
     }
-    Context { host, running: .Some(running.clone()), has_brew: true, tools, programs, dev_caches: true, now_ns: NOW, days: .None }
+    Context { host, running: .Some(running.clone()), has_brew: true, tools, programs, dev_caches: true, reclaim: true, docker: mdoctor.docker.Found {}, now_ns: NOW, days: .None }
 }
 
 priv fn put(path: str, age_days: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -229,7 +229,7 @@ test "every target of every module passes the guard's policy" {
                     seen += 1
                     for d in x.folders { assert mdoctor.safety.check_tool_policy(HOME, d) is .None }
                 }
-                assert (m.name == "downloads") == p.targets.is_empty() || os == mdoctor.host.Os.Debian
+                assert (m.name == "downloads" || m.name == "reclaim") == p.targets.is_empty() || os == mdoctor.host.Os.Debian
             }
         }
         assert seen > 30
@@ -510,4 +510,109 @@ test "a command freed the difference of the sizes of all its folders" {
     let x = mdoctor.tools.Command { module: "m", argv: [], what: "", folders: ["/a", "/b", "/none"], filled: ["/a", "/b"] }
     assert freed(x, measured(50, 7), measured(8, 4)) == 45 && freed(x, measured(50, 7), Map.new()) == 57
     assert freed(x, measured(5, 5), measured(5, 5)) == 0 && freed(x, measured(5, 5), measured(9, 5)) == 0
+}
+
+priv const DOCKER: str = "unix:///run/docker.sock"
+
+/// A Docker with a stopped container, its image 1, image 2 that none uses, build cache and two volumes.
+priv fn docker() -> mdoctor.docker.Found {
+    mdoctor.docker.Found {
+        endpoint: DOCKER
+        containers: [mdoctor.docker.Container { id: std.text.repeat("b", 64), name: "db", kb: .None }]
+        images: [
+            mdoctor.docker.Image { id: "sha256:${std.text.repeat("1", 64)}", tags: ["app:1"], digests: [], kb: .Some(70), users: [std.text.repeat("b", 64)] },
+            mdoctor.docker.Image { id: "sha256:${std.text.repeat("2", 64)}", tags: ["old:1"], digests: [], kb: .Some(50), users: [] },
+        ]
+        cache_kb: 9
+        volumes: [mdoctor.docker.Volume { name: "data", driver: "local", kb: .Some(3) }, mdoctor.docker.Volume { name: "share", driver: "rclone", kb: .Some(4) }]
+    }
+}
+
+/// The plan of `modules` with the Docker `d`.
+priv fn planned(modules: Vec<str>, d: mdoctor.docker.Found) -> Plan needs { std.sys.Fs } {
+    let c = ctx(.Debian, [])
+    c.docker = d.clone()
+    c.dev_caches = modules.contains("dev_caches")
+    c.reclaim = modules.contains("reclaim")
+    let p = Plan.new()
+    for m in modules { plan(m, c, mut p) }
+    p
+}
+
+/// What the commands of `p` are about, as "module label".
+priv fn items(p: Plan) -> Vec<str> { ["${x.module} ${x.place()}" for x in p.commands] }
+
+test "each image is in a plan once, whichever modules it has" {
+    provide { std.sys.MemFs } {
+        let first = "Docker image app:1 (111111111111)"
+        let second = "Docker image old:1 (222222222222)"
+        let container = "reclaim Docker container db (bbbbbbbbbbbb)"
+        let cases: Vec<(str, Vec<str>)> = [
+            ("reclaim", [container.clone(), "reclaim $first", "reclaim $second"]),
+            // Without `reclaim` the stopped container stays, and so does its image.
+            ("dev_caches", ["dev_caches Docker build cache", "dev_caches $second", "dev_caches Docker volume data"]),
+            ("dev_caches reclaim", ["dev_caches Docker build cache", "dev_caches Docker volume data", container.clone(), "reclaim $first", "reclaim $second"]),
+            ("trash caches", []),
+        ]
+        for (names, want) in cases {
+            let modules = names.split(" ")
+            let p = planned(modules, docker())
+            assert items(p) == want && p.targets.is_empty() && p.gaps.is_empty()
+            assert left(p) == (if modules.contains("dev_caches") { ["Docker volume share: its driver 'rclone' can keep the data on another machine"] } else { [] })
+        }
+        let p = planned(["dev_caches", "reclaim"], docker())
+        assert p.sizes.lookup(first) == .Some(70) && p.sizes.lookup("Docker build cache") == .Some(9) && !p.sizes.contains("Docker container db (bbbbbbbbbbbb)")
+        assert command_folders(p.commands).is_empty() && command_size(p.commands[3], p.sizes) == 70 && command_size(p.commands[2], p.sizes) == 0
+        assert freed(p.commands[3], p.sizes, Map.new()) == 70
+    }
+}
+
+test "a reason about Docker is given once, by the module that it is about" {
+    let all = mdoctor.docker.Gap { kinds: [.Container, .Image, .BuildCache, .Volume], why: "down" }
+    let images = mdoctor.docker.Gap { kinds: [.Image], why: "no images" }
+    let cache = mdoctor.docker.Gap { kinds: [.BuildCache], why: "no cache" }
+    provide { std.sys.MemFs } {
+        let cases: Vec<(str, Vec<mdoctor.docker.Gap>, str)> = [
+            ("reclaim", [all.clone()], "reclaim Docker: down"), ("dev_caches", [all.clone()], "dev_caches Docker: down"), ("dev_caches reclaim", [all.clone()], "reclaim Docker: down"),
+            ("dev_caches reclaim", [images.clone(), cache.clone()], "dev_caches Docker build cache: no cache;reclaim Docker images: no images"), ("dev_caches", [images.clone(), cache.clone()], "dev_caches Docker images: no images;dev_caches Docker build cache: no cache"),
+            ("trash", [all.clone()], ""),
+        ]
+        for (names, gaps, want) in cases {
+            let modules = names.split(" ")
+            let p = planned(modules, mdoctor.docker.Found { gaps: [g.clone() for g in gaps] })
+            assert std.text.join(["${s.module} ${s.path}: ${s.why}" for s in p.skipped], ";") == want && p.absent is .None
+            // Where there is no Docker, nothing is left alone.
+            let none = planned(modules, mdoctor.docker.Found { missing: true, gaps: [all.clone()] })
+            assert none.skipped.is_empty() && none.absent is .Some(_) == (names != "trash")
+        }
+    }
+}
+
+test "an item that the later plan drops keeps the reason for its kind" {
+    provide { std.sys.MemFs } {
+        let a = planned(["dev_caches", "reclaim"], docker())
+        assert commands_in_both(a.commands, planned(["dev_caches", "reclaim"], docker()).commands) == a.commands
+        // The list of images fails, and the volume is in use now.
+        let d = docker()
+        d.images = []
+        d.volumes = []
+        d.gaps = [mdoctor.docker.Gap { kinds: [.Image], why: "no images" }]
+        d.cache_kb = 1
+        let b = planned(["dev_caches", "reclaim"], d)
+        // Another size is no change.
+        assert ["${x.place()}" for x in commands_in_both(a.commands, b.commands)] == ["Docker build cache", "Docker container db (bbbbbbbbbbbb)"]
+        assert ["${s.module} ${s.path}: ${s.why}" for s in dropped_commands(a.commands, b)] == [
+            "dev_caches Docker volume data: changed since the preview", "reclaim Docker image app:1 (111111111111): no images", "reclaim Docker image old:1 (222222222222): no images",
+        ]
+        // Docker is gone, also as a program.
+        for missing in [true, false] {
+            let none = planned(["dev_caches", "reclaim"], mdoctor.docker.Found { missing, gaps: [mdoctor.docker.Gap { kinds: [.Container, .Image, .BuildCache, .Volume], why: "down" }] })
+            let gone = dropped_commands(a.commands, none)
+            assert gone.len() == 5 && gone.all { s => s.why == "down" }
+        }
+        // An image whose container changed needs a new preview.
+        let e = docker()
+        e.images[0].users = []
+        assert dropped_commands(a.commands, planned(["dev_caches", "reclaim"], e)).len() == 1
+    }
 }

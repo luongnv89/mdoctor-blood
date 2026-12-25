@@ -27,6 +27,8 @@ A full `check` uses the network, and saves its score and a [report](../README.md
 | Caches of apps | `mdoctor clean -m caches` | all |
 | Caches of browsers | `mdoctor clean -m browser` | all |
 | Caches of npm, pip, Gradle, Cargo and others | `mdoctor clean -m dev_caches` | all |
+| Stopped Docker containers and unused images | `mdoctor clean -m reclaim` | all |
+| Docker's build cache | `mdoctor clean -m dev_caches` | all |
 | Old log files | `mdoctor clean -m logs` | all |
 | Old crash reports | `mdoctor clean -m crash_reports` | all |
 | Xcode builds and archives | `mdoctor clean -m xcode` | Mac |

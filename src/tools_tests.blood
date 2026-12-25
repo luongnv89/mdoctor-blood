@@ -138,3 +138,40 @@ test "a command can be copied into a shell" {
     for w in ["A=/Users/Ada L/.cache", "it's", "é/ü", "$$(rm x)", "plain-1.0_x/y"] { c.argv.push(w.clone()) }
     assert c.line() == "env 'A=/Users/Ada L/.cache' 'it'\\''s' é/ü '$$(rm x)' plain-1.0_x/y"
 }
+
+/// A command for something with a name instead of folders.
+priv fn removing(line: str) -> Command { Command { item: .Some(Item { kind: .Container, id: "ab", label: "Docker container web (ab)" }), ..typed(line) } }
+
+test "only the exact command that empties the build cache may have --force" {
+    let prune = "env BUILDX_BUILDER=default docker --host unix:///run/docker.sock builder prune --all --force"
+    assert typed(prune).refused() is .None && typed(prune).line() == prune
+    let host = "docker --host unix:///run/docker.sock"
+    for line in [
+        "$host container rm --force ab", "$host container rm ab --force", "$host image rm --force ab", "$host image rm -f ab", "$host volume rm --force data", "$host system prune --force", "$host container prune --force",
+        "$host builder prune --all --force", "$prune --force", "$prune --volumes", "sudo $prune", prune.replace("unix://", "tcp://"), prune.replace("default", "mine"), prune.replace("builder prune", "image prune"),
+        prune.replace("builder prune", "system prune"), prune.replace("--all", "-a"), prune.replace(" --all", ""), prune.replace("--force", "-f"),
+    ] { assert typed(line).refused() is .Some(_) && removing(line).refused() is .Some(_) }
+}
+
+test "an image is removed only with the option that keeps those it is built on" {
+    let host = "docker --host unix:///run/docker.sock"
+    for (words, fine) in [
+        ("image rm --no-prune ab", true), ("image rm --no-prune a:1 a:2", true), ("image rm ab", false), ("image rm ab cd", false), ("image rm --no-prune", false), ("image rm ab --no-prune", false),
+        ("image rm --no-prune=false ab", false), ("image rm --no-prune --force ab", false),
+    ] {
+        let x = Command { item: .Some(Item { kind: .Image, id: "ab", label: "Docker image a:1 (ab)" }), ..typed("$host $words") }
+        assert x.refused() is .None == fine
+    }
+}
+
+test "an item is named by its label, and only the guard or a refusal blocks it" {
+    provide { std.sys.MemFs } {
+        for d in [HOME.clone(), "/root"] { std.sys.Fs.make_dir_all(d)? }
+        let g = mdoctor.safety.Guard.open(HOME, "/none")
+        let x = removing("docker --host unix:///run/docker.sock container rm ab")
+        // It has no folder with files, which means "already gone" for a command that cleans folders.
+        assert x.blocked(g) is .None && x.place() == "Docker container web (ab)" && x.places() == ["Docker container web (ab)"]
+        assert x.blocked(mdoctor.safety.Guard.open("/root", "/none")) is .Some(b) && !b.gone && b.folder == x.place() && b.why == "a protected folder"
+        assert removing("docker container rm --force ab").blocked(g) is .Some(b) && !b.gone && b.why.contains("'--force'")
+    }
+}

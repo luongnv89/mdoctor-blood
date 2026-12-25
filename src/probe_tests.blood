@@ -33,6 +33,19 @@ test "real commands: output, exit status, a missing program, a timeout" {
     assert a.get("sleep 5").timed_out && !a.get("sleep 5").ok()
 }
 
+test "questions one after another: output, errors, a missing program and a timeout, each noted" {
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture, Trace.On, Batch.Live } {
+        let a = Answers.new()
+        Batch.ask([cmd("echo hello", 5), Probe { argv: ["sh", "-c", "echo oops >&2; exit 3"], secs: 5 }, cmd("mdoctor-no-such-program", 5), cmd("sleep 30", 1), Probe { argv: ["pwd"], secs: 5, cwd: "/" }], mut a)
+        assert a.text("echo hello") == "hello" && a.text("pwd") == "/"
+        let bad = a.get("sh -c echo oops >&2; exit 3")
+        assert bad.started && bad.code == 3 && bad.err == "oops\n" && !bad.ok()
+        assert !a.get("mdoctor-no-such-program").started
+        assert a.get("sleep 30").timed_out && !a.get("sleep 30").ok()
+        assert notes()? == ["result=exit:0 command=echo hello", "result=exit:3 command=sh -c echo oops >&2; exit 3", "result=not-started command=mdoctor-no-such-program", "result=timed-out command=sleep 30", "result=exit:0 command=pwd"]
+    }
+}
+
 /// The reply to `argv` from a real run that no signal disturbs.
 priv fn solo(argv: Vec<str>, secs: u64) -> Reply needs { Solo, std.sys.Signals } fails { std.sys.IoError, Interrupted } {
     let signals = std.sys.Signals.open([.Int])?

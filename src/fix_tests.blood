@@ -199,5 +199,5 @@ test "an unknown target is refused and only fix offers all" {
         assert unknown_module("all", mdoctor.registry.modules(.Debian), .Clean) == 2
         std.sys.Stdio.Capture.stderr_text()?
     }
-    assert other.ends_with(", dev_caches\n")
+    assert other.ends_with(", dev_caches, reclaim\n")
 }

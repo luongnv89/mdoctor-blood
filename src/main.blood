@@ -18,6 +18,9 @@ pub struct Args {
     pub check: bool
     pub interactive: bool
     pub days: Option<u64>
+    /// Whether a cleanup may touch Docker's data, and also its volumes. Only variables say so.
+    pub docker: bool = true
+    pub volumes: bool = false
 }
 
 /// Reads the command line. `.Err` is a message for the user.
@@ -121,7 +124,7 @@ priv fn unknown_command(name: str) -> u8 needs { std.sys.Stdio } {
     2
 }
 
-pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Tty, mdoctor.probe.Solo, mdoctor.probe.Trace } {
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Tty, mdoctor.probe.Solo, mdoctor.probe.Batch, mdoctor.probe.Trace } {
     match parse(std.os.args()) {
         .Err(why) => {
             std.sys.Stdio.eprintln("mdoctor: $why. Run 'mdoctor help'.")
@@ -141,13 +144,13 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.St
 priv fn setting(name: str) -> str needs { std.sys.Env } { if std.sys.Env.var_bytes(name) is .Some(b) { std.text.from_utf8_lossy(b) } else { "" } }
 
 /// Runs the command, and reports every process it starts on stderr when the user asked for that.
-priv fn traced(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Tty, mdoctor.probe.Solo, mdoctor.probe.Trace } fails { std.sys.IoError } {
+priv fn traced(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Tty, mdoctor.probe.Solo, mdoctor.probe.Batch, mdoctor.probe.Trace } fails { std.sys.IoError } {
     let value = setting("MDOCTOR_DEBUG")
     let wanted = mdoctor.text.on_off(value)
     if !a.debug && wanted is .None { std.sys.Stdio.eprintln("mdoctor: ignoring MDOCTOR_DEBUG: it must be true or false, not '${mdoctor.view.plain(value)}'") }
     if !a.debug && !(wanted ?? false) { return run(a)? }
-    // Solo.Live is provided again because a layer keeps the Trace that was there when it was provided.
-    provide { mdoctor.probe.Trace.On, mdoctor.probe.Solo.Live } { run(a)? }
+    // The others are provided again because a layer keeps the Trace that was there when it was provided.
+    provide { mdoctor.probe.Trace.On, mdoctor.probe.Solo.Live, mdoctor.probe.Batch.Live } { run(a)? }
 }
 
 /// The width of a terminal that doesn't tell its own.
@@ -194,7 +197,7 @@ priv fn columns() -> u64 needs { std.sys.Env, std.sys.Tty } {
     if wanted == 0 { USUAL_WIDTH } else { std.num.clamp(wanted, LEAST_WIDTH, MOST_WIDTH) }
 }
 
-priv fn run(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Tty, mdoctor.probe.Solo, mdoctor.probe.Trace } fails { std.sys.IoError } {
+priv fn run(a: Args) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Tty, mdoctor.probe.Solo, mdoctor.probe.Batch, mdoctor.probe.Trace } fails { std.sys.IoError } {
     // A command that the table lacks would have no help, so it doesn't run either.
     if !a.command.is_empty() && mdoctor.registry.command(a.command) is .None { return unknown_command(a.command) }
     let h = mdoctor.host.detect()
@@ -424,17 +427,21 @@ priv fn fix(a: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>, p
 }
 
 /// Makes a cleanup plan from the state of the machine right now.
-priv fn plan_now(chosen: Vec<mdoctor.registry.Module>, a: Args, h: mdoctor.host.Host) -> mdoctor.clean.Plan needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, mdoctor.probe.Trace } fails { std.sys.IoError } {
+priv fn plan_now(chosen: Vec<mdoctor.registry.Module>, a: Args, h: mdoctor.host.Host, guard: mdoctor.safety.Guard) -> mdoctor.clean.Plan needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, mdoctor.probe.Batch, mdoctor.probe.Trace } fails { std.sys.IoError } {
     let answers = mdoctor.probe.Answers.new()
     mdoctor.probe.run([mdoctor.probe.cmd(mdoctor.clean.ps_command(h), 10)], mut answers)?
     let tools = mdoctor.tools.all(h, mdoctor.tools.settings())
+    let dev_caches = chosen.any { m => m.name == "dev_caches" }
+    let reclaim = chosen.any { m => m.name == "reclaim" }
     let c = mdoctor.clean.Context {
         host: h.clone()
         running: mdoctor.clean.running_from(answers.get(mdoctor.clean.ps_command(h)))
         has_brew: std.sys.which("brew", .BinaryOnly) is .Some(_)
         programs: mdoctor.tools.installed(tools)
         tools: [t.clone() for t in tools]
-        dev_caches: chosen.any { m => m.name == "dev_caches" }
+        dev_caches
+        reclaim
+        docker: mdoctor.docker.look(mdoctor.docker.Wanted { reclaim, dev_caches, allowed: a.docker, volumes: a.volumes }, guard)
         now_ns: std.sys.Clock.wall().ns
         days: a.days
     }
@@ -457,6 +464,14 @@ priv fn with_settings(a: Args) -> Result<Args, str> needs { std.sys.Env } {
     let answer = setting("MDOCTOR_ASSUME_YES")
     let .Some(yes) = mdoctor.text.on_off(answer) else { return .Err("MDOCTOR_ASSUME_YES must be true or false, not '${mdoctor.view.plain(answer)}'") }
     b.yes = b.yes || yes
+    let docker = setting("MDOCTOR_DOCKER_SAFE_PRUNE")
+    if !docker.is_empty() {
+        let .Some(on) = mdoctor.text.on_off(docker) else { return .Err("MDOCTOR_DOCKER_SAFE_PRUNE must be true or false, not '${mdoctor.view.plain(docker)}'") }
+        b.docker = on
+    }
+    let more = setting("MDOCTOR_ALLOW_DOCKER_PRUNE")
+    let .Some(volumes) = mdoctor.text.on_off(more) else { return .Err("MDOCTOR_ALLOW_DOCKER_PRUNE must be true or false, not '${mdoctor.view.plain(more)}'") }
+    b.volumes = volumes
     // The original stops before it deletes when this is set. Ignoring it would delete instead.
     if b.force && !(mdoctor.text.on_off(setting("MDOCTOR_PREFLIGHT_ONLY")) is .Some(false)) {
         return .Err("MDOCTOR_PREFLIGHT_ONLY has no effect in this version, so --force is refused while it is set. For a preview, leave out --force")
@@ -466,7 +481,7 @@ priv fn with_settings(a: Args) -> Result<Args, str> needs { std.sys.Env } {
     .Ok(b)
 }
 
-priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>, p: mdoctor.view.Paint) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Trace } fails { std.sys.IoError } {
+priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Module>, p: mdoctor.view.Paint) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Batch, mdoctor.probe.Trace } fails { std.sys.IoError } {
     let a = match with_settings(asked) {
         .Ok(b) => b.clone(),
         .Err(why) => {
@@ -501,7 +516,7 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
     }
     say(mdoctor.view.cleanup(p, a.force, mdoctor.text.tilde(guard.file, h.home), guard.entries))?
     progress(p, "Looking for files to clean and measuring them…")
-    let plan = plan_now(chosen, a, h)?
+    let plan = plan_now(chosen, a, h, guard)?
     let targets: Vec<mdoctor.clean.Target> = []
     for t in plan.targets {
         match guard.remove(t.path, .DryRun) {
@@ -519,12 +534,15 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
         }
     }
     let sizes = measure(targets, commands)?
+    plan.sizes.for_each { label, kb => sizes.insert(label.clone(), kb) }
     for m in chosen {
         say(mdoctor.view.targets(p, m.name, targets, sizes, h.home, a.verbose))?
         say(mdoctor.view.commands(p, m.name, commands, sizes, h.home))?
     }
     say(mdoctor.view.notes(p, plan.notes))?
     say(mdoctor.view.skipped(p, plan.skipped, h.home))?
+    if plan.absent is .Some(why) { say(mdoctor.view.aside(p, "$why, so none of its data is cleaned."))? }
+    say(mdoctor.view.base_images(p, commands))?
     let total: u64 = 0
     for t in targets { total += sizes.lookup(t.path) ?? 0 }
     for x in commands { total += mdoctor.clean.command_size(x, sizes) }
@@ -544,20 +562,29 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
             }
         }
         // The user may have taken a while to answer: look again, and delete only what is in both plans.
-        let again = plan_now(chosen, a, h)?
+        progress(p, "Looking again before anything is deleted…")
+        let again = plan_now(chosen, a, h, guard)?
         for s in mdoctor.clean.dropped(targets, again) { plan.skipped.push(s.clone()) }
         targets = mdoctor.clean.in_both(targets, again.targets)
         for s in mdoctor.clean.dropped_commands(commands, again) { plan.skipped.push(s.clone()) }
         commands = mdoctor.clean.commands_in_both(commands, again.commands)
+        again.sizes.for_each { label, kb => sizes.insert(label.clone(), kb) }
     }
     let log = mdoctor.cleanup_log.Log.start(h.home, [m.name.clone() for m in chosen])
     for s in plan.skipped { log.add(timestamp(), s.module, s.path, .Skipped, s.why) }
     // The tools first: a program such as Corepack's Yarn can be in a cache that is a target.
     let freed: u64 = 0
+    // The containers that are gone, by ID.
+    let gone = Set.new()
     for x in commands {
-        let (kb, signal) = run_command(guard, x, sizes, h, p, mut log)?
-        freed += kb
-        if signal is .Some(s) {
+        if why_kept(x, gone) is .Some(why) {
+            log.add_command(timestamp(), x.module, x.places(), x.line(), .Skipped, why)
+            continue
+        }
+        let r = run_command(guard, x, sizes, h, p, mut log)?
+        freed += r.freed
+        if r.gone && x.item is .Some(item) && item.kind == .Container { let _ = gone.insert(item.id.clone()) }
+        if r.signal is .Some(s) {
             say(mdoctor.view.results(p, log.counts))?
             std.sys.Stdio.eprintln("mdoctor: interrupted. Nothing more was deleted.")
             return interrupted(s)
@@ -578,26 +605,66 @@ priv fn measure(targets: Vec<mdoctor.clean.Target>, commands: Vec<mdoctor.tools.
     mdoctor.clean.sizes(all, measured)
 }
 
-/// Runs one command of another tool, records it in `log` and reports it if it failed. Returns what it
-/// freed in kibibytes, and the signal that asked mdoctor to stop.
-priv fn run_command(guard: mdoctor.safety.Guard, x: mdoctor.tools.Command, sizes: Map<str, u64>, h: mdoctor.host.Host, p: mdoctor.view.Paint, mut log: mdoctor.cleanup_log.Log) -> (u64, Option<std.sys.Signal>) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Trace } fails { std.sys.IoError } {
+/// Why the item of `x` must stay although Docker might remove it: a container that uses it is not
+/// among those that are `gone`, or `mdoctor.docker.why_kept` finds a reason right now.
+priv fn why_kept(x: mdoctor.tools.Command, gone: Set<str>) -> Option<str> needs { mdoctor.probe.Batch } {
+    let .Some(item) = x.item else { return .None }
+    if (item.after.any { id => !gone.contains(id) }) { return .Some("a container that uses it was not removed") }
+    mdoctor.docker.why_kept(x)
+}
+
+/// How the run of a command ended.
+@derive(Copy)
+priv struct Ended {
+    /// Nothing is left of what it removes, whoever removed it.
+    gone: bool
+    /// In kibibytes.
+    freed: u64
+    /// It asked mdoctor to stop.
+    signal: Option<std.sys.Signal>
+}
+
+/// What a command that ended well freed of its item, in kibibytes. `.None` when it removed nothing.
+priv fn freed_item(x: mdoctor.tools.Command, kind: mdoctor.docker.Kind, sizes: Map<str, u64>) -> Option<u64> needs { mdoctor.probe.Batch } {
+    let had = mdoctor.clean.command_size(x, sizes)
+    if kind == .Image && x.item is .Some(item) {
+        return match mdoctor.docker.image_left(x, item.id) {
+            .Some(true) => .None,
+            .Some(false) => .Some(had),
+            .None => .Some(0),
+        }
+    }
+    if kind != .BuildCache { return .Some(had) }
+    // Docker may not say what is left. Then its exit status counts, and nothing is said to be freed.
+    let .Some(left) = mdoctor.docker.cache_left(x) else { return .Some(0) }
+    if left < had { .Some(had - left) } else { .None }
+}
+
+/// Runs one command of another tool, records it in `log` and reports it if it failed.
+priv fn run_command(guard: mdoctor.safety.Guard, x: mdoctor.tools.Command, sizes: Map<str, u64>, h: mdoctor.host.Host, p: mdoctor.view.Paint, mut log: mdoctor.cleanup_log.Log) -> Ended needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Signals, mdoctor.probe.Solo, mdoctor.probe.Batch, mdoctor.probe.Trace } fails { std.sys.IoError } {
     if x.blocked(guard) is .Some(b) {
-        log.add_command(timestamp(), x.module, x.filled, x.line(), if b.gone { .Skipped } else { .Failed }, b.why)
+        log.add_command(timestamp(), x.module, x.places(), x.line(), if b.gone { .Skipped } else { .Failed }, b.why)
         if !b.gone { say(mdoctor.view.command_failure(p, x, mdoctor.text.tilde(b.folder, h.home), b.why, b.step))? }
-        return (0, .None)
+        return Ended { gone: b.gone, freed: 0, signal: .None }
     }
     progress(p, "Running ${mdoctor.view.plain(x.line())}…")
-    let before = mdoctor.tools.removable(x.folders, x.parts, ALL_FILES)
+    let files = mdoctor.tools.removable(x.folders, x.parts, ALL_FILES)
     let (reply, signal) = supervised(x.probe())?
-    let after = mdoctor.tools.removable(x.folders, x.parts, ALL_FILES)
+    if signal is .None && reply is .Some(r) && mdoctor.docker.already_gone(x, r) {
+        log.add_command(timestamp(), x.module, x.places(), x.line(), .Skipped, "already gone")
+        return Ended { gone: true, freed: 0, signal }
+    }
+    let freed: Option<u64> = if x.item is .Some(item) && reply is .Some(r) && r.ok() { freed_item(x, item.kind, sizes) } else { .None }
+    // An item is there as a whole or not at all.
+    let (before, after): (u64, u64) = if x.item is .Some(_) { (1, if freed is .Some(_) { 0 } else { 1 }) } else { (files, mdoctor.tools.removable(x.folders, x.parts, ALL_FILES)) }
     let problem = if reply is .Some(r) { x.problem(r, before, after) } else { Option<str>.Some("the command was interrupted") }
     if problem is .Some(why) {
-        log.add_command(timestamp(), x.module, x.filled, x.line(), .Failed, why)
-        say(mdoctor.view.command_failure(p, x, mdoctor.text.tilde(x.place(), h.home), why, "Run the command yourself to see all it says. Part of the folder may already be gone."))?
-        return (0, signal)
+        log.add_command(timestamp(), x.module, x.places(), x.line(), .Failed, why)
+        say(mdoctor.view.command_failure(p, x, mdoctor.text.tilde(x.place(), h.home), why, if x.item is .Some(_) { "Run the preview again to see what is left, or the command yourself to see all it says." } else { "Run the command yourself to see all it says. Part of the folder may already be gone." }))?
+        return Ended { gone: false, freed: 0, signal }
     }
-    log.add_command(timestamp(), x.module, x.filled, x.line(), .Cleaned, "")
-    (mdoctor.clean.freed(x, sizes, measure([], [x.clone()])?), signal)
+    log.add_command(timestamp(), x.module, x.places(), x.line(), .Cleaned, "")
+    Ended { gone: true, freed: freed ?? mdoctor.clean.freed(x, sizes, measure([], [x.clone()])?), signal }
 }
 
 /// No limit for counting files.

@@ -94,6 +94,18 @@ priv fn to_command(p: Probe) -> std.sys.Command {
     c
 }
 
+priv fn answered(o: std.sys.BytesOutput) -> Reply {
+    let started = o.spawn is .None
+    Reply {
+        started
+        code: if started { exit_code(o.status) } else { -1 }
+        out: std.text.from_utf8_lossy(o.stdout)
+        err: std.text.from_utf8_lossy(o.stderr)
+        timed_out: o.timed_out
+        ms: o.elapsed_ms
+    }
+}
+
 /// Runs the probes not answered yet and adds their replies. The same command is run once however
 /// many checks ask for it.
 pub fn run(probes: Vec<Probe>, mut into: Answers) needs { std.sys.Process, Trace } fails { std.sys.IoError } {
@@ -110,17 +122,28 @@ pub fn run(probes: Vec<Probe>, mut into: Answers) needs { std.sys.Process, Trace
     if cmds.is_empty() { return }
     let outs = std.sys.run_capture_batch(cmds, WIDTH)?
     for i in 0..outs.len() {
-        let started = outs[i].spawn is .None
-        let r = Reply {
-            started
-            code: if started { exit_code(outs[i].status) } else { -1 }
-            out: std.text.from_utf8_lossy(outs[i].stdout)
-            err: std.text.from_utf8_lossy(outs[i].stderr)
-            timed_out: outs[i].timed_out
-            ms: outs[i].elapsed_ms
-        }
+        let r = answered(outs[i])
         Trace.note(fresh[i], r.result(), r.ms)
         into.put(keys[i], move r)
+    }
+}
+
+/// Asks a tool that runs other things, such as Docker, what it holds. It is a service so that a test
+/// can answer: its real answers depend on what runs on the machine.
+pub service Batch default Batch.Live {
+    fn ask(probes: Vec<Probe>, mut into: Answers) from {}
+}
+
+pub layer Batch.Live: Batch needs { std.sys.Process, Trace } {
+    fn ask(probes: Vec<Probe>, mut into: Answers) {
+        for p in probes {
+            let r = try { answered(std.sys.run_bytes(to_command(p), 0)?) } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => Reply { started: true, timed_out: true, ms: p.secs * 1000 },
+                std.sys.IoError { .. } => Reply {},
+            }
+            Trace.note(p, r.result(), r.ms)
+            into.put(p.key(), move r)
+        }
     }
 }
 

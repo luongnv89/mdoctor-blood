@@ -372,10 +372,26 @@ pub fn targets(p: Paint, name: str, list: Vec<mdoctor.clean.Target>, sizes: Map<
     out
 }
 
-/// The commands of other tools in one module's part of a cleanup plan. All of them are shown, in full,
-/// with the folders they clean.
+/// Where the item of `x` stands in the preview. Containers are first: they are easy to miss, because
+/// most are small, and can't be made again.
+priv fn rank(x: mdoctor.tools.Command) -> u64 {
+    let .Some(item) = x.item else { return 0 }
+    match item.kind {
+        .Container => 1,
+        .BuildCache => 2,
+        .Volume => 3,
+        .Image => 4,
+    }
+}
+
+/// The commands of other tools in one module's part of a cleanup plan. All of them are shown, in full:
+/// first those that clean folders, with these, then those that remove an item, by kind and the largest
+/// first.
 pub fn commands(p: Paint, name: str, list: Vec<mdoctor.tools.Command>, sizes: Map<str, u64>, home: str) -> str {
-    let mine = [x.clone() for x in list if x.module == name]
+    let mine = [x.clone() for x in list if x.module == name && x.item is .None]
+    let items = [x.clone() for x in list if x.module == name && x.item is .Some(_)]
+    items.sort_by { x, y => if rank(x) == rank(y) { mdoctor.clean.command_size(y, sizes).cmp(mdoctor.clean.command_size(x, sizes)) } else { rank(x).cmp(rank(y)) } }
+    mine.append_move(items)
     if mine.is_empty() { return "" }
     let total: u64 = 0
     for x in mine { total += mdoctor.clean.command_size(x, sizes) }
@@ -383,23 +399,28 @@ pub fn commands(p: Paint, name: str, list: Vec<mdoctor.tools.Command>, sizes: Ma
     let rows: Vec<Vec<mdoctor.layout.Cell>> = []
     let out = "\n${p.bold(name)}${p.own(" — ")}$count\n"
     for x in mine {
-        let kb = mdoctor.clean.command_size(x, sizes)
-        let covers = "${x.what} in ${std.text.join([plain(mdoctor.text.tilde(d, home)) for d in x.filled], " and ")}"
-        rows.push(sized(mdoctor.text.size(kb), covers))
+        let covers = if x.item is .Some(item) { if item.shared { "${plain(item.label)}, which other images here are built on" } else { plain(item.label) } } else { "${x.what} in ${std.text.join([plain(mdoctor.text.tilde(d, home)) for d in x.filled], " and ")}" }
+        // Docker doesn't always know the size of an item.
+        let amount = if x.item is .Some(item) && item.shared { "shared" } else if x.item is .Some(item) && !sizes.contains(item.label) { "unknown" } else { mdoctor.text.size(mdoctor.clean.command_size(x, sizes)) }
+        // An item is described in words. Only a folder must break like a path.
+        rows.push(if x.item is .Some(_) { [aligned(amount), words(covers)] } else { sized(amount, covers) })
         rows.push([words(""), path(plain(x.line()))])
         let size = ""
-        std.text.push_pad_start(mut size, mdoctor.text.size(kb), 11, std.text.Char(' '))
+        std.text.push_pad_start(mut size, amount, 11, std.text.Char(' '))
         out.push("  $size  $covers\n               ${plain(x.line())}\n")
     }
     if p.styled { boxed(p, "$name: $count", ["Size", "What, and the command"], rows, []) } else { out }
 }
 
-/// A row with a size, aligned at its end, and a path.
-priv fn sized(size: str, file: str) -> Vec<mdoctor.layout.Cell> {
+/// A size, aligned at its end.
+priv fn aligned(size: str) -> mdoctor.layout.Cell {
     let cell = ""
     std.text.push_pad_start(mut cell, size, 10, std.text.Char(' '))
-    [words(cell), path(plain(file))]
+    words(cell)
 }
+
+/// A row with a size and a path.
+priv fn sized(size: str, file: str) -> Vec<mdoctor.layout.Cell> { [aligned(size), path(plain(file))] }
 
 /// The files that are only shown, under their headings.
 pub fn notes(p: Paint, list: Vec<mdoctor.clean.Note>) -> str {
@@ -421,13 +442,26 @@ pub fn notes(p: Paint, list: Vec<mdoctor.clean.Note>) -> str {
     out
 }
 
+/// A path, or the name of something that isn't in a folder, such as "Docker images".
+priv fn named(what: str) -> mdoctor.layout.Cell { if what.starts_with("/") || what.starts_with("~") { path(plain(what)) } else { words(plain(what)) } }
+
 /// What the cleanup leaves alone, and why.
 pub fn skipped(p: Paint, list: Vec<mdoctor.clean.Skipped>, home: str) -> str {
     if list.is_empty() { return "" }
-    if p.styled { return boxed(p, "Left alone", ["Reason", "Path"], [[words(plain(s.why)), path(plain(mdoctor.text.tilde(s.path, home)))] for s in list], []) }
+    if p.styled { return boxed(p, "Left alone", ["Reason", "What"], [[words(plain(s.why)), named(mdoctor.text.tilde(s.path, home))] for s in list], []) }
     let out = "\n${p.bold("Left alone")}\n"
     for s in list { out.push("  ${plain(mdoctor.text.tilde(s.path, home))}${p.own(" — ")}${s.why}\n") }
     out
+}
+
+/// A sentence below the lists of a cleanup.
+pub fn aside(p: Paint, s: str) -> str { if p.styled { line(p, s) } else { "\n$s\n" } }
+
+/// What it means that images of Docker go, if any of `list` removes one. Docker doesn't say which of them
+/// others are built on.
+pub fn base_images(p: Paint, list: Vec<mdoctor.tools.Command>) -> str {
+    if !(list.any { x => x.item is .Some(item) && item.kind == .Image }) { return "" }
+    aside(p, "A Docker image that goes can be the base of others. These and their containers keep working, but before you can build on it again, you have to pull or build it again.")
 }
 
 /// How much a cleanup would delete.
@@ -442,10 +476,11 @@ pub fn failure(p: Paint, file: str, why: str, step: str) -> str {
     "  not deleted: ${plain(file)}${p.own(" — ")}$why\n    Next step: $step\n"
 }
 
-/// The folder `file` that the command `x` did not clean, why, and what the user can do.
+/// The folder or item `file` that the command `x` did not clean, why, and what the user can do.
 pub fn command_failure(p: Paint, x: mdoctor.tools.Command, file: str, why: str, step: str) -> str {
     let command = plain(x.line())
-    if p.styled { return boxed(p, p.own("✗ Not cleaned"), [], [[words("Path"), path(plain(file))], [words("Command"), path(command)], [words("Reason"), words(why)], [words("Next step"), words(step)]], []) }
+    let what: Vec<mdoctor.layout.Cell> = if x.item is .Some(_) { [words("Item"), words(plain(file))] } else { [words("Path"), path(plain(file))] }
+    if p.styled { return boxed(p, p.own("✗ Not cleaned"), [], [what, [words("Command"), path(command)], [words("Reason"), words(why)], [words("Next step"), words(step)]], []) }
     "  not cleaned: ${plain(file)}${p.own(" — ")}$why\n    Command: $command\n    Next step: $step\n"
 }
 
@@ -559,9 +594,12 @@ priv fn rated(p: Paint, name: str, r: mdoctor.registry.Risk, about: str) -> str 
 }
 
 /// One line of a list in the help without a risk. The text starts in the same column as in `rated`.
-priv fn entry(name: str, about: str) -> str {
+priv fn entry(name: str, about: str) -> str { entry_at(22, name, about) }
+
+/// As `entry`, with the text after `width` columns for the name.
+priv fn entry_at(width: u64, name: str, about: str) -> str {
     let out = "  "
-    std.text.push_pad_end(mut out, name, 22, std.text.Char(' '))
+    std.text.push_pad_end(mut out, name, width, std.text.Char(' '))
     out.push("$about\n")
     out
 }
@@ -613,7 +651,15 @@ priv fn details(p: Paint, name: str, mods: Vec<mdoctor.registry.Module>) -> str 
     for m in mdoctor.registry.of_kind(mods, kind) { list.push(rated(p, m.name, m.risk, m.about)) }
     match kind {
         .Check => "\n${p.bold("Checks:")}\n$list\n${report_note()}",
-        .Clean => "\n${p.bold("Cleanup settings (environment variables):")}\n${entry("DAYS_OLD_OVERRIDE", "A number: the same as --days")}${entry("MDOCTOR_ASSUME_YES", "true: the same as --yes")}\n${p.bold("Cleanup modules:")}\n$list\nPaths in ~/.config/mdoctor/cleanup_whitelist are never deleted.\nMDOCTOR_CLEANUP_WHITELIST_FILE names another file to use instead.\nWhat 'clean --force' did is recorded in ${mdoctor.cleanup_log.file("~")}.\n",
+        .Clean => {
+            // Wide enough for the longest name.
+            let settings = [
+                ("DAYS_OLD_OVERRIDE", "A number: the same as --days"), ("MDOCTOR_ASSUME_YES", "true: the same as --yes"),
+                ("MDOCTOR_DOCKER_SAFE_PRUNE", "false: leave all data of Docker alone"),
+                ("MDOCTOR_ALLOW_DOCKER_PRUNE", "true: also delete the Docker volumes that no container uses (dev_caches)"),
+            ]
+            "\n${p.bold("Cleanup settings (environment variables):")}\n${std.text.join([entry_at(28, s.0, s.1) for s in settings], "")}\n${p.bold("Cleanup modules:")}\n$list\nPaths in ~/.config/mdoctor/cleanup_whitelist are never deleted.\nMDOCTOR_CLEANUP_WHITELIST_FILE names another file to use instead.\nWhat 'clean --force' did is recorded in ${mdoctor.cleanup_log.file("~")}.\n"
+        },
         .Fix => "\n${p.bold("Fix targets:")}\n$list${entry(mdoctor.fix.ALL, "Print them for ${mdoctor.registry.names(mdoctor.fix.for_all(mods))}")}\nmdoctor only prints the commands.\nThe risk beside a target is that of running them.\n",
     }
 }

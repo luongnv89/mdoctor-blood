@@ -11,7 +11,8 @@
 /// 5. The user's whitelist covers neither it nor anything inside it.
 /// 6. The run is `Mode.Force`. In `Mode.DryRun` nothing is ever removed.
 ///
-/// `Guard.allows` judges the folders that the command of another tool deletes in. It deletes nothing.
+/// `Guard.allows` judges the folders that the command of another tool deletes in, and
+/// `Guard.allows_item` whether one may remove anything else. Neither deletes.
 namespace mdoctor.safety
 
 /// Folders under the home directory whose contents may be deleted. The folders themselves never are.
@@ -311,6 +312,14 @@ priv fn unusable(g: Guard, path: str) -> Option<Refusal> {
     if g.home.is_empty() { return .Some(.NoHome) }
     if g.problem is .Some(_) { return .Some(.BadWhitelist) }
     check_text(path)
+}
+
+/// Why no tool may remove a thing that is in no folder, such as a container, or `.None`. There is no
+/// path to judge, so this is what refuses every path: an unusable whitelist or home directory.
+pub fn Guard.allows_item(g: Guard) -> Option<Refusal> {
+    let any = "${g.home}/item"
+    if unusable(g, any) is .Some(r) { return .Some(r) }
+    protected(g.home, any)
 }
 
 /// Whether `path` may be deleted: `.Ok` is the resolved path, `.Err` the outcome to report.
