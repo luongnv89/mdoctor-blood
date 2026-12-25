@@ -241,7 +241,8 @@ pub fn performance(h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> mdoctor.re
     let mem = top_rows(a.text(ps_mem(h)), 5, mine)
     if !mem.is_empty() { s.info("Top memory processes:") }
     for r in mem { process(mut s, "  PID ${r.pid}: ${mdoctor.text.size(mdoctor.text.uint(r.value) ?? 0)} — ", r.name) }
-    zombies(mut s, a.text(PS_ZOMBIES), mine)
+    let ps = a.get(PS_ZOMBIES)
+    if !ps.ok() || ps.out.trim().is_empty() { s.info("Zombie processes: could not determine") } else { zombies(mut s, ps.out, mine) }
     let load = loads(h, a)
     let cores = mdoctor.text.uint(a.text(if h.mac() { "sysctl -n hw.logicalcpu" } else { "nproc" }))
     let now = if load.is_empty() { Option<u64>.None } else { mdoctor.text.centi(load[0]) }
