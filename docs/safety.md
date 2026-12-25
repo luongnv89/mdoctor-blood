@@ -37,12 +37,12 @@ With an age limit, an item is deleted when its last change was more days ago. Wi
 
 | Level | Meaning |
 |---|---|
-| `[SAFE]` | only shows information; writes nothing but mdoctor's own files |
-| `[LOW]` | a small step, such as clearing a cache or restarting a service |
-| `[MED]` | a bigger step, such as emptying the Trash or rebuilding an index |
-| `[HIGH]` | can delete things that can't be made again |
+| `SAFE` | only shows information; writes nothing but mdoctor's own files |
+| `LOW` | a small step, such as clearing a cache or restarting a service |
+| `MED` | a bigger step, such as emptying the Trash or rebuilding an index |
+| `HIGH` | can delete things that can't be made again |
 
-No level promises that a deleted file comes back. `trash` and `logs`, for example, are `[MED]`, but what they delete comes back only from a backup. See [what comes back and what doesn't](#what-comes-back-and-what-doesnt).
+No level promises that a deleted file comes back. `trash` and `logs`, for example, are `MED`, but what they delete comes back only from a backup. See [what comes back and what doesn't](#what-comes-back-and-what-doesnt).
 
 ### Caches that their own tool cleans
 
