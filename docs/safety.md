@@ -184,7 +184,8 @@ The preview shows each command in full, with the size of what goes. For `pacman`
 - **No password question.** `sudo -n` fails instead of asking. If your `sudo` needs a password, run `sudo -v` in the same terminal right before the cleanup. If `sudo` refuses, mdoctor reports a failure of this module, the others go on, and the exit status is 1. So an unattended full cleanup without the right to use `sudo` ends with 1 when there is something to clean here. A rule in `sudoers` that allows only `apt-get clean` refuses the longer command.
 - **The command names the folder,** in a way that wins over the settings of apt and pacman that belong to root. The options for apt also name a folder for its package lists that can't exist, because `apt-get clean` would otherwise empty `partial` there too. If your cache is somewhere else, mdoctor doesn't clean it.
 - **A folder that isn't what it seems is left alone.** That is one with a link in its place or above it, for apt also a `partial` that is a link. mdoctor looks before the preview, after your yes and right before the command.
-- **Only what you saw goes, with one exception.** For `pacman`, mdoctor asks `paccache` again right before, and a list that has changed stops the command. A very short time remains, in which a package that is downloaded can make one more old version go. An unfinished download, whose name ends with `.part`, counts as a version. `apt` empties the folder as it is at that moment, also what came after the preview.
+- **For `pacman`, a list that has changed stops the command.** mdoctor asks `paccache` again right before. A very short time remains, in which a package that is downloaded can make one more old version go. An unfinished download, whose name ends with `.part`, counts as a version.
+- **`apt` empties the folder as it is at that moment,** also what came after the preview.
 - **Unfinished downloads of apt** can be seen only by root, so they are not in the size.
 - **A command that is stopped** after 10 minutes or with Ctrl-C gets 5 seconds to end. mdoctor can't kill what `sudo` started. If it hasn't ended by then, mdoctor says that it may still run as root.
 - **When in doubt, nothing goes.** `pacman` needs `paccache` from the package `pacman-contrib`. If a program is missing or gives an answer that mdoctor doesn't understand, the preview gives the reason and the size.
@@ -348,6 +349,6 @@ If mdoctor deleted something that this page says is left alone, please [report i
 - You can get back less space than the sizes say, for example when files are shared by hard links. The size of a Docker image includes the layers that it shares with others, so the total for images is the most you can get back.
 - Removing things from Docker is tested only with a made-up Docker. With a real one, only the preview has been run.
 - The same goes for Homebrew, whose preview has been run only on Linux.
-- The commands for apt, pacman and yay were tried only in containers: apt on Debian 12 and 13 and Ubuntu 24.04 and 26.04, pacman and yay on an emulated Arch. For yay, `sudo` and `pacman` were stand-ins.
+- The commands for apt, pacman and yay were tried only in containers: apt on Debian 12 and 13 and Ubuntu 24.04 and 26.04, pacman and yay on an emulated Arch.
 - The package caches are looked for only in their default folders.
 - Xcode's `simctl` was never run on a real Mac by this project, also not for a preview. What mdoctor expects from it comes from public sources, and [some things are not known](#simulators).
