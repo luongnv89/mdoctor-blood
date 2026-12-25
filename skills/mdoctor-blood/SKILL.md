@@ -49,7 +49,7 @@ Run it yourself only if the user clearly asks you to, after they saw the preview
 - Never remove a line from the whitelist, unless the user asks for it.
 - Use `--days` only when the user names the number, and only with `-m`. It replaces the age limit of every module, also that of iOS backups.
 
-Afterwards, report the counts, every failure, and any deleted path that wasn't in the preview. The log `~/.mdoctor-blood/cleanup.jsonl` names them, with the outcome `deleted`, or `cleaned` when a tool cleaned its own cache, or Docker or Homebrew removed something, unless mdoctor said that it could not write it or the run was interrupted. If something is missing, follow [the recovery steps](https://github.com/luongnv89/mdoctor-blood/blob/main/docs/safety.md#if-something-you-need-was-deleted).
+Afterwards, report the counts, every failure, and any deleted path that wasn't in the preview. The log `~/.mdoctor-blood/cleanup.jsonl` names them, with the outcome `deleted`, or `cleaned` when a tool cleaned its own cache, or Docker or Homebrew removed something, unless mdoctor said that it could not write it or the run was interrupted. For Homebrew it has only the name of the command: the paths and packages are in the list that the run showed before it deleted anything. If something is missing, follow [the recovery steps](https://github.com/luongnv89/mdoctor-blood/blob/main/docs/safety.md#if-something-you-need-was-deleted).
 
 ## Fix
 
