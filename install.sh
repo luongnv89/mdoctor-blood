@@ -5,6 +5,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/luongnv89/mdoctor-blood/main/install.sh | sh -s -- --name mdoctor-blood
 
 set -eu
+# In other language settings, a range such as a-z in the patterns below can hold accented letters.
+LC_ALL=C
 
 REPO=https://github.com/luongnv89/mdoctor-blood
 # Text that only this program contains. uninstall.sh looks for the same.
