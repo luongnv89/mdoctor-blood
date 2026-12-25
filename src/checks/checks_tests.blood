@@ -378,6 +378,68 @@ test "mdoctor's own probes are neither zombies nor top processes" {
     assert !s.has(.Info, "PID 502") && !s.has(.Info, "PID 500")
 }
 
+/// What the report says about zombies as a whole, as "level: text". The rows of single processes aren't part of it.
+priv fn on_zombies(s: mdoctor.report.Section) -> Vec<str> { ["${f.level.name()}: ${f.text}" for f in s.findings if f.text.contains("ombie")] }
+
+test "zombies are undetermined when ps is missing" {
+    for h in [mac(), debian()] {
+        assert on_zombies(performance(h, mdoctor.probe.Answers.new())) == ["info: Zombie processes: could not determine"]
+    }
+}
+
+test "zombies are undetermined when ps fails" {
+    // The second one wrote part of the list before it failed.
+    let failed: Vec<(i64, str)> = [(1, ""), (2, "  PID  PPID STAT COMM\n    1     0 Ss   launchd\n   77    12 Z    dead\n")]
+    for (code, out) in failed {
+        let a = mdoctor.probe.Answers.new()
+        a.say_code(PS_ZOMBIES, code, out)
+        assert on_zombies(performance(mac(), a)) == ["info: Zombie processes: could not determine"]
+    }
+}
+
+test "zombies are undetermined when ps runs out of time" {
+    let a = mdoctor.probe.Answers.new()
+    a.say_timeout(PS_ZOMBIES)
+    assert on_zombies(performance(mac(), a)) == ["info: Zombie processes: could not determine"]
+}
+
+test "zombies are undetermined when ps writes nothing" {
+    for out in ["", " \n"] {
+        let a = mdoctor.probe.Answers.new()
+        a.say(PS_ZOMBIES, out)
+        assert on_zombies(performance(mac(), a)) == ["info: Zombie processes: could not determine"]
+    }
+}
+
+test "a list from ps says whether there are zombies, and names their parents" {
+    let a = mdoctor.probe.Answers.new()
+    a.say(PS_ZOMBIES, "  PID  PPID STAT COMM\n    1     0 Ss   launchd\n   12     1 S    server\n")
+    let s = performance(mac(), a)
+    assert on_zombies(s) == ["ok: No zombie processes."]
+    let b = mdoctor.probe.Answers.new()
+    b.say(PS_ZOMBIES, "  PID  PPID STAT COMM\n    1     0 Ss   launchd\n   77    12 Z    dead\n   78    12 Z+   dead\n   79    30 Z    gone\n")
+    let t = performance(mac(), b)
+    assert on_zombies(t) == ["warn: Zombie processes: 3"]
+    assert t.has(.Info, "PID 79 → parent 30 — gone")
+    assert t.actions.contains("Found 3 zombie process(es). Restart their parent process(es) to clean up: PID 12, 30")
+}
+
+test "JSON gives undetermined zombies the status of the text report" {
+    let a = mdoctor.probe.Answers.new()
+    a.say_timeout(PS_ZOMBIES)
+    let s = performance(mac(), a)
+    assert mdoctor.view.section(mdoctor.view.Paint { on: false }, s, 1, 1).contains("  [info] Zombie processes: could not determine\n")
+    let text = mdoctor.view.json([s.clone()], mdoctor.registry.modules(.MacOs), mdoctor.report.score([s.clone()]), "2026-01-02T03:04:05Z", "host")
+    let checks = std.json.Cursor.new(text).field("checks")?
+    let said: Vec<str> = []
+    for i in 0..s.findings.len() {
+        let c = checks.index(i)?
+        let message = c.field("message")?.as_str()?
+        if message.contains("ombie") { said.push("${c.field("status")?.as_str()?}: $message") }
+    }
+    assert said == ["info: Zombie processes: could not determine"]
+}
+
 test "storage reports a folder once and lists what is in it" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/Users/ada/.ollama")?
