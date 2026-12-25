@@ -97,7 +97,7 @@ test "a pattern matches as in a shell" {
         ("*/[]a]/node_modules", "/x/]/node_modules", true), ("*/[a-]/node_modules", "/x/-/node_modules", true), ("*/[à-ü]/node_modules", "/x/é/node_modules", true),
         ("*/a\\*b/node_modules", "/x/a*b/node_modules", true), ("*/a\\*b/node_modules", "/x/axb/node_modules", false), ("*/[a/node_modules", "/x/[a/node_modules", true),
         ("*/a b/node_modules", "/x/a b/node_modules", true), ("**/node_modules", "/x/node_modules", true), ("*", "/x/node_modules", true), ("*x*a*b*", "/xaab/node_modules", true), ("*x*b*a", "/xab/node_modules", false),
-        ("*/node_module", "/x/node_modules", false), ("*/node_modules/", "/x/node_modules", false), ("*/node_modules?", "/x/node_modules", false),
+        ("*/node_module", "/x/node_modules", false), ("*/node_modules?", "/x/node_modules", false),
     ]
     provide { std.sys.MemFs } {
         for (pattern, path, want) in cases { assert written("EXCLUDE_GLOB=$pattern\n")?.excludes(path) == want }
@@ -115,13 +115,38 @@ test "a pattern also keeps what is in the folder it matches, whatever the case" 
     }
 }
 
+test "a pattern keeps a folder also with odd slashes, through a link, and for something in node_modules" {
+    provide { std.sys.MemFs } {
+        folders(["disk/co[de/keep", "code"])?
+        std.sys.Fs.symlink("$HOME/disk/co[de", "$HOME/proj")?
+        let kept = "$HOME/code/keep/app/node_modules"
+        for home in [HOME.clone(), "$HOME/"] {
+            for pattern in [
+                "~/code/keep/", "~/code/keep//", "~/code//keep/*", "~//code/keep/*", "~/code/./keep/*", "$HOME/code/keep/", "*/keep/", "~/code/keep/app/node_modules/left-pad", "*/keep/*/node_modules/.cache*",
+                "*/keep/*/NODE_MODULES/x/node_modules/y",
+            ] {
+                let _ = written("EXCLUDE_GLOB=$pattern\n")?
+                let s = open(home, "")
+                assert s.problem is .None && s.excludes(kept) && !s.excludes("$HOME/code/app/node_modules")
+                assert roots(s) == ["$HOME/code"]
+            }
+        }
+        // The example in the file that the original makes.
+        assert written("EXCLUDE_GLOB=*node_modules/.cache*\n")?.excludes(kept)
+        for pattern in ["~/proj/keep/*", "~/proj/keep", "~/proj/k*", "~/proj/keep/node_modules/x"] {
+            let s = written("EXCLUDE_GLOB=$pattern\n")?
+            for d in ["disk/co[de", "proj"] { assert s.excludes("$HOME/$d/keep/node_modules") && !s.excludes("$HOME/$d/app/node_modules") }
+        }
+    }
+}
+
 test "a line that can't be understood is a problem, wherever it stands" {
     let cases = [
         ("INCLUDE_PATHS=~/code", "does not start with INCLUDE_PATH= or EXCLUDE_GLOB="), ("include_path=~/code", "does not start with"), ("INCLUDE_PATH = ~/code", "does not start with"), ("~/code", "does not start with"),
         ("export INCLUDE_PATH=~/code", "does not start with"), ("INCLUDE_PATH=", "is not an absolute path"), ("INCLUDE_PATH=code", "is not an absolute path"), ("INCLUDE_PATH=\"~/code\"", "is not an absolute path"),
         ("INCLUDE_PATH= ~/code", "is not an absolute path"), ("INCLUDE_PATH=$$HOME/code", "is not an absolute path"), ("INCLUDE_PATH=~bob/code", "is not an absolute path"), ("INCLUDE_PATH=~/../bob", "contains '..'"),
         ("INCLUDE_PATH=~/a\tb", "contains control characters"), ("EXCLUDE_GLOB=", "can't match a full path"), ("EXCLUDE_GLOB=node_modules", "can't match a full path"), ("EXCLUDE_GLOB='*keep*'", "can't match a full path"),
-        ("EXCLUDE_GLOB=$$HOME/code/*", "can't match a full path"), ("EXCLUDE_GLOB=*[[:digit:]]*", "has [: in it"),
+        ("EXCLUDE_GLOB=$$HOME/code/*", "can't match a full path"), ("EXCLUDE_GLOB=*[[:digit:]]*", "has [: in it"), ("EXCLUDE_GLOB=~/../bob/*", "contains '..'"),
     ]
     provide { std.sys.MemFs } {
         folders(["code"])?

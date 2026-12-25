@@ -61,7 +61,9 @@ pub fn Scope.excludes(s: Scope, path: str) -> bool {
 
 /// Reads the scope file: the one that the user's `setting` names, or the usual one if that is empty. Only the
 /// usual one may be missing.
-pub fn open(home: str, setting: str) -> Scope needs { std.sys.Fs } {
+pub fn open(written_home: str, setting: str) -> Scope needs { std.sys.Fs } {
+    // HOME can end with a slash.
+    let home = std.path.normalize(written_home)
     let file = if setting.is_empty() { "$home/$FILE" } else { setting.clone() }
     let s = Scope {}
     let text = try { std.sys.Fs.read_text(file)? } catch {
@@ -92,9 +94,9 @@ pub fn open(home: str, setting: str) -> Scope needs { std.sys.Fs } {
                 .Err(why) => why.clone(),
             }
         } else if line.starts_with(EXCLUDE) {
-            match glob(tilde(line[EXCLUDE.len()..].clone(), home)) {
-                .Ok(g) => {
-                    s.globs.push(g.clone())
+            match patterns(tilde(line[EXCLUDE.len()..].clone(), home)) {
+                .Ok(all) => {
+                    for text in all { s.globs.push(Glob { exact: pieces(text), lower: pieces(std.text.ascii_lower_str(text)) }) }
                     continue
                 },
                 .Err(why) => why.clone(),
@@ -179,14 +181,39 @@ priv struct Glob {
     lower: Vec<Piece>
 }
 
-/// Reads an `EXCLUDE_GLOB` pattern, or says what is wrong with it.
-priv fn glob(text: str) -> Result<Glob, str> {
+/// The patterns that an `EXCLUDE_GLOB` line stands for, or what is wrong with it. Beside its own there can be one
+/// for a folder that it reaches into, and those for where links in front of its first wildcard lead.
+priv fn patterns(text: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     // Such a pattern would keep nothing, and the user would not know.
     if !(["/", "*", "?", "[", "\\"].any { c => text.starts_with(c) }) { return .Err("can't match a full path: start it with /, ~/ or *") }
     for class in ["[:", "[.", "[="] {
         if text.contains(class) { return .Err("has $class in it, which mdoctor doesn't understand") }
     }
-    .Ok(Glob { exact: pieces(text), lower: pieces(std.text.ascii_lower_str(text)) })
+    if (text.split("/").any { d => d == ".." }) { return .Err("contains '..'") }
+    // A path never has a slash at its end, nor two in a row.
+    let plain = std.path.normalize(text)
+    let v: Vec<str> = [plain.clone()]
+    // `node_modules` goes as a whole or not at all, so what keeps something in it keeps all of it.
+    let inside = std.text.ascii_lower_str(plain).find("node_modules/") ?? plain.len()
+    if inside < plain.len() { v.push(plain[0..inside + "node_modules".len()].clone()) }
+    for p in v.clone() {
+        if resolved(p) is .Some(real) { v.push(real) }
+    }
+    .Ok(v)
+}
+
+/// `pattern` with the links in the folders before its first wildcard resolved, if there are any.
+priv fn resolved(pattern: str) -> Option<str> needs { std.sys.Fs } {
+    let end = pattern.len()
+    for c in ["*", "?", "[", "\\"] { end = std.num.min(end, pattern.find(c) ?? end) }
+    if end < pattern.len() { end = std.text.rfind(pattern[0..end], "/") ?? 0 }
+    if end == 0 { return .None }
+    let folder = pattern[0..end].clone()
+    let real = std.sys.Fs.resolve(folder) ?? folder.clone()
+    if real == folder { return .None }
+    // The name of a folder can have a character that means something in a pattern.
+    for c in ["\\", "*", "?", "["] { real = real.replace(c, "\\$c") }
+    .Some("$real${pattern[end..]}")
 }
 
 priv fn scalars(s: str) -> Vec<u32> {

@@ -121,7 +121,7 @@ EXCLUDE_GLOB=*important*/node_modules*
 ```
 
 - **`INCLUDE_PATH` replaces the usual folders.** Give each folder a line of its own. It must be in your home folder. One that is missing, is elsewhere or is a link is not searched, and the preview gives the reason.
-- **`EXCLUDE_GLOB` is compared with the full path,** such as `/home/ada/work/app/node_modules`. `*` stands for any text, also with a `/`, `?` for one character, and `[a-z]` for one of these. A pattern that matches a folder keeps everything in it, and upper and lower case are the same. The original compares only the path of `node_modules` itself, and its case. The preview shows what is kept with "kept by your scope file".
+- **`EXCLUDE_GLOB` is compared with the full path,** such as `/home/ada/work/app/node_modules`. `*` stands for any text, also with a `/`, `?` for one character, and `[a-z]` for one of these. A pattern that matches a folder keeps everything in it, and upper and lower case are the same. A pattern for something in `node_modules` keeps the whole folder, so `*node_modules/.cache*` keeps all of them. Links in front of the first `*`, `?` or `[` are followed. The original does none of this: it compares only the path of `node_modules` itself. The preview shows what is kept with "kept by your scope file".
 - **Start a path with `/` or `~/`,** and a pattern with one of these or with `*`. Don't use quotes or `$HOME`.
 - **Lines that start with `#` are comments.** Behind a path or a pattern, a comment becomes part of it.
 - **A file that mdoctor can't read or understand stops every cleanup,** with status 1 and the line that is wrong. The same goes if `MDOCTOR_CLEANUP_SCOPE_FILE` names a file that doesn't exist. Without the usual file, the usual folders are searched.

@@ -51,7 +51,7 @@ Run it yourself only if the user clearly asks you to, after they saw the preview
 - The commands of `apt` and `pacman` use `sudo` and fail when it needs a password. Then the user has to run `sudo -v` and the cleanup in their own terminal. Never ask for the password.
 - `apt` and `pacman` only list the packages that nothing needs. Show the user the list and the command, and don't run it: they may use one of them, and it can even hold `sudo`.
 - Never remove a line from the whitelist or an `EXCLUDE_GLOB` line from the scope file, unless the user asks for it.
-- Use `--days` only when the user names the number, and only with `-m`. It replaces the age limit of every module, also that of iOS backups.
+- Use `--days` only when the user names the number, and only with `-m`. It replaces the age limit of every module, also that of iOS backups. The 30 days for `node_modules` it can only make longer: `DAYS_OLD_NODE_MODULES` sets that limit.
 
 Afterwards, report the counts, every failure, and any deleted path that wasn't in the preview. The log `~/.mdoctor-blood/cleanup.jsonl` names them, with the outcome `deleted`, or `cleaned` when a tool cleaned its own cache, or Docker, Homebrew, Xcode or a command with `sudo` removed something, unless mdoctor said that it could not write it or the run was interrupted. For Homebrew and `pacman` it has only the name of the command: the paths and packages are in the list that the run showed before it deleted anything. If something is missing, follow [the recovery steps](https://github.com/luongnv89/mdoctor-blood/blob/main/docs/safety.md#if-something-you-need-was-deleted).
 
