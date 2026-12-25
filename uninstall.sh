@@ -4,6 +4,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/luongnv89/mdoctor-blood/main/uninstall.sh | sh
 
 set -eu
+# In other language settings, a range such as a-z in the patterns below can hold accented letters.
+LC_ALL=C
 
 # Text that only this program contains. install.sh looks for the same.
 MARK=/.mdoctor-blood/history.jsonl
