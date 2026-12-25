@@ -1,0 +1,278 @@
+/// Finds what Homebrew would remove, and names the two commands with which it does that. Homebrew says
+/// itself what that is, in a dry run. A forced cleanup starts the commands, under the rules of
+/// `mdoctor.tools`.
+///
+/// An answer that is missing, late or odd means that the command it is about is not offered, with the
+/// reason.
+namespace mdoctor.homebrew
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// Old versions of packages, old downloads and logs, broken links and empty folders.
+    Cleanup
+    /// Packages that came only for others, and that nothing needs any more.
+    Autoremove
+}
+
+/// The words of the command. Homebrew doesn't update itself first, sends no usage data, and leaves the
+/// packages that nothing needs to the command that names them.
+pub fn Kind.words(k: Kind) -> Vec<str> {
+    mdoctor.text.words(match k {
+        .Cleanup => "env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_AUTOREMOVE=1 brew cleanup -s",
+        .Autoremove => "env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 brew autoremove",
+    })
+}
+
+/// What the preview and the log call it.
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .Cleanup => "Homebrew cleanup",
+        .Autoremove => "Homebrew packages that nothing needs",
+    }
+}
+
+/// What the question is about, for a reason.
+priv fn Kind.subject(k: Kind) -> str {
+    match k {
+        .Cleanup => "what it would clean up",
+        .Autoremove => "the packages that nothing needs",
+    }
+}
+
+/// A command that a cleanup may offer.
+pub struct Offer {
+    pub command: mdoctor.tools.Command
+    /// How much it frees, in kibibytes. `.None` when Homebrew gave no size.
+    pub kb: Option<u64>
+    /// The size of what it lists, where Homebrew gave one, by `Item.part`.
+    pub sizes: Map<str, u64>
+}
+
+/// Why a command is not offered.
+pub struct Gap {
+    pub kind: Kind
+    pub why: str
+}
+
+/// What Homebrew said.
+pub struct Found {
+    pub installed: bool = false
+    /// The folder of its downloads, or empty when it gave none that can be used.
+    pub cache: str = ""
+    /// In the order they run. The cleanup is first: an old version that is left would keep a package
+    /// installed, and after `brew autoremove` it would remove more than was shown.
+    pub offers: Vec<Offer> = []
+    pub gaps: Vec<Gap> = []
+}
+
+/// Asks Homebrew, if it is installed. Where its cache is matters to every cleanup, because no module may
+/// delete there. The rest is only for `dev_caches`.
+pub fn look(dev_caches: bool, g: mdoctor.safety.Guard) -> Found needs { std.sys.Env, std.sys.Fs, mdoctor.probe.Batch } {
+    if std.sys.which("brew", .BinaryOnly) is .None { return Found {} }
+    let f = Found { installed: true }
+    let cache = folder("--cache", "its cache folder")
+    if cache is .Ok(dir) { f.cache = dir.clone() }
+    if !dev_caches { return f }
+    if g.allows_item() is .Some(r) {
+        for k in [Kind.Cleanup, .Autoremove] { f.gaps.push(Gap { kind: k, why: r.why_nothing() }) }
+        return f
+    }
+    let all = folders()
+    for k in [Kind.Cleanup, .Autoremove] {
+        match offer(k, all.clone(), cache.clone()) {
+            .Err(why) => f.gaps.push(Gap { kind: k, why: why.clone() }),
+            .Ok(.Some(o)) => f.offers.push(o.clone()),
+            .Ok(.None) => (),
+        }
+    }
+    f
+}
+
+/// How long Homebrew may take to name a folder, and for a dry run, which looks at every package.
+priv const ANSWER_SECS: u64 = 10
+priv const DRY_RUN_SECS: u64 = 60
+
+priv fn dry_run(k: Kind) -> mdoctor.probe.Probe {
+    let argv: Vec<str> = ["env", "HOMEBREW_NO_COLOR=1"]
+    for w in k.words()[1..] { argv.push(w.clone()) }
+    argv.push("--dry-run")
+    mdoctor.probe.Probe { argv, secs: DRY_RUN_SECS, cwd: "/" }
+}
+
+/// What a command of Homebrew that failed said about it. Warnings can stand before the error.
+pub fn complaint(p: mdoctor.probe.Probe, r: mdoctor.probe.Reply) -> str {
+    let errors = [l.trim() for l in r.err.lines() if l.starts_with("Error:")]
+    if errors.is_empty() { mdoctor.probe.complaint(p, r) } else { errors[0].clone() }
+}
+
+/// What Homebrew says to `p` right now, or why there is nothing to use. `what` is what it is about.
+priv fn answer(p: mdoctor.probe.Probe, what: str) -> Result<str, str> needs { mdoctor.probe.Batch } {
+    let a = mdoctor.probe.Answers.new()
+    mdoctor.probe.Batch.ask([p.clone()], mut a)
+    let r = a.get(p.key())
+    if r.ok() { return .Ok(r.out.clone()) }
+    .Err(if !r.started { "'brew' could not be started" } else if r.timed_out { "Homebrew did not answer about $what within ${p.secs} seconds" } else { "Homebrew gave an error about $what: ${mdoctor.view.plain(complaint(p, r))}" })
+}
+
+priv fn odd(what: str) -> str { "Homebrew's answer about $what can't be understood" }
+
+/// The folder that `brew` names for `option`.
+priv fn folder(option: str, what: str) -> Result<str, str> needs { mdoctor.probe.Batch } {
+    let dir = answer(mdoctor.probe.Probe { argv: ["brew", option.clone()], secs: ANSWER_SECS, cwd: "/" }, what)?.trim()
+    if mdoctor.safety.check_text(dir) is .Some(_) { .Err(odd(what)) } else { .Ok(std.path.normalize(dir)) }
+}
+
+/// Where Homebrew keeps the packages and itself. Its commands can remove something anywhere in these.
+priv fn folders() -> Result<Vec<str>, str> needs { mdoctor.probe.Batch } {
+    let v: Vec<str> = []
+    for option in ["--prefix", "--cellar", "--repository"] { v.push(folder(option, "its folders")?) }
+    .Ok(v)
+}
+
+/// What a dry run lists.
+priv struct Listed {
+    /// Each thing in words, without its size, sorted.
+    holds: Vec<str> = []
+    /// The full paths among them.
+    paths: Vec<str> = []
+    /// The size of each thing that has one.
+    sizes: Map<str, u64>
+    /// All of it together.
+    kb: Option<u64> = .None
+}
+
+priv fn Listed.add(mut l: Listed, path: str, remark: str) {
+    l.holds.push("$path$remark")
+    l.paths.push(path.clone())
+}
+
+/// What `k` would remove right now, or why that can't be told.
+priv fn listed(k: Kind) -> Result<Listed, str> needs { mdoctor.probe.Batch } {
+    let out = answer(dry_run(k), k.subject())?
+    let l = match k {
+        .Cleanup => old_files(out)?,
+        .Autoremove => packages(out)?,
+    }
+    l.holds.sort()
+    .Ok(l)
+}
+
+/// `text` without `before` and `after` around it, or `.None` when it has not both.
+priv fn between(text: str, before: str, after: str) -> Option<str> {
+    if text.len() < before.len() + after.len() || !text.starts_with(before) || !text.ends_with(after) { return .None }
+    .Some(text[before.len()..text.len() - after.len()].clone())
+}
+
+/// Where git says that it would remove something, below Homebrew's own folder. The libraries of an old
+/// Ruby are the only files that Homebrew leaves to it.
+priv const BY_GIT: str = "Would remove Library/Homebrew/vendor/"
+
+/// What `brew cleanup` lists. One line that isn't known spoils it all: it can be about something that
+/// must not go.
+priv fn old_files(out: str) -> Result<Listed, str> {
+    let l = Listed { sizes: Map.new() }
+    let sum: u64 = 0
+    let total: Option<u64> = .None
+    for line in out.lines() {
+        if line.trim().is_empty() { continue }
+        if between(line, "==> Would autoremove ", ":") is .Some(_) { return .Err("your settings make it also remove packages that nothing needs") }
+        if between(line, "==> This operation would free approximately ", " of disk space.") is .Some(size) {
+            total = mdoctor.checks.docker_kb(size)
+            if total is .None { return .Err(unknown(line)) }
+            continue
+        }
+        if line.starts_with(BY_GIT) {
+            l.holds.push(line["Would remove ".len()..].clone())
+            continue
+        }
+        let .Some((path, remark, size)) = old_file(line) else { return .Err(unknown(line)) }
+        if mdoctor.safety.check_text(path) is .Some(_) { return .Err(unknown(line)) }
+        l.add(path, remark)
+        if size is .Some(kb) {
+            l.sizes.insert("$path$remark", kb)
+            sum += kb
+        }
+    }
+    // Homebrew leaves the total out when it is nothing.
+    l.kb = .Some(total ?? sum)
+    .Ok(l)
+}
+
+priv fn unknown(line: str) -> str { "${odd(Kind.Cleanup.subject())}: '${mdoctor.view.plain(line)}'" }
+
+/// The path in a line of `brew cleanup`, what there is to say about it, and its size.
+priv fn old_file(line: str) -> Option<(str, str, Option<u64>)> {
+    if between(line, "Would remove (broken link): ", "") is .Some(path) { return .Some((path, " (broken link)", .None)) }
+    if between(line, "Would remove (empty directory): ", "") is .Some(path) { return .Some((path, " (empty folder)", .None)) }
+    if between(line, "Would prune ", "") is .Some(rest) {
+        let .Ok(p) = try std.text.split_once(rest, " from: ") else { return .None }
+        let n = p.before.replace(" files", " file")
+        let .Some(count) = between(n, "", " file") else { return .None }
+        if mdoctor.text.uint(count) is .None { return .None }
+        return .Some((p.after.clone(), " ($count file(s) in it)", .None))
+    }
+    // The size is last, and a path can hold brackets too.
+    let .Some(rest) = between(line, "Would remove: ", ")") else { return .None }
+    let .Ok(at) = try std.text.rfind(rest, " (") else { return .None }
+    let inside = rest[at + 2..].clone()
+    let size = if (try std.text.split_once(inside, " files, ")).ok() is .Some(p) { p.after.clone() } else { inside }
+    if size.contains(" ") { return .None }
+    let .Some(kb) = mdoctor.checks.docker_kb(size) else { return .None }
+    .Some((rest[0..at].clone(), "", .Some(kb)))
+}
+
+/// The names that `brew autoremove` lists, below a line that counts them.
+priv fn packages(out: str) -> Result<Listed, str> {
+    let l = Listed { sizes: Map.new() }
+    let lines = [x.clone() for x in out.lines() if !x.trim().is_empty()]
+    if lines.is_empty() { return .Ok(l) }
+    let first = mdoctor.text.words(between(lines[0], "==> Would autoremove ", ":") ?? "")
+    if first.len() != 3 || first[1] != "unneeded" || mdoctor.text.uint(first[0]) != .Some(lines.len() - 1) { return .Err(odd(Kind.Autoremove.subject())) }
+    for name in lines[1..] {
+        if !package(name) { return .Err(odd(Kind.Autoremove.subject())) }
+        l.holds.push(name.clone())
+    }
+    .Ok(l)
+}
+
+/// Whether `s` can be the name of a package, such as `wget` or `user/tap/wget`.
+priv fn package(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || i > 0 && "-_./@+".contains(s[i..i + 1])) { return false }
+    }
+    true
+}
+
+/// The command for `k`, or none when there is nothing to remove. `all` are the folders of Homebrew, and
+/// `cache` is that of its downloads.
+priv fn offer(k: Kind, move all: Result<Vec<str>, str>, move cache: Result<str, str>) -> Result<Option<Offer>, str> needs { mdoctor.probe.Batch } {
+    // A package folder can have another name than the package in the answer, so the whole folders count.
+    let paths = (move all)?
+    if k == .Cleanup { paths.push((move cache)?) }
+    let l = listed(k)?
+    if l.holds.is_empty() { return .Ok(.None) }
+    for p in l.paths { paths.push(p.clone()) }
+    let item = mdoctor.tools.Item { kind: .Homebrew(k), id: "", label: k.label(), holds: l.holds.clone(), paths }
+    let sizes: Map<str, u64> = Map.new()
+    l.sizes.for_each { held, kb => sizes.insert(item.part(held), kb) }
+    .Ok(.Some(Offer { command: mdoctor.tools.Command { module: "dev_caches", argv: k.words(), what: "", folders: [], filled: [], item: .Some(item) }, kb: l.kb, sizes }))
+}
+
+/// Why the command for `k` must not run although it was offered with the list `holds`, asked right before
+/// it does.
+pub fn why_kept(k: Kind, holds: Vec<str>) -> Option<str> needs { mdoctor.probe.Batch } {
+    match listed(k) {
+        .Err(why) => .Some(why.clone()),
+        .Ok(l) => if l.holds == holds { .None } else { .Some(mdoctor.clean.CHANGED.clone()) },
+    }
+}
+
+/// How many of the `had` kibibytes of `holds` are free after the command for `k` ended well. `.None` when
+/// all of it is still there. When Homebrew doesn't say what is left, or gives no size, that is 0.
+pub fn freed(k: Kind, holds: Vec<str>, had: u64) -> Option<u64> needs { mdoctor.probe.Batch } {
+    let .Ok(l) = listed(k) else { return .Some(0) }
+    if (holds.all { h => l.holds.contains(h) }) { return .None }
+    let left = l.kb ?? had
+    .Some(if had > left { had - left } else { 0 })
+}

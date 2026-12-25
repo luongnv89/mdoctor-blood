@@ -16,7 +16,7 @@ Remove private details from [reports](README.md#report) and [cleanup logs](READM
 
 ## What is a vulnerability
 
-- **Deleting too much.** `mdoctor clean` deletes something without `--force`, or something that [the safety guide](docs/safety.md#what-is-never-deleted) says is left alone. `Guard` in [`src/safety.blood`](src/safety.blood) has to prevent this, also for the [commands of other tools](docs/safety.md#caches-that-their-own-tool-cleans) that `clean --force` runs: each may only delete in the folder, or the thing in Docker, that the preview shows.
+- **Deleting too much.** `mdoctor clean` deletes something without `--force`, or something that [the safety guide](docs/safety.md#what-is-never-deleted) says is left alone. `Guard` in [`src/safety.blood`](src/safety.blood) has to prevent this, also for the [commands of other tools](docs/safety.md#caches-that-their-own-tool-cleans) that `clean --force` runs: each may only delete in the folder, or the thing in Docker, that the preview shows. Homebrew chooses itself what it removes, but its commands may only run under [these rules](docs/safety.md#homebrew).
 - **Touching other files.** A benchmark or an update removes or overwrites a file that mdoctor didn't make, other than the program it updates.
 - **Installing or removing the wrong program.** `install.sh` or `mdoctor update` installs a file whose SHA-256 checksum isn't the one in the release. Or `install.sh` or `uninstall.sh` replaces or removes a file that isn't mdoctor-blood.
 - **Trusting text from outside.** A file name, a setting or the output of another program makes mdoctor run a command, changes a command that `mdoctor fix` or `mdoctor diagnose` prints for you to copy, or controls your terminal.

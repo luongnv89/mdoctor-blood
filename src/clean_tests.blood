@@ -11,7 +11,7 @@ priv fn ctx(os: mdoctor.host.Os, running: Vec<str>) -> Context {
     for t in tools {
         if !t.programs.is_empty() { programs.insert(t.name.clone(), t.programs[0].clone()) }
     }
-    Context { host, running: .Some(running.clone()), has_brew: true, tools, programs, dev_caches: true, reclaim: true, docker: mdoctor.docker.Found {}, now_ns: NOW, days: .None }
+    Context { host, running: .Some(running.clone()), homebrew: mdoctor.homebrew.Found { installed: true }, tools, programs, dev_caches: true, reclaim: true, docker: mdoctor.docker.Found {}, now_ns: NOW, days: .None }
 }
 
 priv fn put(path: str, age_days: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -458,6 +458,50 @@ test "a folder that is left to a tool never goes without a line" {
             let q = Plan.new()
             plan("trash", c, mut q)
             assert q.targets.is_empty() && left(q) == lines
+        }
+    }
+}
+
+test "no module deletes the cache of Homebrew, wherever it is, and says so once" {
+    let left_to_dev = "left to 'mdoctor clean -m dev_caches'"
+    let own = "only Homebrew may clean it"
+    // The folder that Homebrew names, the module, and its line without and with `dev_caches` in the plan.
+    for (cache, module, line, with_dev) in [
+        (".cache/Homebrew", "caches", ".cache/Homebrew: $left_to_dev", ".cache/Homebrew: $own"),
+        (".cache/brew", "caches", ".cache/brew: $left_to_dev", ".cache/brew: $own"),
+        (".cache/deep/brew", "caches", ".cache/deep: only Homebrew may clean its cache in ~/.cache/deep/brew", ".cache/deep: only Homebrew may clean its cache in ~/.cache/deep/brew"),
+        ("linked/brew", "caches", ".cache/brew: only Homebrew may clean its cache in ~/linked/brew", ".cache/brew: only Homebrew may clean its cache in ~/linked/brew"),
+        (".npm/brew", "dev_caches", "", ".npm/brew: $own"),
+        (".npm", "dev_caches", "", ".npm: $own"),
+        (".local/share/Trash/files/brew", "trash", ".local/share/Trash/files/brew: $left_to_dev", ".local/share/Trash/files/brew: $own"),
+    ] {
+        for dev_caches in [true, false] {
+            if module == "dev_caches" && !dev_caches { continue }
+            provide { std.sys.MemFs } {
+                for f in ["$cache/a--1.0", ".cache/app/a", ".npm/_logs/a", ".local/share/Trash/files/old"] { if f.starts_with("linked") { put("$HOME/.cache/brew/a", 0)? } else { put("$HOME/$f", 0)? } }
+                std.sys.Fs.symlink("$HOME/.cache", "$HOME/linked")?
+                let c = ctx(.Debian, ["COMM", "init"])
+                c.dev_caches = dev_caches
+                c.homebrew.cache = "$HOME/$cache"
+                let p = Plan.new()
+                plan(module, c, mut p)
+                assert !(paths(p).any { t => mdoctor.safety.covers("$HOME/$cache", t) || mdoctor.safety.covers(t, "$HOME/$cache") || t == "$HOME/.cache/brew" })
+                assert paths(p).is_empty() == (cache == ".npm") && left(p) == ["$HOME/${if dev_caches { with_dev } else { line }}"]
+            }
+        }
+    }
+}
+
+test "the usual folder of Homebrew stays also when it is not the one in use, or Homebrew doesn't say" {
+    for (installed, cache, lines) in [(true, "", 1u64), (true, "/data/brew", 1), (false, "", 0)] {
+        provide { std.sys.MemFs } {
+            for f in [".cache/Homebrew/a", ".cache/app/a"] { put("$HOME/$f", 0)? }
+            let c = ctx(.Debian, ["COMM", "init"])
+            c.homebrew = mdoctor.homebrew.Found { installed, cache: cache.clone() }
+            let p = Plan.new()
+            plan("caches", c, mut p)
+            // Without Homebrew it is a folder like any other.
+            assert paths(p).contains("$HOME/.cache/Homebrew") != installed && paths(p).contains("$HOME/.cache/app") && p.skipped.len() == lines
         }
     }
 }

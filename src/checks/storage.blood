@@ -517,11 +517,12 @@ priv fn docker(mut s: mdoctor.report.Section, mut all: Scan, r: mdoctor.probe.Re
     }
 }
 
-/// The kibibytes in a size that Docker wrote: `7.484GB (76%)`. Its units are powers of 1000.
+/// The kibibytes in a size that Docker wrote: `7.484GB (76%)`. Its units are powers of 1000. Those of
+/// Homebrew are too, which writes `KB`.
 pub fn docker_kb(size: str) -> Option<u64> {
     let first = mdoctor.text.words(size)
     if first.is_empty() { return .None }
-    for u in [("TB", 1_000_000_000_000u64), ("GB", 1_000_000_000), ("MB", 1_000_000), ("kB", 1000), ("B", 1)] {
+    for u in [("TB", 1_000_000_000_000u64), ("GB", 1_000_000_000), ("MB", 1_000_000), ("kB", 1000), ("KB", 1000), ("B", 1)] {
         if first[0].ends_with(u.0) {
             let .Some(n) = mdoctor.text.centi(first[0][0..first[0].len() - u.0.len()]) else { return .None }
             return .Some(n * (u.1 / 100) / 1024)

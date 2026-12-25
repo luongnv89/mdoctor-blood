@@ -17,7 +17,7 @@ This page is about this program, not about the original mdoctor, which cleans mo
 | `trash` | Everything in `~/.Trash` | Everything in `~/.local/share/Trash/files` and `info` | None |
 | `caches` | Everything in `~/Library/Caches`, with [exceptions](#what-is-never-deleted) | Everything in `~/.cache`, with the same exceptions | None |
 | `browser` | Caches of Chrome, Safari and Firefox | Caches of Chrome, Chromium and Firefox | None |
-| `dev_caches` | Package caches, and unused images and build cache of [Docker](#docker), see below | The same | None |
+| `dev_caches` | Package caches, unused images and build cache of [Docker](#docker), and what [Homebrew](#homebrew) has no use for, see below | The same | None |
 | `reclaim` | Stopped containers and unused images of [Docker](#docker) | The same | None |
 | `logs` | Files in `~/Library/Logs`, except in `DiagnosticReports` | Files in `~/.local/share/mdoctor`, the logs of the original mdoctor | 7 days |
 | `crash_reports` | `.crash`, `.ips` and `.diag` files in `~/Library/Logs/DiagnosticReports` | The same kinds of files in `~/.local/share/apport` | 30 days |
@@ -32,7 +32,7 @@ With an age limit, an item is deleted when its last change was more days ago. Wi
 
 ### Caches that their own tool cleans
 
-`dev_caches` runs these commands, and those for [Docker](#docker). The preview shows each one in full, with its folder and size:
+`dev_caches` runs these commands, and those for [Docker](#docker) and [Homebrew](#homebrew). The preview shows each one in full, with its folder and size:
 
 | Tool | Command | What it deletes |
 |---|---|---|
@@ -103,6 +103,24 @@ The preview shows each thing with its size and its command, also without `--verb
 
 **Your whitelist doesn't protect anything in Docker**, because it holds paths. To keep all of it, set `MDOCTOR_DOCKER_SAFE_PRUNE=false`, which wins over the other variable. To keep one container, start it. To keep one image, keep a running container of it, or clean only the modules you want with `-m`.
 
+### Homebrew
+
+If `brew` is on your `PATH`, `dev_caches` runs these two commands last, in this order. In front of each, it adds `env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1`, so that Homebrew neither updates its package data nor sends usage data. For the first one it also adds `HOMEBREW_NO_AUTOREMOVE=1`.
+
+| Command | What goes |
+|---|---|
+| `brew cleanup -s` | Old versions of installed packages. Downloads that are older than 120 days by default, or belong to a package or version that isn't installed. Logs older than 30 days. In its cache, whatever the age: what package managers such as Go, pip and npm saved there while packages were built, and saved data about single packages or for other systems. In Homebrew's own folders, also broken links, empty folders, unused compiled Python files, leftovers of builds, and an old Ruby of Homebrew |
+| `brew autoremove` | Packages that came only because another one needed them, and that none needs any more |
+
+- **Homebrew chooses, and the preview shows its answer.** mdoctor asks both commands with `--dry-run`, and shows everything they list, with the sizes that Homebrew gives. It gives none for packages, so their size is `unknown` and not in the total.
+- **Homebrew doesn't list everything.** `brew cleanup` also removes downloads in its cache that nothing refers to, lock files, `.DS_Store` files in its folders, small databases in its cache, and empty folders there. It also removes links and folders that break or become empty only through the cleanup. The preview reminds you of the first three. If the list is empty, mdoctor doesn't run the command, so these files stay too.
+- **A changed list stops the command.** mdoctor asks again after you confirm, and once more right before each command. If the list differs by then, that command isn't run. Another size alone doesn't matter. A very short time remains between the last answer and the run, and Homebrew decides again when it runs.
+- **Your whitelist protects Homebrew as a whole.** One entry for its prefix, its Cellar or its repository, for a folder above them or for anything in them, stops both commands. You see these folders with `brew --prefix`, `brew --cellar` and `brew --repository`. For `brew cleanup`, its cache and every path in the list count too. On a Mac with an Intel processor the prefix is `/usr/local`, so any entry in there stops both, also one that has nothing to do with Homebrew.
+- **To keep one package,** name it in `HOMEBREW_NO_CLEANUP_FORMULAE`, which both commands of Homebrew follow. If you use a package yourself that came for another one, `brew tab --installed-on-request NAME` tells Homebrew so, and `brew autoremove` keeps it.
+- **When in doubt, nothing goes.** If an answer fails, takes too long or has a line that mdoctor doesn't know, the preview gives the reason, and the rest of the cleanup goes on. The same goes if your Homebrew settings make `brew cleanup` remove packages too.
+- **The preview can make Homebrew download something.** If it has no package data or no matching Ruby yet, it gets them first, also for a dry run. No setting prevents that.
+- **No module deletes Homebrew's cache itself** as long as Homebrew is installed, also if you moved it with `HOMEBREW_CACHE`. mdoctor asks `brew --cache` where it is. If that gives no answer, only the folder called `Homebrew` among your caches is left alone.
+
 ### What comes back and what doesn't
 
 | | What | Comes back |
@@ -112,6 +130,7 @@ The preview shows each thing with its size and its command, also without `--verb
 | **Gone for good** | Files that a program or you keep in a cache folder although they are no cache | Only from a backup |
 | **Gone for good** | Files that were written in a stopped container, and Docker volumes | Only from a backup |
 | **Gone for good** | Docker images that you built, also if they are the base of one in use | When you build them again, if you still have what they were made from |
+| **Gone for good** | Old versions of Homebrew packages | Homebrew usually installs only the current version |
 | **Slow** | Large downloads, such as AI models in `~/.cache/huggingface` and Docker images, and package caches | When they are downloaded again. Until then you can't work offline |
 | **Easy** | Other caches, `DerivedData` and Docker's build cache | When the program needs them |
 
@@ -125,14 +144,14 @@ A path is deleted only if it passes every check in [`src/safety.blood`](../src/s
 - otherwise what a symbolic link leads to. A link directly in one of the folders stays too. One deeper inside goes with its folder, but is never followed
 - what your [whitelist](#protect-a-path) protects
 
-What Docker keeps is in no folder that these checks know. It has [its own rules](#docker).
+What Docker keeps is in no folder that these checks know. It has [its own rules](#docker). So has [Homebrew](#homebrew), whose commands also delete in its own folders outside your home directory.
 
 If your home directory is itself in a system folder, such as `/root` or `/var/home/ada`, nothing is deleted at all.
 
 Some modules leave more alone:
 
 - `caches` and `browser` skip the cache of a program that is running, if they recognize it by its name. If mdoctor can't list the running programs, it skips all of them. The other modules don't look at running programs, so `dev_caches` can empty the cache of a package manager that is working.
-- `caches` skips Homebrew's folder when Homebrew is installed. `brew cleanup` is for that.
+- No module deletes the cache of [Homebrew](#homebrew) when Homebrew is installed. `caches` also skips a folder called `Homebrew` that isn't the cache in use.
 - `crash_reports` only lists core dumps, and everything in `/var/crash` and `/var/lib/systemd/coredump`.
 
 mdoctor never uses `sudo`, also not for the command of a tool.
@@ -206,7 +225,8 @@ mdoctor can't restore anything. What you can do is find out what is gone, and ge
    Each line has the time, the module and the path. The README describes [the format](../README.md#cleanup-log). When you read it, keep in mind:
 
    - A deleted folder is one line. The files that were in it are not named.
-   - `cleaned` means that a tool removed files in that folder, or that thing in Docker, with the `command` in the line.
+   - `cleaned` means that a tool removed files in that folder, or that thing in Docker, or that Homebrew's command ended well, with the `command` in the line.
+   - The log doesn't name what Homebrew removed. The list that the run showed before its question does.
    - `failed` can mean that a part of a folder is gone.
    - Older lines are in `cleanup.jsonl.1`. Lines older than those are lost, because each file holds at most 1 MiB.
    - The log can have gaps. mdoctor said so during the cleanup if it could not write it. If the cleanup was interrupted, for example with Ctrl-C, a part of the item it was working on can be gone without a line. Compare the log with your saved preview.
@@ -218,6 +238,7 @@ mdoctor can't restore anything. What you can do is find out what is gone, and ge
    | `caches`, `browser` | Start the program again. It makes or downloads its cache again. For anything else, use a backup |
    | `dev_caches` | Install or build your project again. For your own Maven packages, run `mvn install` in their projects |
    | `reclaim`, and Docker in `dev_caches` | Pull or build the image again, and start a new container from it. The log has the name of each. For files in a container or volume, use a backup |
+   | Homebrew in `dev_caches` | Run `brew install NAME` for a package. It installs the current version |
    | `xcode` | `DerivedData` comes back with the next build, an archive only from a backup |
    | `trash`, `ios_backups`, `logs`, `crash_reports` | Use a backup |
 
@@ -238,3 +259,4 @@ If mdoctor deleted something that this page says is left alone, please [report i
 - A running program is recognized by its name. One that keeps its cache under another name isn't noticed.
 - You can get back less space than the sizes say, for example when files are shared by hard links. The size of a Docker image includes the layers that it shares with others, so the total for images is the most you can get back.
 - Removing things from Docker is tested only with a made-up Docker. With a real one, only the preview has been run.
+- The same goes for Homebrew, whose preview has been run only on Linux.

@@ -12,7 +12,8 @@
 /// 6. The run is `Mode.Force`. In `Mode.DryRun` nothing is ever removed.
 ///
 /// `Guard.allows` judges the folders that the command of another tool deletes in, and
-/// `Guard.allows_item` whether one may remove anything else. Neither deletes.
+/// `Guard.allows_item` whether one may remove anything else. `Guard.whitelisted` only asks the whitelist.
+/// None of them deletes.
 namespace mdoctor.safety
 
 /// Folders under the home directory whose contents may be deleted. The folders themselves never are.
@@ -100,6 +101,9 @@ pub fn Refusal.why(r: Refusal) -> str {
         .BadWhitelist => "the whitelist could not be read",
     }
 }
+
+/// Why no tool is even asked what it could remove, after a refusal by `Guard.allows_item`.
+pub fn Refusal.why_nothing(r: Refusal) -> str { "nothing is deleted for this home directory: ${r.why()}" }
 
 /// What the user can look at after a refusal.
 pub fn Refusal.next_step(r: Refusal) -> str {
@@ -320,6 +324,24 @@ pub fn Guard.allows_item(g: Guard) -> Option<Refusal> {
     let any = "${g.home}/item"
     if unusable(g, any) is .Some(r) { return .Some(r) }
     protected(g.home, any)
+}
+
+/// Whether the whitelist protects `path`, something inside it or a folder above it, also through links.
+/// It says nothing else about the path, which can be anywhere. When it can't tell, the answer is yes.
+pub fn Guard.whitelisted(g: Guard, path: str) -> bool needs { std.sys.Fs } {
+    if unusable(g, path) is .Some(_) { return true }
+    if g.whitelist.is_empty() { return false }
+    let plain = std.path.normalize(path)
+    if plain == "/" || listed(g, plain) { return true }
+    try {
+        // A link counts as itself and as what it leads to.
+        let place = real_place(plain)?
+        listed(g, place) || listed(g, std.sys.Fs.resolve(place)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        std.sys.IoError { .. } => true,
+        std.NotFound => true,
+    }
 }
 
 /// Whether `path` may be deleted: `.Ok` is the resolved path, `.Err` the outcome to report.

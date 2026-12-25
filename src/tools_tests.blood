@@ -140,7 +140,7 @@ test "a command can be copied into a shell" {
 }
 
 /// A command for something with a name instead of folders.
-priv fn removing(line: str) -> Command { Command { item: .Some(Item { kind: .Container, id: "ab", label: "Docker container web (ab)" }), ..typed(line) } }
+priv fn removing(line: str) -> Command { Command { item: .Some(Item { kind: .Docker(.Container), id: "ab", label: "Docker container web (ab)" }), ..typed(line) } }
 
 test "only the exact command that empties the build cache may have --force" {
     let prune = "env BUILDX_BUILDER=default docker --host unix:///run/docker.sock builder prune --all --force"
@@ -159,8 +159,41 @@ test "an image is removed only with the option that keeps those it is built on" 
         ("image rm --no-prune ab", true), ("image rm --no-prune a:1 a:2", true), ("image rm ab", false), ("image rm ab cd", false), ("image rm --no-prune", false), ("image rm ab --no-prune", false),
         ("image rm --no-prune=false ab", false), ("image rm --no-prune --force ab", false),
     ] {
-        let x = Command { item: .Some(Item { kind: .Image, id: "ab", label: "Docker image a:1 (ab)" }), ..typed("$host $words") }
+        let x = Command { item: .Some(Item { kind: .Docker(.Image), id: "ab", label: "Docker image a:1 (ab)" }), ..typed("$host $words") }
         assert x.refused() is .None == fine
+    }
+}
+
+/// The command for `kind` of Homebrew, which must leave `paths` alone when the whitelist does.
+priv fn brewing(kind: mdoctor.homebrew.Kind, line: str, paths: Vec<str>) -> Command { Command { item: .Some(Item { kind: .Homebrew(kind), id: "", label: kind.label(), holds: ["a"], paths: paths.clone() }), ..typed(line) } }
+
+test "Homebrew gets only the words that mdoctor has for the item" {
+    let cleanup = "env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_AUTOREMOVE=1 brew cleanup -s"
+    let autoremove = "env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 brew autoremove"
+    assert brewing(.Cleanup, cleanup, []).refused() is .None && brewing(.Autoremove, autoremove, []).refused() is .None
+    for line in [
+        "brew cleanup -s", "$cleanup --prune=all", "$cleanup wget", cleanup.replace(" -s", ""), cleanup.replace("HOMEBREW_NO_AUTOREMOVE=1 ", ""), "$autoremove --force", "brew uninstall wget", "/opt/homebrew/bin/brew cleanup -s",
+        "env A=1 /opt/homebrew/bin/brew autoremove", "uv cache clean",
+    ] { for kind in [mdoctor.homebrew.Kind.Cleanup, .Autoremove] { assert brewing(kind, line, []).refused() is .Some(_) } }
+    // The words of the other kind, and without an item of Homebrew.
+    assert brewing(.Cleanup, autoremove, []).refused() is .Some(_) && brewing(.Autoremove, cleanup, []).refused() is .Some(_)
+    for line in [cleanup.clone(), autoremove.clone(), "brew cleanup", "/x/brew cleanup"] { assert typed(line).refused() is .Some(why) && why.contains("for Homebrew") && removing(line).refused() is .Some(_) }
+    // A folder or a volume may have that name.
+    assert typed("env UV_CACHE_DIR=/home/ada/.cache/brew uv cache clean").refused() is .None && removing("docker --host unix:///run/docker.sock volume rm brew").refused() is .None
+}
+
+test "one whitelisted path stops a command of Homebrew" {
+    provide { std.sys.MemFs } {
+        for d in [HOME.clone(), "/opt/homebrew/Cellar/python@3.12/3.12.1"] { std.sys.Fs.make_dir_all(d)? }
+        let paths: Vec<str> = ["/opt/homebrew", "/data/brew"]
+        let x = brewing(.Cleanup, std.text.join(mdoctor.homebrew.Kind.Cleanup.words(), " "), paths)
+        for (line, blocks) in [("", ""), ("/opt/other", ""), ("/opt/homebrew/Cellar/python@3.12", "/opt/homebrew"), ("/data", "/data/brew"), ("/data/brew/downloads/mine", "/data/brew")] {
+            std.sys.write_text("$HOME/list", "$line\n")?
+            match x.blocked(mdoctor.safety.Guard.open(HOME, "$HOME/list")) {
+                .None => { assert blocks == "" },
+                .Some(b) => { assert b.folder == blocks && b.why == "protected by your whitelist" && !b.gone },
+            }
+        }
     }
 }
 

@@ -1,0 +1,165 @@
+namespace mdoctor.homebrew
+
+priv const HOME: str = "/home/ada"
+
+/// The questions as they are written on a command line, word for word.
+priv const Q_CLEANUP: str = "env HOMEBREW_NO_COLOR=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_AUTOREMOVE=1 brew cleanup -s --dry-run"
+priv const Q_AUTOREMOVE: str = "env HOMEBREW_NO_COLOR=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 brew autoremove --dry-run"
+priv const FOLDERS: str = "brew --prefix\nbrew --cellar\nbrew --repository\n"
+
+/// Gives the answers in `known`, and writes each question to `/asked`.
+priv layer Canned(move known: mdoctor.probe.Answers): mdoctor.probe.Batch needs { std.sys.Fs } {
+    fn ask(probes: Vec<mdoctor.probe.Probe>, mut into: mdoctor.probe.Answers) {
+        for p in probes {
+            std.sys.write_text("/asked", "${std.sys.Fs.read_text("/asked") ?? ""}${p.key()}\n") ?? ()
+            into.put(p.key(), known.get(p.key()))
+        }
+    }
+}
+
+/// A Homebrew with something for both commands.
+priv fn answers() -> mdoctor.probe.Answers {
+    let a = mdoctor.probe.Answers.new()
+    a.say("brew --cache", "/home/ada/.cache/Homebrew\n")
+    a.say("brew --prefix", "/opt/homebrew\n")
+    a.say("brew --cellar", "/opt/homebrew/Cellar\n")
+    a.say("brew --repository", "/opt/homebrew\n")
+    a.say(Q_CLEANUP, "Would remove: /home/ada/.cache/Homebrew/wget--1.0 (2.5MB)\n==> This operation would free approximately 2.5MB of disk space.\n")
+    a.say(Q_AUTOREMOVE, "==> Would autoremove 1 unneeded formula:\nwget\n")
+    a
+}
+
+/// An environment with only this `PATH`. The program is in `/tools`.
+priv fn with_path(path: str) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.apply(std.sys.EnvMap.empty(), std.sys.EnvPatch.set(std.sys.EnvPatch.new(), "PATH", path)?) }
+
+/// What `look` finds for the home directory `home`, and what it asked.
+priv fn looked(dev_caches: bool, home: str) -> (Found, str) needs { std.sys.Env, std.sys.Fs, mdoctor.probe.Batch } fails { std.sys.IoError } {
+    for d in ["/tools", home.clone()] { std.sys.Fs.make_dir_all(d)? }
+    std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/tools/brew"), .Truncate, 0o755)?)?
+    let f = look(dev_caches, mdoctor.safety.Guard.open(home, "/none"))
+    (f, std.sys.Fs.read_text("/asked") ?? "")
+}
+
+/// The commands in `f` with their size, and the reasons for those that are missing.
+priv fn told(f: Found) -> Vec<str> {
+    let v = ["${o.command.place()}: ${if o.kb is .Some(kb) { "$kb" } else { "?" }}" for o in f.offers]
+    for g in f.gaps { v.push("${g.kind.label()} — ${g.why}") }
+    v
+}
+
+test "both commands are offered with what a dry run lists" {
+    let (f, asked) = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers()) } { looked(true, HOME)? }
+    assert asked == "brew --cache\n$FOLDERS$Q_CLEANUP\n$Q_AUTOREMOVE\n"
+    assert f.installed && f.cache == "/home/ada/.cache/Homebrew" && told(f) == ["Homebrew cleanup: 2441", "Homebrew packages that nothing needs: ?"]
+    let x = f.offers[0].command.clone()
+    let y = f.offers[1].command.clone()
+    assert x.line() == "env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_AUTOREMOVE=1 brew cleanup -s" && y.line() == "env HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 brew autoremove"
+    for c in [x.clone(), y.clone()] { assert c.refused() is .None && c.module == "dev_caches" && c.probe().cwd == "/" }
+    // The whitelist judges the whole folders of Homebrew for both, and the cache and the list for the first.
+    let .Some(i) = x.item else { assert false }
+    assert i.holds == ["/home/ada/.cache/Homebrew/wget--1.0"] && i.paths == ["/opt/homebrew", "/opt/homebrew/Cellar", "/opt/homebrew", "/home/ada/.cache/Homebrew", "/home/ada/.cache/Homebrew/wget--1.0"]
+    assert f.offers[0].sizes.lookup(i.part("/home/ada/.cache/Homebrew/wget--1.0")) == .Some(2441)
+    let .Some(j) = y.item else { assert false }
+    assert j.holds == ["wget"] && j.paths == ["/opt/homebrew", "/opt/homebrew/Cellar", "/opt/homebrew"]
+}
+
+test "Homebrew is asked only what the cleanup is about, and nothing when it isn't there" {
+    let (none, silent) = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/other")?), Canned(answers()) } { looked(true, HOME)? }
+    assert !none.installed && none.cache == "" && told(none).is_empty() && silent == ""
+    let (other, asked) = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers()) } { looked(false, HOME)? }
+    assert other.installed && other.cache == "/home/ada/.cache/Homebrew" && told(other).is_empty() && asked == "brew --cache\n"
+    // Nothing may be deleted for this home directory.
+    let (root, few) = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers()) } { looked(true, "/root")? }
+    assert few == "brew --cache\n" && told(root) == ["${k.label()} — nothing is deleted for this home directory: a protected folder" for k in [Kind.Cleanup, .Autoremove]]
+}
+
+test "without something to remove there is no command and no reason" {
+    let a = answers()
+    a.say(Q_CLEANUP, "")
+    a.say(Q_AUTOREMOVE, "\n")
+    assert told((provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a) } { looked(true, HOME)? }).0).is_empty()
+}
+
+test "an answer that is missing, late or odd leaves out what it is about, with the reason" {
+    let odd_folders = "Homebrew's answer about its folders can't be understood"
+    let failed = mdoctor.probe.Reply { started: true, code: 1, out: "Would remove: /a (1KB)\n", err: "Warning: old\n\nError: \x1b[31mno data\nmore\n" }
+    let late = mdoctor.probe.Reply { started: true, timed_out: true }
+    let cleaned = "Homebrew cleanup: 2441"
+    let unneeded = "Homebrew packages that nothing needs: ?"
+    let no_cleanup = "Homebrew cleanup — "
+    let no_autoremove = "Homebrew packages that nothing needs — "
+    for (key, r, want) in [
+        (Q_CLEANUP, failed.clone(), [unneeded.clone(), "${no_cleanup}Homebrew gave an error about what it would clean up: Error: ?[31mno data"]),
+        (Q_CLEANUP, late.clone(), [unneeded.clone(), "${no_cleanup}Homebrew did not answer about what it would clean up within 60 seconds"]),
+        (Q_CLEANUP, mdoctor.probe.Reply {}, [unneeded.clone(), "${no_cleanup}'brew' could not be started"]),
+        (Q_AUTOREMOVE, failed.clone(), [cleaned.clone(), "${no_autoremove}Homebrew gave an error about the packages that nothing needs: Error: ?[31mno data"]),
+        (Q_AUTOREMOVE, late.clone(), [cleaned.clone(), "${no_autoremove}Homebrew did not answer about the packages that nothing needs within 60 seconds"]),
+        ("brew --cache", late.clone(), [unneeded.clone(), "${no_cleanup}Homebrew did not answer about its cache folder within 10 seconds"]),
+        ("brew --cache", mdoctor.probe.Reply { started: true, code: 0, out: "\n" }, [unneeded.clone(), "${no_cleanup}Homebrew's answer about its cache folder can't be understood"]),
+        ("brew --prefix", mdoctor.probe.Reply { started: true, code: 0, out: "brew" }, ["$no_cleanup$odd_folders", "$no_autoremove$odd_folders"]),
+        ("brew --cellar", mdoctor.probe.Reply { started: true, code: 0, out: "/a\n/b\n" }, ["$no_cleanup$odd_folders", "$no_autoremove$odd_folders"]),
+        ("brew --repository", mdoctor.probe.Reply { started: true, code: 0, out: "/a/../b\n" }, ["$no_cleanup$odd_folders", "$no_autoremove$odd_folders"]),
+    ] {
+        let a = answers()
+        a.put(key, r.clone())
+        let (f, _) = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a) } { looked(true, HOME)? }
+        assert told(f) == want && f.cache.is_empty() == (key == "brew --cache")
+    }
+}
+
+test "each form of a line of brew cleanup is understood" {
+    let .Ok(l) = old_files("Would remove: /c/é (1) b--2.0 (1,234 files, 1.2GB)\nWould remove: /c/a (512B)\nWould remove: /c/z (488.3KB)\nWould prune 1 file from: /c/npm_cache\nWould prune 12 files from: /c/pnpm_cache\n\nWould remove (broken link): /p/bin/x\nWould remove (empty directory): /p/lib/y z\nWould remove Library/Homebrew/vendor/bundle/ruby/3.3.0/a\n==> This operation would free approximately 1.3GB of disk space.\n") else { assert false }
+    assert l.holds == ["/c/é (1) b--2.0", "/c/a", "/c/z", "/c/npm_cache (1 file(s) in it)", "/c/pnpm_cache (12 file(s) in it)", "/p/bin/x (broken link)", "/p/lib/y z (empty folder)", "Library/Homebrew/vendor/bundle/ruby/3.3.0/a"]
+    assert l.paths == ["/c/é (1) b--2.0", "/c/a", "/c/z", "/c/npm_cache", "/c/pnpm_cache", "/p/bin/x", "/p/lib/y z"]
+    assert l.kb == .Some(1_269_531) && l.sizes.len() == 3 && l.sizes.lookup("/c/é (1) b--2.0") == .Some(1_171_875) && l.sizes.lookup("/c/z") == .Some(476)
+    // Without a total there is nothing to free, or a Homebrew that doesn't give one.
+    assert old_files("Would remove (broken link): /p/bin/x\n") is .Ok(m) && m.kb == .Some(0)
+    assert old_files("Would remove: /c/a (512KB)\nWould remove: /c/b (512KB)\n") is .Ok(m) && m.kb == .Some(1000)
+}
+
+test "one unknown line of brew cleanup spoils the answer" {
+    for line in [
+        "Would remove: /c/a", "Would remove: /c/a (big)", "Would remove: /c/a (1 file, 1KB)", "Would remove: /c/a (2KB) now", "Would remove: a (1KB)", "Would remove: /c/../a (1KB)", "Would remove:  (1KB)", "Would remove (new thing): /c/a",
+        "Would remove (broken link): bin/x", "Would remove /c/a", "Would remove Library/a", "Would prune files from: /c/a", "Would prune x files from: /c/a", "Would prune 2 links from: /c/a", "Would prune 2 files: /c/a", "Would delete: /c/a (1KB)",
+        "==> This operation would free approximately much of disk space.", "==> This operation would free 1KB", "Removing: /c/a... (1KB)", "Would remove: /c/\x1b[2Ja (1KB)", "Would skip repository Library/Homebrew/vendor/x",
+    ] {
+        assert old_files("Would remove: /c/b (1KB)\n$line\n") is .Err(why) && why == "Homebrew's answer about what it would clean up can't be understood: '${line.replace("\x1b", "?")}'"
+    }
+    for n in ["1 unneeded formula", "2 unneeded formulae"] { assert old_files("==> Would autoremove $n:\nwget\n") is .Err(why) && why == "your settings make it also remove packages that nothing needs" }
+}
+
+test "brew autoremove must list as many names as it counts" {
+    assert packages("==> Would autoremove 3 unneeded formulae:\nada/tap/x_y\nlibc++@1.2\nwget\n") is .Ok(l) && l.holds == ["ada/tap/x_y", "libc++@1.2", "wget"] && l.kb is .None && l.paths.is_empty()
+    for out in [
+        "wget\n", "==> Would autoremove 2 unneeded formulae:\nwget\n", "==> Would autoremove 1 unneeded formula:\nwget\ncurl\n", "==> Would autoremove 1 unneeded formula:\n", "==> Would autoremove 1 unneeded formula\nwget\n",
+        "==> Would autoremove 1 other formula:\nwget\n", "==> Would autoremove 1 unneeded formula:\n--force\n", "==> Would autoremove 1 unneeded formula:\nwget now\n", "==> Autoremoving 1 unneeded formula:\nwget\n",
+    ] { assert packages(out) is .Err(why) && why == "Homebrew's answer about the packages that nothing needs can't be understood" }
+}
+
+test "a list that isn't the same any more keeps the command from running" {
+    let same: Vec<str> = ["/home/ada/.cache/Homebrew/wget--1.0"]
+    provide { std.sys.MemFs, Canned(answers()) } {
+        assert why_kept(.Cleanup, same) is .None && why_kept(.Autoremove, ["wget"]) is .None
+        for holds in ["wget curl", "curl"] { assert why_kept(.Autoremove, mdoctor.text.words(holds)) == .Some("changed since the preview") }
+    }
+    let a = answers()
+    a.say(Q_AUTOREMOVE, "")
+    a.say_timeout(Q_CLEANUP)
+    provide { std.sys.MemFs, Canned(a) } {
+        assert why_kept(.Autoremove, ["wget"]) == .Some("changed since the preview") && why_kept(.Cleanup, same) is .Some(why) && why.contains("within 60 seconds")
+    }
+}
+
+test "what is left after a command tells what it freed" {
+    let old: Vec<str> = ["/home/ada/.cache/Homebrew/wget--1.0"]
+    let more: Vec<str> = ["/home/ada/.cache/Homebrew/curl--1.0", old[0].clone()]
+    provide { std.sys.MemFs, Canned(answers()) } {
+        // All of it, a part of it, and more than there was before.
+        assert freed(.Cleanup, old, 2441) is .None && freed(.Cleanup, more, 5000) == .Some(2559) && freed(.Cleanup, more, 100) == .Some(0)
+        assert freed(.Autoremove, ["wget"], 0) is .None && freed(.Autoremove, ["curl"], 0) == .Some(0)
+    }
+    let a = answers()
+    a.say(Q_CLEANUP, "")
+    a.say_code(Q_AUTOREMOVE, 1, "")
+    provide { std.sys.MemFs, Canned(a) } { assert freed(.Cleanup, old, 2441) == .Some(2441) && freed(.Autoremove, ["wget"], 0) == .Some(0) }
+}

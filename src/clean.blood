@@ -35,9 +35,10 @@ pub struct Plan {
     pub skipped: Vec<Skipped>
     /// The files that are only listed. Those with the same heading follow each other.
     pub notes: Vec<Note>
-    /// The size of each item of `commands` in kibibytes, by its label, if Docker gave one.
+    /// The size of each item of `commands` in kibibytes, by its label, and of what it lists, by
+    /// `Item.part`. Only those that the tool gave.
     pub sizes: Map<str, u64>
-    /// Why kinds of items are not among the commands.
+    /// Why kinds of items of Docker are not among the commands.
     pub gaps: Vec<mdoctor.docker.Gap>
     /// Why there is no Docker here. Then nothing of it is left alone either.
     pub absent: Option<str>
@@ -53,7 +54,7 @@ pub struct Context {
     pub host: mdoctor.host.Host
     /// Names of the running programs. `.None` when they could not be listed.
     pub running: Option<Vec<str>>
-    pub has_brew: bool
+    pub homebrew: mdoctor.homebrew.Found
     /// The tools that own a cache here, and the program of each that is installed.
     pub tools: Vec<mdoctor.tools.Tool>
     pub programs: Map<str, str>
@@ -127,7 +128,7 @@ priv fn dev_dirs(h: mdoctor.host.Host) -> Vec<str> {
     v
 }
 
-/// Where Homebrew keeps its downloads, in the folder of the caches.
+/// Where Homebrew keeps its downloads, in the folder of the caches, if no setting moves it.
 priv const BREW_CACHE: str = "Homebrew"
 
 /// A folder whose contents a module deletes.
@@ -179,7 +180,7 @@ pub fn cleaner(path: str, h: mdoctor.host.Host) -> Option<Cleaner> needs { std.s
             if runs { cleaned.push(Place { dir: d.clone() }) }
         }
     }
-    // `caches` leaves it to 'brew cleanup'.
+    // `caches` leaves it to Homebrew, which decides what goes there.
     for p in places("caches", h) {
         if "$path/".starts_with("${p.dir}/$BREW_CACHE/") { return .None }
     }
@@ -271,6 +272,8 @@ pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
             if module == "dev_caches" {
                 tool_caches(module, c, mut p)
                 docker_items(module, c, mut p)
+                // Last, because Homebrew may have installed the tools above.
+                homebrew_items(c, mut p)
             }
         },
         "caches" => for d in places(module, c.host) { caches(d.dir, c, mut p) },
@@ -331,6 +334,16 @@ priv fn docker_items(module: str, c: Context, mut p: Plan) {
     }
 }
 
+/// Plans the commands of Homebrew, or leaves what they are about alone with the reason.
+priv fn homebrew_items(c: Context, mut p: Plan) {
+    for o in c.homebrew.offers {
+        if o.kb is .Some(kb) { p.sizes.insert(o.command.place(), kb) }
+        o.sizes.for_each { part, kb => p.sizes.insert(part.clone(), kb) }
+        p.commands.push(o.command.clone())
+    }
+    for g in c.homebrew.gaps { p.leave(g.kind.label(), g.why) }
+}
+
 /// A folder that a tool owns.
 priv struct Owned {
     tool: str
@@ -338,6 +351,8 @@ priv struct Owned {
     /// The folder with its links resolved.
     real: str
     parts: Vec<mdoctor.tools.Part>
+    /// In a plan with `dev_caches`, `tool_caches` has a line or a command for this very folder.
+    planned: bool = true
 }
 
 priv fn owned_folders(c: Context) -> Vec<Owned> needs { std.sys.Fs } {
@@ -345,8 +360,13 @@ priv fn owned_folders(c: Context) -> Vec<Owned> needs { std.sys.Fs } {
     for t in c.tools {
         for d in t.folders { v.push(Owned { tool: t.name.clone(), dir: d.clone(), real: std.sys.Fs.resolve(d) ?? d.clone(), parts: t.parts.clone() }) }
     }
+    let brew = c.homebrew.cache.clone()
+    if !brew.is_empty() { v.push(Owned { tool: "Homebrew", dir: brew, real: std.sys.Fs.resolve(brew) ?? brew.clone(), parts: [], planned: false }) }
     v
 }
+
+/// Why the folder `o` itself is left alone.
+priv fn Owned.left(o: Owned, dev_caches: bool) -> str { if dev_caches { "only ${o.tool} may clean it" } else { LEFT_TO_DEV.clone() } }
 
 /// Why something that holds the folder `o`, or is in it, is left alone.
 priv fn Owned.why(o: Owned, home: str) -> str { "only ${o.tool} may clean its cache in ${mdoctor.text.tilde(o.dir, home)}" }
@@ -388,8 +408,8 @@ priv fn leave_to_tools(c: Context, first: u64, mut p: Plan) needs { std.sys.Fs }
         }
         // One line for the folder, not one for each entry. `tool_caches` gives it when the tool has
         // something to remove there.
-        if !told.insert(o.dir.clone()) || c.dev_caches && mdoctor.tools.removable([o.dir.clone()], o.parts, 1) > 0 { continue }
-        p.leave(o.dir, if c.dev_caches { "only ${o.tool} may clean it" } else { LEFT_TO_DEV })
+        if !told.insert(o.dir.clone()) || o.planned && c.dev_caches && mdoctor.tools.removable([o.dir.clone()], o.parts, 1) > 0 { continue }
+        p.leave(o.dir, o.left(c.dev_caches))
     }
     p.targets = keep
 }
@@ -411,13 +431,14 @@ priv fn caches(dir: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
     let tools = owned_folders(c)
     for e in entries(dir, mut p) {
         let path = "$dir/${e.name}"
-        if e.name == BREW_CACHE && c.has_brew {
-            p.leave(path, "left to 'brew cleanup'")
-            continue
-        }
         if owned(tools, path) is .Some((o, _)) {
             // In a plan with `dev_caches` the folder itself has its line there.
-            if o.dir != path { p.leave(path, o.why(c.host.home)) } else if !c.dev_caches { p.leave(path, LEFT_TO_DEV) }
+            if o.dir != path { p.leave(path, o.why(c.host.home)) } else if !c.dev_caches || !o.planned { p.leave(path, o.left(c.dev_caches)) }
+            continue
+        }
+        if e.name == BREW_CACHE && c.homebrew.installed {
+            // Homebrew's cache is somewhere else, or it didn't say where.
+            p.leave(path, "only Homebrew may clean it")
             continue
         }
         if cache_owner(c, e.name, path) is .Some(app) {
@@ -549,14 +570,15 @@ pub fn dropped(a: Vec<Target>, b: Plan) -> Vec<Skipped> {
 /// The commands of `a` that `b` holds too, unchanged.
 pub fn commands_in_both(a: Vec<mdoctor.tools.Command>, b: Vec<mdoctor.tools.Command>) -> Vec<mdoctor.tools.Command> { [x.clone() for x in a if b.contains(x)] }
 
-/// The commands of `a` that `commands_in_both` drops, like `dropped`. The reason for an item is the one
-/// that `b` has for its kind.
+/// The commands of `a` that `commands_in_both` drops, like `dropped`. The reason for an item of Docker is
+/// the one that `b` has for its kind.
 pub fn dropped_commands(a: Vec<mdoctor.tools.Command>, b: Plan) -> Vec<Skipped> {
     let left = [x.clone() for x in a if !b.commands.contains(x)]
-    let v = dropped([Target { module: x.module.clone(), path: x.place() } for x in left if x.item is .None], b)
+    let v = dropped([Target { module: x.module.clone(), path: x.place() } for x in left if x.item is .None || x.item is .Some(item) && item.kind is .Homebrew(_)], b)
     for x in left {
         let .Some(item) = x.item else { continue }
-        let gap = b.gaps.find { g => g.kinds.contains(item.kind) }
+        let .Docker(kind) = item.kind else { continue }
+        let gap = b.gaps.find { g => g.kinds.contains(kind) }
         v.push(Skipped { module: x.module.clone(), path: x.place(), why: if gap is .Some(g) { g.why.clone() } else { CHANGED.clone() } })
     }
     v

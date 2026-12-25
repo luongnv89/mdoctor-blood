@@ -459,11 +459,11 @@ test "storage says nothing about Docker when it is missing or not running" {
     }
 }
 
-test "the sizes that Docker writes are in powers of 1000" {
+test "the sizes that Docker and Homebrew write are in powers of 1000" {
     assert docker_kb("1.024GB (76%)") == .Some(996_093)
     assert docker_kb("1TB") == .Some(976_562_500)
     assert docker_kb("512MB (1%)") == .Some(500_000)
-    assert docker_kb("1024kB") == .Some(1000)
+    assert docker_kb("1024kB") == .Some(1000) && docker_kb("1024KB") == .Some(1000) && docker_kb("51.2KB") == .Some(50)
     assert docker_kb("0B (0%)") == .Some(0)
     for bad in ["", "?", "GB", "many"] { assert docker_kb(bad) is .None }
 }

@@ -124,6 +124,18 @@ priv fn shown(f: Found, module: str, reclaim: bool) -> Vec<str> { ["${if x.1 is 
 /// The reasons in `f`, with the number of kinds that each is about.
 priv fn reasons(f: Found) -> Vec<str> { ["${g.kinds.len()} ${g.why}" for g in f.gaps] }
 
+/// The command `line` for something of this kind.
+priv fn of(kind: mdoctor.tools.Kind, line: str) -> mdoctor.tools.Command { command("m", mdoctor.text.words(line), mdoctor.tools.Item { kind, id: "", label: "x" }) }
+
+test "only a command of Docker is looked at for a thing that is gone" {
+    let gone = mdoctor.probe.Reply { started: true, code: 1, err: "Error response from daemon: get ab: no such volume" }
+    assert already_gone(of(.Docker(.Volume), "$PREFIX volume rm ab"), gone)
+    // The commands of Homebrew can have fewer words than one of Docker has before the name.
+    for line in ["env A=1 brew autoremove", "$PREFIX volume rm ab"] {
+        for kind in [mdoctor.homebrew.Kind.Cleanup, .Autoremove] { assert !already_gone(of(.Homebrew(kind), line), gone) }
+    }
+}
+
 test "a reason names the part of Docker that it is about" {
     let cases: Vec<(Vec<Kind>, str)> = [
         ([.Container, .Image, .BuildCache, .Volume], "Docker"), ([.Container, .Image], "Docker containers and images"), ([.Image], "Docker images"),
@@ -144,7 +156,7 @@ test "only what no running container uses is offered, each by its ID" {
         "6835 Docker image without a name (555555555555): $PREFIX image rm --no-prune ${image("5")}",
     ]
     // An image that a stopped container uses needs to wait for it.
-    let after = [std.text.join((x.0.item ?? mdoctor.tools.Item { kind: .Volume, id: "", label: "" }).after, " ") for x in f.commands("reclaim", true)]
+    let after = [std.text.join((x.0.item ?? mdoctor.tools.Item { kind: .Docker(.Volume), id: "", label: "" }).after, " ") for x in f.commands("reclaim", true)]
     assert after == ["", "", "${box("b")} ${box("c")}", "", ""]
     for x in f.commands("reclaim", true) { assert x.0.refused() is .None && x.0.module == "reclaim" }
 }

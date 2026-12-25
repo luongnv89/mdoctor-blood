@@ -189,7 +189,7 @@ A value of the first four that can't be understood stops `clean` with status 2, 
 | Status | Meaning |
 |---|---|
 | 0 | Done. Also a preview, a cancelled menu, a "no" to the question whether to delete, and `check`, `diagnose` or `benchmark` whatever they find, also when a benchmark test failed or was skipped |
-| 1 | Something failed: a file could not be read or deleted, a tool could not clean its cache, Docker could not remove something, the whitelist can't be used, a benchmark could not remove its test files, or an update failed. Also `clean --force` when nobody answered the question or there was no terminal to ask it |
+| 1 | Something failed: a file could not be read or deleted, a tool could not clean its cache, Docker or Homebrew could not remove something, the whitelist can't be used, a benchmark could not remove its test files, or an update failed. Also `clean --force` when nobody answered the question or there was no terminal to ask it |
 | 2 | Wrong command line, unknown command or module, wrong answer to the menu, or a variable that `clean` can't understand. Nothing was done |
 | 129, 130, 131, 143 | A HUP, INT (Ctrl-C), QUIT or TERM signal stopped `benchmark` or `update`, or `clean --force` while a tool cleaned its cache |
 
@@ -230,6 +230,8 @@ A command of a tool follows the same rules, in [`src/tools.blood`](src/tools.blo
 
 Docker's containers, images, build cache and volumes are in no folder of yours, so other checks take the place of the whitelist. mdoctor offers only what no running container uses, which can include the base of an image in use. It names each thing in a command of its own, keeps Docker from removing more than that, and never forces it. It talks only to a Docker on this machine. [What goes and what stays](docs/safety.md#docker).
 
+Homebrew's commands can't be held to one folder either. The preview shows what Homebrew itself says that it would remove. mdoctor runs a command only if that list is still the same right before, and if your whitelist protects nothing in Homebrew's folders. Homebrew also removes a few kinds of files that it doesn't list. [What goes and how to keep it](docs/safety.md#homebrew).
+
 The [safety guide](docs/safety.md#caches-that-their-own-tool-cleans) lists the commands, and why npm, pnpm, conda and others have none here.
 
 On Linux, crash reports and core dumps in `/var/crash` and `/var/lib/systemd/coredump` are list-only: `clean` shows the ones older than 30 days with their size and never deletes them, also with `--force`. Core dumps in `~/.local/share/apport` are only listed too; old crash reports there are deleted. A folder that can't be read is reported, and `sudo` is not used.
@@ -247,6 +249,7 @@ Deleted items don't go to the Trash and can't be restored. Most caches are made 
 - old logs and crash reports, and whatever is in the Trash
 - your own packages that `mvn install` put in `~/.m2/repository`
 - stopped Docker containers with the files that were written in them, images that you built yourself, and Docker volumes if you allowed them
+- old versions of Homebrew packages
 
 The [safety and recovery guide](docs/safety.md) says what each module deletes, how to protect a path, and what to do when something you need is gone.
 
@@ -259,7 +262,7 @@ A forced run adds one JSON object per line to `~/.mdoctor-blood/cleanup.jsonl`, 
 {"timestamp":"2026-01-02T03:04:06Z","module":"dev_caches","path":"/home/ada/.cache/pip","outcome":"cleaned","reason":"","command":"env PIP_CACHE_DIR=/home/ada/.cache/pip pip3 cache purge"}
 ```
 
-`outcome` is `deleted`, `cleaned`, `failed` or `skipped`. For the last two, `reason` says why. `cleaned` means that the tool's own `command` removed files in the folder, which can still be there, or removed something from Docker. A command has one line for each folder it cleans, and counts as one item. For something in Docker, `path` is its name, such as `Docker container web (0123456789ab)`. Skipped is what mdoctor left alone, such as the cache of a running app, and what changed after the preview.
+`outcome` is `deleted`, `cleaned`, `failed` or `skipped`. For the last two, `reason` says why. `cleaned` means that the tool's own `command` removed files in the folder, which can still be there, or that Docker or Homebrew removed something. A command has one line for each folder it cleans, and counts as one item. For something in Docker, `path` is its name, such as `Docker container web (0123456789ab)`. For Homebrew it is `Homebrew cleanup` or `Homebrew packages that nothing needs`. Skipped is what mdoctor left alone, such as the cache of a running app, and what changed after the preview.
 
 - A file holds at most 1 MiB. Then it becomes `cleanup.jsonl.1`, which replaces the one before, so there are never more than two.
 - The paths are private, so only you can read the files.
@@ -282,7 +285,8 @@ Other differences:
 
 - **Caches are cleaned by their own tool where that is safe.** The original deletes the folders of pip, uv and others itself. This version runs [the command of the tool](docs/safety.md#caches-that-their-own-tool-cleans), and leaves the caches of pnpm and conda alone.
 - **Docker is cleaned one thing at a time.** With `MDOCTOR_ALLOW_DOCKER_PRUNE=true` the original runs `docker system prune`, which can also delete what no preview showed. This version removes each unused volume by its name, and leaves a Docker on another machine alone.
-- **Some cleanups are left out.** Git worktrees, simulators, Homebrew, system packages, old `node_modules` and build output.
+- **Homebrew's list comes first.** The preview shows what `brew cleanup -s` and `brew autoremove` would remove, and a list that changes after it stops the command.
+- **Some cleanups are left out.** Git worktrees, simulators, system packages, old `node_modules` and build output.
 - **Exit status 2 for a wrong command line.** The original mostly uses 1.
 - **An answer from a pipe doesn't count.** `echo y | mdoctor clean --force` is refused with status 1. Use `--yes` or `MDOCTOR_ASSUME_YES=true`.
 - **An unclear `MDOCTOR_ASSUME_YES` stops the run.** The original warns and asks.

@@ -436,7 +436,7 @@ priv fn plan_now(chosen: Vec<mdoctor.registry.Module>, a: Args, h: mdoctor.host.
     let c = mdoctor.clean.Context {
         host: h.clone()
         running: mdoctor.clean.running_from(answers.get(mdoctor.clean.ps_command(h)))
-        has_brew: std.sys.which("brew", .BinaryOnly) is .Some(_)
+        homebrew: mdoctor.homebrew.look(dev_caches, guard)
         programs: mdoctor.tools.installed(tools)
         tools: [t.clone() for t in tools]
         dev_caches
@@ -543,6 +543,7 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
     say(mdoctor.view.skipped(p, plan.skipped, h.home))?
     if plan.absent is .Some(why) { say(mdoctor.view.aside(p, "$why, so none of its data is cleaned."))? }
     say(mdoctor.view.base_images(p, commands))?
+    say(mdoctor.view.unlisted(p, commands))?
     let total: u64 = 0
     for t in targets { total += sizes.lookup(t.path) ?? 0 }
     for x in commands { total += mdoctor.clean.command_size(x, sizes) }
@@ -583,7 +584,7 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
         }
         let r = run_command(guard, x, sizes, h, p, mut log)?
         freed += r.freed
-        if r.gone && x.item is .Some(item) && item.kind == .Container { let _ = gone.insert(item.id.clone()) }
+        if r.gone && x.item is .Some(item) && item.kind == .Docker(.Container) { let _ = gone.insert(item.id.clone()) }
         if r.signal is .Some(s) {
             say(mdoctor.view.results(p, log.counts))?
             std.sys.Stdio.eprintln("mdoctor: interrupted. Nothing more was deleted.")
@@ -605,12 +606,15 @@ priv fn measure(targets: Vec<mdoctor.clean.Target>, commands: Vec<mdoctor.tools.
     mdoctor.clean.sizes(all, measured)
 }
 
-/// Why the item of `x` must stay although Docker might remove it: a container that uses it is not
-/// among those that are `gone`, or `mdoctor.docker.why_kept` finds a reason right now.
+/// Why the item of `x` must stay although its tool might remove it: a container that uses it is not
+/// among those that are `gone`, or its tool gives another answer right now than for the preview.
 priv fn why_kept(x: mdoctor.tools.Command, gone: Set<str>) -> Option<str> needs { mdoctor.probe.Batch } {
     let .Some(item) = x.item else { return .None }
     if (item.after.any { id => !gone.contains(id) }) { return .Some("a container that uses it was not removed") }
-    mdoctor.docker.why_kept(x)
+    match item.kind {
+        .Docker(_) => mdoctor.docker.why_kept(x),
+        .Homebrew(kind) => mdoctor.homebrew.why_kept(kind, item.holds),
+    }
 }
 
 /// How the run of a command ended.
@@ -625,9 +629,13 @@ priv struct Ended {
 }
 
 /// What a command that ended well freed of its item, in kibibytes. `.None` when it removed nothing.
-priv fn freed_item(x: mdoctor.tools.Command, kind: mdoctor.docker.Kind, sizes: Map<str, u64>) -> Option<u64> needs { mdoctor.probe.Batch } {
+priv fn freed_item(x: mdoctor.tools.Command, item: mdoctor.tools.Item, sizes: Map<str, u64>) -> Option<u64> needs { mdoctor.probe.Batch } {
     let had = mdoctor.clean.command_size(x, sizes)
-    if kind == .Image && x.item is .Some(item) {
+    let kind = match item.kind {
+        .Homebrew(k) => return mdoctor.homebrew.freed(k, item.holds, had),
+        .Docker(k) => k,
+    }
+    if kind == .Image {
         return match mdoctor.docker.image_left(x, item.id) {
             .Some(true) => .None,
             .Some(false) => .Some(had),
@@ -654,7 +662,7 @@ priv fn run_command(guard: mdoctor.safety.Guard, x: mdoctor.tools.Command, sizes
         log.add_command(timestamp(), x.module, x.places(), x.line(), .Skipped, "already gone")
         return Ended { gone: true, freed: 0, signal }
     }
-    let freed: Option<u64> = if x.item is .Some(item) && reply is .Some(r) && r.ok() { freed_item(x, item.kind, sizes) } else { .None }
+    let freed: Option<u64> = if x.item is .Some(item) && reply is .Some(r) && r.ok() { freed_item(x, item, sizes) } else { .None }
     // An item is there as a whole or not at all.
     let (before, after): (u64, u64) = if x.item is .Some(_) { (1, if freed is .Some(_) { 0 } else { 1 }) } else { (files, mdoctor.tools.removable(x.folders, x.parts, ALL_FILES)) }
     let problem = if reply is .Some(r) { x.problem(r, before, after) } else { Option<str>.Some("the command was interrupted") }
