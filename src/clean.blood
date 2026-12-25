@@ -19,10 +19,13 @@ pub struct Skipped {
 pub struct Note {
     pub heading: str
     pub size: str
+    /// The file, or the name of something that isn't a file.
     pub path: str
+    /// What is said about it. It is the same for all notes under a heading.
+    pub remark: str = LISTED_ONLY
 }
 
-/// What is said about each note.
+/// What is said about a file that mdoctor never deletes.
 pub const LISTED_ONLY: str = "(listed only — delete it yourself)"
 
 /// One line about the file, which ends with `remark`.
@@ -42,9 +45,11 @@ pub struct Plan {
     pub gaps: Vec<mdoctor.docker.Gap>
     /// Why there is no Docker here. Then nothing of it is left alone either.
     pub absent: Option<str>
+    /// Why all simulators are left alone. It is among `skipped` too.
+    pub no_simulators: Option<str>
 }
 
-pub fn Plan.new() -> Plan { Plan { targets: [], commands: [], skipped: [], notes: [], sizes: Map.new(), gaps: [], absent: .None } }
+pub fn Plan.new() -> Plan { Plan { targets: [], commands: [], skipped: [], notes: [], sizes: Map.new(), gaps: [], absent: .None, no_simulators: .None } }
 
 /// Leaves `path` alone. `plan` fills in the module.
 priv fn Plan.leave(mut p: Plan, path: str, why: str) { p.skipped.push(Skipped { module: "", path: path.clone(), why: why.clone() }) }
@@ -63,6 +68,8 @@ pub struct Context {
     /// The plan also covers `reclaim`, which lists the images and reports what Docker didn't say.
     pub reclaim: bool
     pub docker: mdoctor.docker.Found
+    /// Empty without a Mac, or when the plan doesn't cover `xcode`.
+    pub simulators: mdoctor.simulators.Found
     pub now_ns: i64
     /// Replaces each module's own age limit.
     pub days: Option<u64>
@@ -275,6 +282,7 @@ pub fn plan(module: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
                 // Last, because Homebrew may have installed the tools above.
                 homebrew_items(c, mut p)
             }
+            if module == "xcode" { simulator_items(c, mut p) }
         },
         "caches" => for d in places(module, c.host) { caches(d.dir, c, mut p) },
         "logs" => {
@@ -342,6 +350,25 @@ priv fn homebrew_items(c: Context, mut p: Plan) {
         p.commands.push(o.command.clone())
     }
     for g in c.homebrew.gaps { p.leave(g.kind.label(), g.why) }
+}
+
+/// What is said about a simulator on an older runtime.
+pub const KEPT_SIMULATOR: str = "(kept — set MDOCTOR_ALLOW_SIMULATOR_PRUNE=true to remove)"
+
+/// Plans the command of each simulator that can go, lists those that wait for the user's setting, and leaves
+/// the others alone with the reason.
+priv fn simulator_items(c: Context, mut p: Plan) {
+    for o in c.simulators.offers {
+        if o.kb is .Some(kb) { p.sizes.insert(o.command.place(), kb) }
+        p.commands.push(o.command.clone())
+    }
+    for k in c.simulators.kept {
+        let size = if k.kb is .Some(kb) { mdoctor.text.size(kb) } else { "unknown" }
+        p.notes.push(Note { heading: "Simulators on older runtimes", size, path: k.label.clone(), remark: KEPT_SIMULATOR.clone() })
+    }
+    for l in c.simulators.left { p.leave(l.label, l.why) }
+    if c.simulators.trouble is .Some(why) { p.leave(mdoctor.simulators.ALL, why) }
+    p.no_simulators = c.simulators.trouble.clone()
 }
 
 /// A folder that a tool owns.
@@ -570,19 +597,25 @@ pub fn dropped(a: Vec<Target>, b: Plan) -> Vec<Skipped> {
 /// The commands of `a` that `b` holds too, unchanged.
 pub fn commands_in_both(a: Vec<mdoctor.tools.Command>, b: Vec<mdoctor.tools.Command>) -> Vec<mdoctor.tools.Command> { [x.clone() for x in a if b.contains(x)] }
 
-/// The commands of `a` that `commands_in_both` drops, like `dropped`. The reason for an item of Docker is
-/// the one that `b` has for its kind.
+/// The commands of `a` that `commands_in_both` drops, like `dropped`. The reason for an item is the one that
+/// `b` gives for it, or for all of its kind.
 pub fn dropped_commands(a: Vec<mdoctor.tools.Command>, b: Plan) -> Vec<Skipped> {
     let left = [x.clone() for x in a if !b.commands.contains(x)]
-    let v = dropped([Target { module: x.module.clone(), path: x.place() } for x in left if x.item is .None || x.item is .Some(item) && item.kind is .Homebrew(_)], b)
+    let v = dropped([Target { module: x.module.clone(), path: x.place() } for x in left if x.item is .None], b)
     for x in left {
         let .Some(item) = x.item else { continue }
-        let .Docker(kind) = item.kind else { continue }
-        let gap = b.gaps.find { g => g.kinds.contains(kind) }
-        v.push(Skipped { module: x.module.clone(), path: x.place(), why: if gap is .Some(g) { g.why.clone() } else { CHANGED.clone() } })
+        let why: Option<str> = match item.kind {
+            .Docker(kind) => if (b.gaps.find { g => g.kinds.contains(kind) }) is .Some(g) { .Some(g.why.clone()) } else { .None },
+            .Homebrew(_) => b.why_left(item.label),
+            .Simulator(_) => if b.why_left(item.label) is .Some(own) { .Some(own) } else { b.no_simulators.clone() },
+        }
+        v.push(Skipped { module: x.module.clone(), path: x.place(), why: why ?? CHANGED.clone() })
     }
     v
 }
+
+/// The reason that `p` gives for leaving the item called `label` alone.
+priv fn Plan.why_left(p: Plan, label: str) -> Option<str> { if (p.skipped.find { s => s.path == label }) is .Some(s) { .Some(s.why.clone()) } else { .None } }
 
 /// The reason for what a later plan doesn't hold and gives none for.
 pub const CHANGED: str = "changed since the preview"

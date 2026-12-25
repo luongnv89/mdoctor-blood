@@ -373,7 +373,8 @@ pub fn targets(p: Paint, name: str, list: Vec<mdoctor.clean.Target>, sizes: Map<
 }
 
 /// Where the item of `x` stands in the preview. Containers are first: they are easy to miss, because
-/// most are small, and can't be made again. Homebrew's commands are last, as in the run.
+/// most are small, and can't be made again. Homebrew's commands are last, as in the run. Simulators are in a
+/// module of their own.
 priv fn rank(x: mdoctor.tools.Command) -> u64 {
     let .Some(item) = x.item else { return 0 }
     match item.kind {
@@ -383,6 +384,8 @@ priv fn rank(x: mdoctor.tools.Command) -> u64 {
         .Docker(.Image) => 4,
         .Homebrew(.Cleanup) => 5,
         .Homebrew(.Autoremove) => 6,
+        .Simulator(.Unavailable) => 7,
+        .Simulator(.OldRuntime) => 8,
     }
 }
 
@@ -402,7 +405,7 @@ pub fn commands(p: Paint, name: str, list: Vec<mdoctor.tools.Command>, sizes: Ma
     let out = "\n${p.bold(name)}${p.own(" — ")}$count\n"
     for x in mine {
         let covers = if x.item is .Some(item) { if item.shared { "${plain(item.label)}, which other images here are built on" } else { plain(item.label) } } else { "${x.what} in ${std.text.join([plain(mdoctor.text.tilde(d, home)) for d in x.filled], " and ")}" }
-        // Docker doesn't always know the size of an item, and Homebrew gives none for packages.
+        // Docker and simctl don't always know the size of an item, and Homebrew gives none for packages.
         let amount = if x.item is .Some(item) && item.shared { "shared" } else if x.item is .Some(item) && !sizes.contains(item.label) { "unknown" } else { mdoctor.text.size(mdoctor.clean.command_size(x, sizes)) }
         // An item is described in words. Only a folder must break like a path.
         rows.push(if x.item is .Some(_) { [aligned(amount), words(covers)] } else { sized(amount, covers) })
@@ -433,7 +436,7 @@ priv fn aligned(size: str) -> mdoctor.layout.Cell {
 /// A row with a size and a path.
 priv fn sized(size: str, file: str) -> Vec<mdoctor.layout.Cell> { [aligned(size), path(plain(file))] }
 
-/// The files that are only shown, under their headings.
+/// The files and other things that are only shown, under their headings.
 pub fn notes(p: Paint, list: Vec<mdoctor.clean.Note>) -> str {
     let out = ""
     let from: u64 = 0
@@ -441,9 +444,9 @@ pub fn notes(p: Paint, list: Vec<mdoctor.clean.Note>) -> str {
         let heading = list[from].heading.clone()
         let to = from
         while to < list.len() && list[to].heading == heading { to += 1 }
-        let remark = p.own(mdoctor.clean.LISTED_ONLY)
+        let remark = p.own(list[from].remark)
         if p.styled {
-            out.push(boxed(p, heading, ["Size", "Path"], [sized(list[i].size, list[i].path) for i in from..to], [tinted(.Dim, remark)]))
+            out.push(boxed(p, heading, ["Size", if is_path(list[from].path) { "Path" } else { "What" }], [[aligned(list[i].size), named(list[i].path)] for i in from..to], [tinted(.Dim, remark)]))
         } else {
             out.push("\n${p.bold(heading)}\n")
             for i in from..to { out.push("  ${plain(list[i].text(remark))}\n") }
@@ -454,7 +457,9 @@ pub fn notes(p: Paint, list: Vec<mdoctor.clean.Note>) -> str {
 }
 
 /// A path, or the name of something that isn't in a folder, such as "Docker images".
-priv fn named(what: str) -> mdoctor.layout.Cell { if what.starts_with("/") || what.starts_with("~") { path(plain(what)) } else { words(plain(what)) } }
+priv fn named(what: str) -> mdoctor.layout.Cell { if is_path(what) { path(plain(what)) } else { words(plain(what)) } }
+
+priv fn is_path(what: str) -> bool { what.starts_with("/") || what.starts_with("~") }
 
 /// What the cleanup leaves alone, and why.
 pub fn skipped(p: Paint, list: Vec<mdoctor.clean.Skipped>, home: str) -> str {
@@ -479,6 +484,14 @@ pub fn base_images(p: Paint, list: Vec<mdoctor.tools.Command>) -> str {
 pub fn unlisted(p: Paint, list: Vec<mdoctor.tools.Command>) -> str {
     if !(list.any { x => x.item is .Some(item) && item.kind == .Homebrew(.Cleanup) }) { return "" }
     aside(p, "Homebrew's cleanup also removes downloads that nothing refers to, lock files and .DS_Store files. Homebrew doesn't list these, and the size leaves them out.")
+}
+
+/// What it means that simulators go, if any of `list` removes one.
+pub fn simulators(p: Paint, list: Vec<mdoctor.tools.Command>) -> str {
+    let kinds = [kind for x in list if x.item is .Some(item) && item.kind is .Simulator(kind)]
+    if kinds.is_empty() { return "" }
+    let unavailable = if kinds.contains(.Unavailable) { " Xcode also calls a simulator unavailable when its runtime is only missing or not loaded. If you still need one, install its runtime in Xcode instead." } else { "" }
+    aside(p, "A simulator goes with the apps and data in it, for good.$unavailable")
 }
 
 /// How much a cleanup would delete.
@@ -674,8 +687,9 @@ priv fn details(p: Paint, name: str, mods: Vec<mdoctor.registry.Module>) -> str 
                 ("DAYS_OLD_OVERRIDE", "A number: the same as --days"), ("MDOCTOR_ASSUME_YES", "true: the same as --yes"),
                 ("MDOCTOR_DOCKER_SAFE_PRUNE", "false: leave all data of Docker alone"),
                 ("MDOCTOR_ALLOW_DOCKER_PRUNE", "true: also delete the Docker volumes that no container uses (dev_caches)"),
+                ("MDOCTOR_ALLOW_SIMULATOR_PRUNE", "true: also delete the simulators on older runtimes (xcode, on a Mac)"),
             ]
-            "\n${p.bold("Cleanup settings (environment variables):")}\n${std.text.join([entry_at(28, s.0, s.1) for s in settings], "")}\n${p.bold("Cleanup modules:")}\n$list\nPaths in ~/.config/mdoctor/cleanup_whitelist are never deleted.\nMDOCTOR_CLEANUP_WHITELIST_FILE names another file to use instead.\nWhat 'clean --force' did is recorded in ${mdoctor.cleanup_log.file("~")}.\n"
+            "\n${p.bold("Cleanup settings (environment variables):")}\n${std.text.join([entry_at(31, s.0, s.1) for s in settings], "")}\n${p.bold("Cleanup modules:")}\n$list\nPaths in ~/.config/mdoctor/cleanup_whitelist are never deleted.\nMDOCTOR_CLEANUP_WHITELIST_FILE names another file to use instead.\nWhat 'clean --force' did is recorded in ${mdoctor.cleanup_log.file("~")}.\n"
         },
         .Fix => "\n${p.bold("Fix targets:")}\n$list${entry(mdoctor.fix.ALL, "Print them for ${mdoctor.registry.names(mdoctor.fix.for_all(mods))}")}\nmdoctor only prints the commands.\nThe risk beside a target is that of running them.\n",
     }

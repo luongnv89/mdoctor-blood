@@ -197,6 +197,39 @@ test "one whitelisted path stops a command of Homebrew" {
     }
 }
 
+priv const UDID: str = "0A1B2C3D-0000-4000-8000-00000000000F"
+
+/// A command about the simulator `udid`, whose folder is `dir`.
+priv fn simulating(udid: str, line: str, dir: str) -> Command { Command { item: .Some(Item { kind: .Simulator(.OldRuntime), id: udid.clone(), label: "Simulator Phone (iOS 17.5, 0A1B2C3D)", paths: [dir.clone()] }), ..typed(line) } }
+
+test "simctl gets only the words that delete the one simulator of the item" {
+    let fine = "xcrun simctl delete $UDID"
+    assert simulating(UDID, fine, "/d").refused() is .None && simulating(UDID, fine, "/d").line() == fine && simulating(UDID, fine, "/d").probe().cwd == "/"
+    for line in [
+        "xcrun simctl delete all", "xcrun simctl delete booted", "xcrun simctl delete unavailable", "xcrun simctl delete", "xcrun simctl delete ${UDID.replace("F", "E")}", "$fine $UDID", "$fine --force", "$fine all",
+        "xcrun simctl erase $UDID", "xcrun simctl shutdown $UDID", "xcrun simctl runtime delete $UDID", "xcrun simctl --set /x delete $UDID", "xcrun --sdk macosx simctl delete $UDID", "simctl delete $UDID", "/usr/bin/xcrun simctl delete $UDID",
+        "env A=1 $fine", "sudo $fine", "xcrun", "uv cache clean", "env BUILDX_BUILDER=default docker --host unix:///run/docker.sock builder prune --all --force",
+    ] { assert simulating(UDID, line, "/d").refused() is .Some(why) && why.contains("for one simulator") }
+    // The item itself names no single simulator.
+    for id in ["", "all", "booted", "unavailable", "0A1B2C3D"] { assert simulating(id, "xcrun simctl delete $id", "/d").refused() is .Some(_) && simulating(id, "uv cache clean", "/d").refused() is .Some(_) }
+    // Without an item of a simulator, no command of xcrun is known, and none becomes root.
+    for line in [fine.clone(), "xcrun simctl delete all", "xcrun swift build", "/usr/bin/xcrun simctl list", "simctl delete $UDID", "env A=1 $fine"] { assert typed(line).refused() is .Some(_) && removing(line).refused() is .Some(_) }
+    assert Command { root: true, ..simulating(UDID, fine, "/d") }.refused() is .Some(_)
+}
+
+test "the whitelist stops the command of a simulator" {
+    provide { std.sys.MemFs } {
+        let dir = "$HOME/Library/Developer/CoreSimulator/Devices/$UDID"
+        std.sys.Fs.make_dir_all("$dir/data")?
+        for (line, blocks) in [("", false), ("${dir}0", false), ("~/.cache", false), (dir.clone(), true), ("$dir/data/x", true), ("~/Library/Developer", true)] {
+            std.sys.write_text("$HOME/list", "$line\n")?
+            let b = simulating(UDID, "xcrun simctl delete $UDID", dir).blocked(mdoctor.safety.Guard.open(HOME, "$HOME/list"))
+            assert b is .Some(_) == blocks
+            if blocks { assert b is .Some(x) && x.folder == dir && x.why == "protected by your whitelist" && !x.gone }
+        }
+    }
+}
+
 test "an item is named by its label, and only the guard or a refusal blocks it" {
     provide { std.sys.MemFs } {
         for d in [HOME.clone(), "/root"] { std.sys.Fs.make_dir_all(d)? }

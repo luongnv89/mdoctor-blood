@@ -1,0 +1,275 @@
+namespace mdoctor.simulators
+
+priv const HOME: str = "/Users/ada"
+priv const XCODE: str = "/Applications/Xcode.app/Contents/Developer"
+
+/// The questions as they are written on a command line, word for word.
+priv const Q_XCODE: str = "xcode-select -p"
+priv const Q_LIST: str = "xcrun simctl list devices --json"
+
+/// Gives the answers in `known`, and writes each question to `/asked`.
+priv layer Canned(move known: mdoctor.probe.Answers): mdoctor.probe.Batch needs { std.sys.Fs } {
+    fn ask(probes: Vec<mdoctor.probe.Probe>, mut into: mdoctor.probe.Answers) {
+        for p in probes {
+            std.sys.write_text("/asked", "${asked()}${p.key()}\n") ?? ()
+            into.put(p.key(), known.get(p.key()))
+        }
+    }
+}
+
+/// An environment with only this `PATH`. The program is in `/tools`.
+priv fn with_path(path: str) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.apply(std.sys.EnvMap.empty(), std.sys.EnvPatch.set(std.sys.EnvPatch.new(), "PATH", path)?) }
+
+/// The UDID that ends with `n`.
+priv fn id(n: u64) -> str { "0A1B2C3$n-0000-4000-8000-00000000000$n" }
+
+/// Simulator `n` in the list, available or not, with `more` fields.
+priv fn device(n: u64, state: str, available: bool, more: str) -> str { "{\"udid\":\"${id(n)}\",\"name\":\"S$n\",\"state\":\"$state\",\"isAvailable\":$available$more}" }
+
+/// The list with these runtimes, each with its simulators.
+priv fn listing(runtimes: [(str, str)]) -> str { "{\"devices\":{${std.text.join(["\"com.apple.CoreSimulator.SimRuntime.${r.0}\":[${r.1}]" for r in runtimes], ",")}}}" }
+
+/// The answers of a Mac with an Xcode whose list is `out`.
+priv fn answers(out: str) -> mdoctor.probe.Answers {
+    let a = mdoctor.probe.Answers.new()
+    a.say(Q_XCODE, "$XCODE\n")
+    a.say(Q_LIST, out)
+    a
+}
+
+/// Puts `xcrun` in `/tools`, and the folders of the simulators 1 to 6 in the home folder.
+priv fn machine() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/tools")?
+    std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/tools/xcrun"), .Truncate, 0o755)?)?
+    for n in 1u64..7 { std.sys.Fs.make_dir_all("${folder(HOME, id(n))}/data")? }
+}
+
+/// What `f` has: "+" for a command, "=" for one that is only listed, "-" for one that is left alone.
+priv fn told(f: Found) -> Vec<str> {
+    let v = ["+ ${o.command.place()}: ${if o.kb is .Some(kb) { "$kb" } else { "?" }}" for o in f.offers]
+    for k in f.kept { v.push("= ${k.label}: ${if k.kb is .Some(kb) { "$kb" } else { "?" }}") }
+    for l in f.left { v.push("- ${l.label}: ${l.why}") }
+    if f.trouble is .Some(why) { v.push("! $why") }
+    v
+}
+
+/// What `look` finds on this machine.
+priv fn found(old: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs, mdoctor.probe.Batch } fails { std.sys.IoError } {
+    machine()?
+    told(look(old, HOME, mdoctor.safety.Guard.open(HOME, "/none")))
+}
+
+/// The questions so far.
+priv fn asked() -> str needs { std.sys.Fs } { std.sys.Fs.read_text("/asked") ?? "" }
+
+priv const SIZE: str = ",\"dataPathSize\":2048"
+
+test "an unavailable simulator gets a command that names it alone" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(listing([("iOS-17-5", device(1, "Shutdown", false, SIZE))]))) } {
+        machine()?
+        let f = look(false, HOME, mdoctor.safety.Guard.open(HOME, "/none"))
+        assert told(f) == ["+ Simulator S1 (iOS 17.5, 0A1B2C31): 2"] && asked() == "$Q_XCODE\n$Q_LIST\n"
+        let x = f.offers[0].command.clone()
+        assert x.argv == ["xcrun", "simctl", "delete", id(1)] && x.module == "xcode" && !x.root && x.refused() is .None && x.folders.is_empty()
+        assert x.item is .Some(i) && i.kind == .Simulator(.Unavailable) && i.id == id(1) && i.paths == ["/Users/ada/Library/Developer/CoreSimulator/Devices/${id(1)}"]
+    }
+}
+
+test "a runtime is older than the newest one of its platform with a simulator that works" {
+    // The runtimes of simulator 1 and 2, whether 2 is available, and whether 1 is on an older one.
+    for (a, b, available, old) in [
+        ("iOS-17-5", "iOS-18-0", true, true), ("iOS-9-3", "iOS-17-5", true, true), ("iOS-17-5", "iOS-17-10", true, true), ("iOS-17-5", "iOS-17-5-1", true, true),
+        ("iOS-17-10", "iOS-17-5", true, false), ("iOS-17", "iOS-17-0", true, false), ("iOS-18-0", "iOS-17-5", true, false),
+        // Another platform, or no simulator there that works.
+        ("iOS-17-5", "watchOS-26-0", true, false), ("iOS-17-5", "tvOS-18-0", true, false), ("iOS-17-5", "iOS-18-0", false, false),
+        // A name that can't be compared is never old, and makes no other one old.
+        ("iOS-17-5-beta", "iOS-18-0", true, false), ("iOS-17-5", "iOS-19-beta", true, false), ("iOS", "iOS-18-0", true, false), ("", "iOS-18-0", true, false), ("iOS-", "iOS-18-0", true, false), ("iOS-99999999999999999999", "iOS-18-0", true, false),
+    ] {
+        let list = listing([(a.clone(), device(1, "Shutdown", true, SIZE)), (b.clone(), device(2, "Shutdown", available, SIZE))])
+        let r = (provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(list)) } { found(true)? })
+        assert (r.any { l => l.starts_with("+ Simulator S1 ") }) == old
+        // Without the setting it is only listed.
+        let kept = (provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(list)) } { found(false)? })
+        assert (kept.any { l => l.starts_with("= Simulator S1 ") }) == old && !(kept.any { l => l.starts_with("+ Simulator S1 ") })
+    }
+    // A runtime without simulators doesn't count, and neither does a key in another form.
+    assert (provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(listing([("iOS-17-5", device(1, "Shutdown", true, SIZE)), ("iOS-18-0", "")]))) } { found(true)? }).is_empty()
+    assert (provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers("{\"devices\":{\"iOS 17.5\":[${device(1, "Shutdown", true, SIZE)}],\"iOS 18.0\":[${device(2, "Shutdown", true, SIZE)}]}}")) } { found(true)? }).is_empty()
+    // An unavailable one on an unknown runtime still goes. Its name is shown as it is.
+    assert (provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(listing([("iOS-19-beta", device(1, "Shutdown", false, SIZE))]))) } { found(false)? }) == ["+ Simulator S1 (iOS-19-beta, 0A1B2C31): 2"]
+}
+
+test "only a simulator that is shut down can go" {
+    for (state, free) in [("Shutdown", true), ("Booted", false), ("Booting", false), ("Shutting Down", false), ("Creating", false), ("Suspended", false), ("shutdown", false), ("Shutdown ", false), ("", false)] {
+        let r = (provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(listing([("iOS-16-4", device(1, state, false, SIZE)), ("iOS-17-5", device(2, state, true, SIZE)), ("iOS-18-0", device(3, state, true, SIZE))]))) } { found(true)? })
+        assert r == (if free { ["+ Simulator S1 (iOS 16.4, 0A1B2C31): 2", "+ Simulator S2 (iOS 17.5, 0A1B2C32): 2"] } else { ["- Simulator S1 (iOS 16.4, 0A1B2C31): it can be in use: its state is '$state'", "- Simulator S2 (iOS 17.5, 0A1B2C32): it can be in use: its state is '$state'"] })
+    }
+    // Control characters in it don't get to the terminal.
+    assert (provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(listing([("iOS-16-4", device(1, "\\u001b[2J", false, SIZE))]))) } { found(false)? })[0].ends_with(": it can be in use: its state is '?[2J'")
+}
+
+test "a size that simctl doesn't give is measured in one go, or unknown" {
+    let out = listing([("iOS-16-4", "${device(1, "Shutdown", false, "")},${device(2, "Shutdown", false, SIZE)},${device(3, "Shutdown", false, ",\"dataPathSize\":null")},${device(4, "Booted", false, "")}"), ("iOS-17-5", device(5, "Shutdown", true, "")), ("iOS-18-0", device(6, "Shutdown", true, ""))])
+    let du = "du -sk ${folder(HOME, id(1))} ${folder(HOME, id(3))} ${folder(HOME, id(5))}"
+    let a = answers(out)
+    // It could not read everything.
+    a.say_code(du, 1, "70\t${folder(HOME, id(1))}\n80\t${folder(HOME, id(5))}\n")
+    provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a) } {
+        let r = found(false)?
+        assert r[..4].to_vec() == ["+ Simulator S1 (iOS 16.4, 0A1B2C31): 70", "+ Simulator S2 (iOS 16.4, 0A1B2C32): 2", "+ Simulator S3 (iOS 16.4, 0A1B2C33): ?", "= Simulator S5 (iOS 17.5, 0A1B2C35): 80"] && r.len() == 5
+        assert asked() == "$Q_XCODE\n$Q_LIST\n$du\n"
+    }
+}
+
+test "a list with one odd simulator is not used at all" {
+    let odd = "! simctl's answer about the simulators can't be understood"
+    let good = device(1, "Shutdown", false, SIZE)
+    for other in [
+        good.clone(), good.replace("0A1B", "0a1b"), good.replace(id(1), "all"), good.replace(id(1), ""), good.replace(id(1), "0A1B2C31-0000-4000-8000-00000000000G"), good.replace(id(1), "0A1B2C31-0000-4000-8000-0000000000011"), good.replace(id(1), "0A1B2C310-000-4000-8000-000000000001"),
+        good.replace("-", ""), device(2, "Shutdown", false, "").replace("false", "\"NO\""), device(2, "Shutdown", false, "").replace("\"state\"", "\"mode\""), device(2, "Shutdown", false, "").replace("\"isAvailable\"", "\"available\""), device(2, "Shutdown", false, ",\"dataPathSize\":-1"), "7", "{",
+    ] {
+        for runtime in ["iOS-16-4", "watchOS-9-0"] {
+            let list = listing([("iOS-17-5", good.clone()), (runtime.clone(), other.clone())])
+            assert (provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(list)) } { found(true)? }) == [odd.clone()]
+        }
+    }
+    for out in ["", "{}", "[]", "== Devices ==", "{\"devices\":[]}"] { assert (provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(out)) } { found(true)? }) == [odd.clone()] }
+    // No simulators at all are nothing to talk about.
+    assert (provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers("{\"devices\":{}}")) } { found(true)? }).is_empty()
+}
+
+test "a simctl that is late or fails gives one reason" {
+    let cases: Vec<(mdoctor.probe.Reply, str)> = [
+        (mdoctor.probe.Reply { started: true, timed_out: true, out: listing([("iOS-17-5", device(1, "Shutdown", false, SIZE))]) }, "! simctl did not answer about the simulators within 60 seconds"),
+        (mdoctor.probe.Reply {}, "! 'xcrun' could not be started"),
+        (mdoctor.probe.Reply { started: true, code: 72, err: "xcrun: error: no \x1b[1msimctl\nmore" }, "! simctl gave an error about the simulators: xcrun: error: no ?[1msimctl"),
+        (mdoctor.probe.Reply { started: true, code: 1 }, "! simctl gave an error about the simulators: xcrun ended with exit status 1"),
+    ]
+    for (reply, want) in cases {
+        let a = answers("")
+        a.put(Q_LIST, reply.clone())
+        provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a) } { assert found(true)? == [want.clone()] && asked() == "$Q_XCODE\n$Q_LIST\n" }
+    }
+}
+
+test "without an Xcode in use, xcrun is never started" {
+    let none: str = "! only Xcode can delete them, and none is in use here (see 'xcode-select -p')"
+    let list = listing([("iOS-17-5", device(1, "Shutdown", false, SIZE))])
+    let cases: Vec<(mdoctor.probe.Reply, str)> = [
+        (mdoctor.probe.Reply { started: true, code: 0, out: "/Library/Developer/CommandLineTools\n" }, none.clone()),
+        (mdoctor.probe.Reply { started: true, code: 0, out: "/Library/Developer/CommandLineTools/\n" }, none.clone()),
+        (mdoctor.probe.Reply { started: true, code: 0, out: "" }, none.clone()),
+        (mdoctor.probe.Reply { started: true, code: 2, err: "xcode-select: error: no developer tools" }, none.clone()),
+        (mdoctor.probe.Reply {}, none.clone()),
+        (mdoctor.probe.Reply { started: true, timed_out: true }, "! 'xcode-select' did not say within 10 seconds which Xcode is in use"),
+    ]
+    for (reply, want) in cases {
+        let a = answers(list)
+        a.put(Q_XCODE, reply.clone())
+        provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(a) } { assert found(true)? == [want.clone()] && asked() == "$Q_XCODE\n" }
+        // Without simulators there is nothing to say, except that the answer was late.
+        for entry in ["", "device_set.plist", "0A1B2C31"] {
+            let b = answers(list)
+            b.put(Q_XCODE, reply.clone())
+            provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(b) } {
+                machine()?
+                std.sys.Fs.remove_tree(devices(HOME))?
+                if !entry.is_empty() { std.sys.Fs.make_dir_all("${devices(HOME)}/$entry")? }
+                assert told(look(true, HOME, mdoctor.safety.Guard.open(HOME, "/none"))) == (if reply.timed_out { [want.clone()] } else { [] })
+            }
+        }
+    }
+    // There is not even an `xcrun`: nothing is asked.
+    provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/none")?), Canned(answers(list)) } {
+        machine()?
+        assert told(look(true, HOME, mdoctor.safety.Guard.open(HOME, "/none"))) == [none.clone()] && !std.sys.Fs.exists("/asked")?
+    }
+}
+
+test "nothing is asked when the whitelist or the home folder can't be used" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers("")) } {
+        machine()?
+        std.sys.write_text("$HOME/list", "not a path\n")?
+        assert told(look(true, HOME, mdoctor.safety.Guard.open(HOME, "$HOME/list"))) == ["! nothing is deleted for this home directory: the whitelist could not be read"]
+        std.sys.Fs.make_dir_all("/root")?
+        assert told(look(true, "/root", mdoctor.safety.Guard.open("/root", "/none"))) == ["! nothing is deleted for this home directory: a protected folder"]
+        assert !std.sys.Fs.exists("/asked")?
+    }
+}
+
+/// Folders called `closed` can't be examined.
+priv layer std.sys.Fs.Unresolved: std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path.contains("/closed") { fail std.sys.io_of(std.os.EACCES, path) }
+        std.sys.Fs.resolve(path)?
+    }
+    ..
+}
+
+test "only a simulator with its folder and its data in this home folder can go" {
+    let dir = folder(HOME, id(1))
+    let other = "/Users/bob/Library/Developer/CoreSimulator/Devices/${id(1)}"
+    // Where simctl says that the data is, and whether that is here.
+    for (data, here) in [
+        (dir.clone(), true), ("$dir/data", true), ("$dir/data/", true), ("/link/${id(1)}/data", true),
+        ("$other/data", false), ("${dir}2/data", false), (devices(HOME), false), (HOME.clone(), false), ("/", false), ("$dir/out", false), ("$dir/lost", false), ("$dir/closed", false),
+        ("", false), ("data", false), ("$dir/../${id(1)}/data", false), ("$dir/data\\n", false), ("$dir/missing", false), (folder(HOME, id(2)), false),
+    ] {
+        provide { std.sys.MemFs, std.sys.Fs.Unresolved, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(listing([("iOS-16-4", device(1, "Shutdown", false, "$SIZE,\"dataPath\":\"$data\""))]))) } {
+            machine()?
+            for d in ["$other/data", "${dir}2/data", "$dir/closed"] { std.sys.Fs.make_dir_all(d)? }
+            std.sys.Fs.symlink(devices(HOME), "/link")?
+            std.sys.Fs.symlink("$other/data", "$dir/out")?
+            std.sys.Fs.symlink("$dir/missing", "$dir/lost")?
+            let left = "- Simulator S1 (iOS 16.4, 0A1B2C31): it is not one of the simulators in this home folder"
+            assert told(look(false, HOME, mdoctor.safety.Guard.open(HOME, "/none"))) == [if here { "+ Simulator S1 (iOS 16.4, 0A1B2C31): 2" } else { left }]
+            assert why_kept(.Unavailable, id(1), HOME) is .Ok(why) && why is .None == here
+        }
+    }
+    // The folder itself: it must be there and be no link. The one that holds them all may be a link.
+    for (form, here) in [("moved", true), ("missing", false), ("file", false), ("link", false)] {
+        for data in ["", ",\"dataPath\":\"$dir/data\""] {
+            provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(listing([("iOS-16-4", device(1, "Shutdown", false, "$SIZE$data"))]))) } {
+                machine()?
+                if form == "moved" {
+                    std.sys.Fs.rename(devices(HOME), "/big")?
+                    std.sys.Fs.symlink("/big", devices(HOME))?
+                } else { std.sys.Fs.remove_tree(dir)? }
+                if form == "file" { std.sys.write_text(dir, "x")? }
+                if form == "link" {
+                    std.sys.Fs.make_dir_all("$other/data")?
+                    std.sys.Fs.symlink(other, dir)?
+                }
+                assert look(false, HOME, mdoctor.safety.Guard.open(HOME, "/none")).offers.is_empty() != here
+            }
+        }
+    }
+    // One that is only listed must be here too.
+    let far = listing([("iOS-17-5", device(1, "Shutdown", true, "$SIZE,\"dataPath\":\"/x\"")), ("iOS-18-0", device(2, "Shutdown", true, SIZE))])
+    assert (provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(far)) } { found(false)? }) == ["- Simulator S1 (iOS 17.5, 0A1B2C31): it is not one of the simulators in this home folder"]
+}
+
+test "right before its command, a simulator must still be what it was" {
+    let changed = "changed since the preview"
+    for (kind, out, why) in [
+        (Kind.Unavailable, listing([("iOS-16-4", device(1, "Shutdown", false, ""))]), ""),
+        (.OldRuntime, listing([("iOS-17-5", device(1, "Shutdown", true, "")), ("iOS-18-0", device(2, "Booted", true, ""))]), ""),
+        (.Unavailable, listing([("iOS-16-4", device(1, "Booted", false, ""))]), "it can be in use: its state is 'Booted'"),
+        (.Unavailable, listing([("iOS-16-4", device(1, "Shutdown", true, ""))]), changed.clone()), (.OldRuntime, listing([("iOS-17-5", device(1, "Shutdown", false, ""))]), changed.clone()),
+        // No newer runtime works any more.
+        (.OldRuntime, listing([("iOS-17-5", device(1, "Shutdown", true, "")), ("iOS-18-0", device(2, "Shutdown", false, ""))]), changed.clone()),
+        (.Unavailable, listing([("iOS-16-4", device(2, "Shutdown", false, ""))]), "already gone"),
+    ] {
+        provide { std.sys.MemFs, Canned(answers(out)) } {
+            machine()?
+            assert why_kept(kind, id(1), HOME) is .Ok(got) && (got ?? "") == why
+        }
+    }
+    let late = mdoctor.probe.Answers.new()
+    late.say_timeout(Q_LIST)
+    for a in [late, answers("odd")] { provide { std.sys.MemFs, Canned(a.clone()) } { assert why_kept(.Unavailable, id(1), HOME) is .Err(_) && still_there(id(1)) is .Err(_) } }
+}
+
+test "after its command, a list says whether a simulator is gone" {
+    provide { std.sys.MemFs, Canned(answers(listing([("iOS-16-4", device(1, "Shutdown", false, ""))]))) } { assert still_there(id(1)) == .Ok(true) && still_there(id(2)) == .Ok(false) }
+}

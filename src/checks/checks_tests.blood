@@ -777,7 +777,7 @@ test "a step names a cleanup module only for what that module cleans" {
         ])?
         let s = storage(mac(), a)
         assert s.actions == [
-            "~/Library/Developer/CoreSimulator/Devices (9.00 GB): 'xcrun simctl delete unavailable' deletes the simulators that your Xcode can't run, with the data in them",
+            "~/Library/Developer/CoreSimulator/Devices (9.00 GB): preview which simulators can go with 'mdoctor clean -m xcode'",
             "~/Library/Developer/Xcode/Archives (8.00 GB): preview what can go with 'mdoctor clean -m xcode'; it only cleans what is older than 30 days",
             "~/.ollama (7.00 GB): see your models with 'ollama list' and delete one with 'ollama rm NAME'",
             "~/.gradle (6.00 GB): preview what can go with 'mdoctor clean -m dev_caches'; it only cleans what is in ~/.gradle/caches",
@@ -795,6 +795,20 @@ test "a step names a cleanup module only for what that module cleans" {
             "The rest of ~/.cache (2.00 GB): preview what can go with 'mdoctor clean -m caches'",
             "~/.Trash (2.00 GB): review it and remove what you no longer need",
             "~/.local/share/steam (1.00 GB): an app keeps its data here, so delete what you no longer need in the app itself",
+        ]
+    }
+}
+
+test "the folder of the simulators gets a step for each folder in it" {
+    provide { std.sys.MemFs } {
+        let a = mdoctor.probe.Answers.new()
+        let dir = "/Users/ada/Library/Developer/CoreSimulator"
+        sized(mut a, [("$dir/Caches/x", 0), ("$dir/Caches", 2 * GB), ("$dir/Devices/x", 0), ("$dir/Devices", 9 * GB), (dir.clone(), 11 * GB)])?
+        let s = storage(mac(), a)
+        // `xcode` cleans both in its own way, so there is no single step for the folder they are in.
+        assert s.actions == [
+            "~/Library/Developer/CoreSimulator/Devices (9.00 GB): preview which simulators can go with 'mdoctor clean -m xcode'",
+            "~/Library/Developer/CoreSimulator/Caches (2.00 GB): preview what can go with 'mdoctor clean -m xcode'",
         ]
     }
 }

@@ -11,7 +11,7 @@ priv fn ctx(os: mdoctor.host.Os, running: Vec<str>) -> Context {
     for t in tools {
         if !t.programs.is_empty() { programs.insert(t.name.clone(), t.programs[0].clone()) }
     }
-    Context { host, running: .Some(running.clone()), homebrew: mdoctor.homebrew.Found { installed: true }, tools, programs, dev_caches: true, reclaim: true, docker: mdoctor.docker.Found {}, now_ns: NOW, days: .None }
+    Context { host, running: .Some(running.clone()), homebrew: mdoctor.homebrew.Found { installed: true }, tools, programs, dev_caches: true, reclaim: true, docker: mdoctor.docker.Found {}, simulators: mdoctor.simulators.Found {}, now_ns: NOW, days: .None }
 }
 
 priv fn put(path: str, age_days: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -658,5 +658,47 @@ test "an item that the later plan drops keeps the reason for its kind" {
         let e = docker()
         e.images[0].users = []
         assert dropped_commands(a.commands, planned(["dev_caches", "reclaim"], e)).len() == 1
+    }
+}
+
+/// A command that deletes the simulator `name`.
+priv fn simulator(name: str) -> mdoctor.simulators.Offer {
+    let item = mdoctor.tools.Item { kind: .Simulator(.Unavailable), id: name.clone(), label: "Simulator $name" }
+    mdoctor.simulators.Offer { command: mdoctor.tools.Command { module: "xcode", argv: [name.clone()], what: "", folders: [], filled: [], item: .Some(item) }, kb: if name == "a" { .Some(9) } else { .None } }
+}
+
+priv fn with_simulators(f: mdoctor.simulators.Found) -> Plan needs { std.sys.Fs } {
+    let c = ctx(.MacOs, [])
+    c.simulators = mdoctor.simulators.Found { offers: [o.clone() for o in f.offers], kept: [k.clone() for k in f.kept], left: [l.clone() for l in f.left], trouble: f.trouble.clone() }
+    let p = Plan.new()
+    for m in ["trash", "xcode"] { plan(m, c, mut p) }
+    p
+}
+
+test "simulators are in the plan of xcode, and those that wait for the setting are only listed" {
+    provide { std.sys.MemFs } {
+        put("$HOME/Library/Developer/Xcode/DerivedData/a", 0)?
+        let kept: Vec<mdoctor.simulators.Kept> = [mdoctor.simulators.Kept { label: "Simulator c", kb: .Some(2048) }, mdoctor.simulators.Kept { label: "Simulator d", kb: .None }]
+        let p = with_simulators(mdoctor.simulators.Found { offers: [simulator("a"), simulator("b")], kept, left: [mdoctor.simulators.Left { label: "Simulator e", why: "busy" }] })
+        assert items(p) == ["xcode Simulator a", "xcode Simulator b"] && p.sizes.lookup("Simulator a") == .Some(9) && p.sizes.len() == 1 && p.no_simulators is .None
+        assert [n.text(n.remark) for n in p.notes] == ["2.00 MB  Simulator c (kept — set MDOCTOR_ALLOW_SIMULATOR_PRUNE=true to remove)", "unknown  Simulator d (kept — set MDOCTOR_ALLOW_SIMULATOR_PRUNE=true to remove)"]
+        assert ["${s.module} ${s.path}: ${s.why}" for s in p.skipped] == ["xcode Simulator e: busy"] && p.targets.len() == 1
+        // One reason for all of them, and the files still go.
+        let late = with_simulators(mdoctor.simulators.Found { trouble: .Some("late") })
+        assert ["${s.module} ${s.path}: ${s.why}" for s in late.skipped] == ["xcode Simulators: late"] && late.no_simulators == .Some("late") && late.targets.len() == 1 && late.commands.is_empty()
+    }
+}
+
+test "a simulator that the later plan drops has its own reason, else that for all, else a change" {
+    provide { std.sys.MemFs } {
+        let a = with_simulators(mdoctor.simulators.Found { offers: [simulator("a"), simulator("b")] })
+        let left: Vec<mdoctor.simulators.Left> = [mdoctor.simulators.Left { label: "Simulator a", why: "busy" }]
+        for (b, want) in [
+            (mdoctor.simulators.Found { offers: [simulator("a"), simulator("b")] }, ""),
+            (mdoctor.simulators.Found { offers: [simulator("b")], left: [l.clone() for l in left] }, "xcode Simulator a: busy"),
+            (mdoctor.simulators.Found { left: [l.clone() for l in left], trouble: .Some("late") }, "xcode Simulator a: busy;xcode Simulator b: late"),
+            (mdoctor.simulators.Found { trouble: .Some("late") }, "xcode Simulator a: late;xcode Simulator b: late"),
+            (mdoctor.simulators.Found {}, "xcode Simulator a: changed since the preview;xcode Simulator b: changed since the preview"),
+        ] { assert std.text.join(["${s.module} ${s.path}: ${s.why}" for s in dropped_commands(a.commands, with_simulators(b))], ";") == want }
     }
 }
