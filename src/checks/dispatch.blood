@@ -30,13 +30,14 @@ pub fn probes(module: str, h: mdoctor.host.Host) -> Vec<mdoctor.probe.Probe> nee
     }
 }
 
-/// The commands that depend on the first answers.
-pub fn follow_up(module: str, h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Vec<mdoctor.probe.Probe> needs { std.sys.Fs } {
-    match module {
+/// The commands that depend on the first answers. `.None` when `module` has no second step, so that a
+/// test can tell that from answers that lead to no command.
+pub fn follow_up(module: str, h: mdoctor.host.Host, a: mdoctor.probe.Answers) -> Option<Vec<mdoctor.probe.Probe>> needs { std.sys.Fs } {
+    .Some(match module {
         "network" => network_follow_up(h, a),
         "storage" => storage_follow_up(h, a),
-        _ => [],
-    }
+        _ => return .None,
+    })
 }
 
 /// What `module` makes of the answers. `.None` when no check has that name.

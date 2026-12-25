@@ -39,7 +39,7 @@ test "a check whose commands are too slow writes only ASCII where the terminal n
             let a = mdoctor.probe.Answers.new()
             for m in mdoctor.registry.of_kind(mdoctor.registry.modules(h.os), .Check) {
                 for p in probes(m.name, h) { a.say_timeout(p.key()) }
-                for p in follow_up(m.name, h, a) { a.say_timeout(p.key()) }
+                for p in follow_up(m.name, h, a) ?? [] { a.say_timeout(p.key()) }
             }
             let all = all_reports(h, a)
             let said = texts(all)
