@@ -26,9 +26,11 @@ test "each tool cleans one folder, which its command names" {
             ("Go", "/c/x", "env GOTOOLCHAIN=local GOPATH=/c/x GOMODCACHE=/c/x p clean -modcache"),
             ("Yarn", "/c/x", "env COREPACK_ENABLE_NETWORK=0 YARN_IGNORE_PATH=1 p cache clean --cache-folder /c/x"),
             ("CocoaPods", "/c/x", "env CP_CACHE_DIR=/c/x p cache clean --all"),
+            // `yay` instead of `p`: any other program with these words is refused.
+            ("yay", "/c/x", "yay -Scc --aur --noconfirm --builddir /c/x"),
         ]
         for (name, dir, want) in cases {
-            let .Ok(c) = tool(name).command("m", .Some("p"), dir) else { assert false }
+            let .Ok(c) = tool(name).command("m", .Some(if name == "yay" { "yay" } else { "p" }), dir) else { assert false }
             assert std.text.join(c.argv, " ") == want && c.probe().argv == c.argv && c.probe().cwd == "/" && !c.root
             assert c.folders[0] == dir && c.folders.len() == (if name == "pre-commit" { 2 } else { 1 }) && c.refused() is .None
         }
@@ -61,10 +63,73 @@ test "an option that turns off a check is refused, and one that skips a question
 
 test "root is only for a command that says so, and never asks for a password" {
     for line in ["sudo apt-get clean", "sudo -n apt-get clean", "env doas x", "su -c x"] { assert typed(line).refused() is .Some(why) && why.contains("without saying that it needs root") }
-    let c = typed("apt-get clean")
-    assert c.probe().argv == ["apt-get", "clean"]
-    c.root = true
-    assert c.refused() is .None && c.probe().argv == ["sudo", "-n", "apt-get", "clean"] && c.line() == "sudo -n apt-get clean"
+    let c = packaging(.Apt, APT)
+    assert c.refused() is .None && c.probe().argv[0..3].to_vec() == ["sudo", "-n", "/usr/bin/apt-get"] && c.line() == "sudo -n $APT"
+    // It gets time to end, because mdoctor can't kill what sudo started.
+    assert c.probe().grace_secs == 5 && typed("uv cache clean").probe().grace_secs == 0
+}
+
+priv const APT: str = "/usr/bin/apt-get -o APT::Get::Simulate=false -o RootDir= -o Dir::Cache::archives=/var/cache/apt/archives -o Dir::State::lists=/proc/mdoctor-none -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= clean"
+priv const PACMAN: str = "/usr/bin/timeout 600 /usr/bin/env -i PATH=/usr/bin LIBRARY=/usr/share/makepkg /usr/bin/paccache -r -k 3 --nocolor -c /var/cache/pacman/pkg"
+
+/// The command `line` with root for the package cache of `kind`.
+priv fn packaging(kind: mdoctor.packages.Kind, line: str) -> Command {
+    Command { root: true, module: kind.module(), item: .Some(Item { kind: .Package(kind), id: "", label: kind.label(), paths: [kind.folder()] }), ..typed(line) }
+}
+
+test "root and the programs of a package manager get only the words that clean the one cache" {
+    assert packaging(.Apt, APT).refused() is .None && packaging(.Pacman, PACMAN).refused() is .None
+    let others = [
+        "apt-get clean", "/usr/bin/apt-get clean", "$APT --yes", APT.replace(" clean", " autoclean"), APT.replace(" clean", " autoremove"), APT.replace("RootDir= ", "RootDir=/x "), APT.replace("/proc/mdoctor-none", ""), "apt-get autoremove", "apt remove x", "dpkg --purge x",
+        "pacman -Sc", "pacman -Rns x", "paccache -r", PACMAN.replace("-k 3", "-k 0"), PACMAN.replace("/var/cache/pacman/pkg", "/srv"), PACMAN.replace("-i ", ""), PACMAN.replace("timeout 600 ", "timeout 6 "), "$PACMAN -u", "rm -r /var/cache", "uv cache clean", "",
+    ]
+    for line in others {
+        for kind in [mdoctor.packages.Kind.Apt, .Pacman] {
+            assert packaging(kind, line).refused() is .Some(_)
+            assert Command { root: false, ..packaging(kind, line) }.refused() is .Some(_)
+        }
+        // Root without an item of this kind.
+        assert Command { root: true, ..typed(line) }.refused() is .Some(_) && Command { root: true, ..removing(line) }.refused() is .Some(_)
+    }
+    // The words of the other kind, without root, without the item, with another folder for the whitelist, and in another module.
+    assert packaging(.Apt, PACMAN).refused() is .Some(_) && packaging(.Pacman, APT).refused() is .Some(_)
+    for (kind, line) in [(mdoctor.packages.Kind.Apt, APT), (.Pacman, PACMAN)] {
+        let c = packaging(kind, line)
+        assert Command { root: false, ..c.clone() }.refused() is .Some(_) && Command { item: .None, ..c.clone() }.refused() is .Some(_) && Command { module: "caches", ..c.clone() }.refused() is .Some(_)
+        assert Command { item: .Some(Item { kind: .Package(kind), id: "", label: "x" }), ..c.clone() }.refused() is .Some(_)
+        assert typed(line).refused() is .Some(_) && removing(line).refused() is .Some(_)
+    }
+}
+
+test "a program that can remove a package is refused also behind env and timeout" {
+    for program in ["apt", "apt-get", "aptitude", "dpkg", "pacman", "paccache", "yay", "paru", "pamac"] {
+        for line in [
+            "$program x", "/usr/bin/$program x", "env $program x", "env A=1 $program x", "/usr/bin/env $program x", "/usr/bin/env -i PATH=/usr/bin $program x", "timeout 600 $program x", "/usr/bin/timeout 600 /usr/bin/env -i A=1 /usr/bin/$program x", "env timeout 5 $program",
+        ] { assert typed(line).refused() is .Some(why) && why.contains("for a package cache") }
+        // The word after an option can be its value or the program, so none is accepted.
+        for line in ["env -u A $program x", "/usr/bin/env --chdir / $program", "timeout -k 5 600 $program", "timeout -s KILL 5 $program", "timeout $program"] { assert typed(line).refused() is .Some(why) && why.contains("can't tell") }
+    }
+    // A folder or a volume may have that name.
+    assert typed("env UV_CACHE_DIR=/home/ada/.cache/yay uv cache clean").refused() is .None && removing("docker --host unix:///run/docker.sock volume rm pacman").refused() is .None
+}
+
+test "yay gets only the words that empty its one folder" {
+    let words = "yay -Scc --aur --noconfirm --builddir /c/yay"
+    let c = Command { folders: ["/c/yay"], filled: ["/c/yay"], ..typed(words) }
+    assert c.refused() is .None && !c.root
+    for line in ["yay -Scc --noconfirm --builddir /c/yay", "yay -Scc --aur --noconfirm", "$words --sudoloop", "yay -Rns x", "yay -Yc", words.replace("/c/yay", "/c/other"), "env A=1 $words", "paru -Scc --aur --noconfirm --builddir /c/yay"] { assert Command { folders: ["/c/yay"], ..typed(line) }.refused() is .Some(_) }
+    assert Command { root: true, ..c.clone() }.refused() is .Some(_) && Command { folders: ["/c/yay", "/c/x"], ..c.clone() }.refused() is .Some(_) && typed(words).refused() is .Some(_) && removing(words).refused() is .Some(_)
+}
+
+test "a command with root that fails names sudo as a possible reason, and another one doesn't" {
+    let failed = mdoctor.probe.Reply { started: true, code: 1, err: "sudo: a password is required" }
+    let late = mdoctor.probe.Reply { started: true, timed_out: true }
+    let c = packaging(.Apt, APT)
+    assert c.next_step(.Some(failed.clone())).starts_with("If sudo refused, run 'sudo -v' in this terminal first, then the cleanup again. ")
+    for r in [Option<mdoctor.probe.Reply>.None, .Some(late.clone()), .Some(mdoctor.probe.Reply { started: true, code: 0 }), .Some(mdoctor.probe.Reply {})] { assert !c.next_step(r).contains("sudo") }
+    assert !typed("uv cache clean").next_step(.Some(failed)).contains("sudo")
+    assert c.problem(late, 1, 1) == .Some("the command did not end within 10 minutes and was told to stop")
+    assert c.problem(mdoctor.probe.Reply { may_run: true, ..late }, 1, 1) == .Some("the command did not end within 10 minutes and was told to stop, but it may still run as root")
 }
 
 test "a refused command is blocked whatever the guard says" {
@@ -104,6 +169,18 @@ test "a folder that can't be read counts as one file" {
         assert removable(["/c"], [], 99) == 1 && removable(["/c/x/locked"], [], 99) == 1
         std.sys.write_text("/c/a", "x")?
         assert removable(["/c"], [], 99) == 2
+    }
+}
+
+test "files directly in the folder of yay don't count, because yay keeps them" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/c/empty")?
+        for f in ["vcs.json", "plain.txt"] { std.sys.write_text("/c/$f", "x")? }
+        std.sys.Fs.symlink("/c/empty", "/c/link")?
+        assert removable(["/c"], tool("yay").parts, 99) == 0 && removable(["/c"], [], 99) == 3
+        std.sys.Fs.make_dir_all("/c/foo/src")?
+        for f in ["PKGBUILD", "src/a"] { std.sys.write_text("/c/foo/$f", "x")? }
+        assert removable(["/c"], tool("yay").parts, 99) == 2
     }
 }
 

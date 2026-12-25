@@ -97,6 +97,8 @@ pub fn modules(os: mdoctor.host.Os) -> Vec<Module> {
     if mac { add(mut m, .Clean, "xcode", "Software", .High, "Xcode DerivedData, old archives, simulator caches, unavailable simulators") }
     add(mut m, .Clean, "dev_caches", "Software", .Med, "Developer package caches, Homebrew, unused Docker data")
     add(mut m, .Clean, "reclaim", "Software", .High, "Stopped Docker containers, unused images")
+    if os == mdoctor.host.Os.Debian { add(mut m, .Clean, "apt", "Software", .Low, "Package cache of APT; only lists unused packages") }
+    if os == mdoctor.host.Os.Arch { add(mut m, .Clean, "pacman", "Software", .Med, "Old versions in the cache of pacman; only lists unused packages") }
 
     add(mut m, .Fix, "dns", "System", .Low, "Flush DNS cache")
     if mac {

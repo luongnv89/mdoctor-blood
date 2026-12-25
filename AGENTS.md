@@ -23,6 +23,7 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 | `src/tools.blood` | The commands of tools that clean their own cache, and the rules for them |
 | `src/docker.blood` | Finds the containers, images, build cache and volumes of Docker that nothing uses, and their commands |
 | `src/homebrew.blood` | Asks Homebrew what it would remove, and holds its two commands |
+| `src/packages.blood` | Looks at the package caches of apt and pacman, lists unused packages, and holds the only two commands with `sudo` |
 | `src/simulators.blood` | Finds the simulators of Xcode that can go, and their commands |
 | `src/cleanup_log.blood` | Records what a forced cleanup did, in a file of limited size |
 | `src/benchmark.blood` | The speed tests |
@@ -40,7 +41,8 @@ mdoctor rewritten in Blood. `package.blood` pins the compiler. Run `blood guide`
 
 - Only `Guard.remove` in `src/safety.blood` may call `remove_tree`. CI checks this.
 - Clean through the tool's own command where it has one. Add it to `src/tools.blood` under the rules at the top of that file. `docs/safety.md` says why a cache has no command.
-- A test never starts a tool. Put a layer in place of `mdoctor.probe.Solo`, such as `Recorder` in `src/main_tests.blood`, and in place of `mdoctor.probe.Batch`, which asks Docker, Homebrew and simctl. Try a command by hand only with `env -i HOME=…` and a throw-away folder.
+- A test never starts a tool. Put a layer in place of `mdoctor.probe.Solo`, such as `Recorder` in `src/main_tests.blood`, and in place of `mdoctor.probe.Batch`, which asks Docker, Homebrew, simctl and the package managers. Try a command by hand only with `env -i HOME=…` and a throw-away folder.
+- Root gets only the exact words in `src/packages.blood`. No command removes a package of the system. Try package managers and `sudo` only in a container.
 - Never run `mdoctor clean --force` on a real home directory to test it. Use `std.sys.MemFs` in a test, or a container.
 - A change to `src/safety.blood` needs a test for what it refuses.
 - Checks only read. They must not change the machine, use `sudo` or start a process themselves.

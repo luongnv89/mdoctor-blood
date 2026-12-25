@@ -11,7 +11,7 @@ priv fn ctx(os: mdoctor.host.Os, running: Vec<str>) -> Context {
     for t in tools {
         if !t.programs.is_empty() { programs.insert(t.name.clone(), t.programs[0].clone()) }
     }
-    Context { host, running: .Some(running.clone()), homebrew: mdoctor.homebrew.Found { installed: true }, tools, programs, dev_caches: true, reclaim: true, docker: mdoctor.docker.Found {}, simulators: mdoctor.simulators.Found {}, now_ns: NOW, days: .None }
+    Context { host, running: .Some(running.clone()), homebrew: mdoctor.homebrew.Found { installed: true }, tools, programs, dev_caches: true, reclaim: true, docker: mdoctor.docker.Found {}, simulators: mdoctor.simulators.Found {}, packages: .None, now_ns: NOW, days: .None }
 }
 
 priv fn put(path: str, age_days: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -372,6 +372,41 @@ test "dev_caches plans the command of each tool that has something to clean" {
             "env CP_CACHE_DIR=$HOME/Library/Caches/CocoaPods pod cache clean --all",
         ]
         assert p.skipped.len() == 2 && left(p)[0].starts_with("$HOME/.local/share/pnpm/store: 'pnpm store prune' ") && left(p)[1].starts_with("$HOME/miniconda3/pkgs: 'conda clean --all' ")
+    }
+}
+
+test "the folder of yay is left alone while yay or makepkg runs, or when nobody can tell" {
+    for (running, why) in [
+        (Option<Vec<str>>.Some(["COMM", "init"]), ""), (.Some(["COMM", "yay"]), "yay is running"), (.Some(["COMM", "makepkg"]), "makepkg is running"), (.Some(["COMM", "yayx", "pip3", "uv"]), ""), (.None, "can't tell whether yay is running"),
+    ] {
+        provide { std.sys.MemFs } {
+            for f in [".cache/yay/foo/PKGBUILD", ".cache/yay/vcs.json", ".cache/uv/a"] { put("$HOME/$f", 0)? }
+            let c = ctx(.Arch, [])
+            c.running = running.clone()
+            let p = Plan.new()
+            plan("dev_caches", c, mut p)
+            assert commands(p).contains("yay -Scc --aur --noconfirm --builddir $HOME/.cache/yay") == why.is_empty() && commands(p).len() == (if why.is_empty() { 2 } else { 1 })
+            assert left(p) == (if why.is_empty() { [] } else { ["$HOME/.cache/yay: $why"] })
+            // No other module takes it instead.
+            for m in ["caches", "browser", "trash"] { plan(m, c, mut p) }
+            assert !(p.targets.any { t => t.path.contains("yay") })
+        }
+    }
+    // Files that yay keeps are nothing to clean.
+    provide { std.sys.MemFs } {
+        put("$HOME/.cache/yay/vcs.json", 0)?
+        let p = Plan.new()
+        plan("dev_caches", ctx(.Arch, ["COMM", "yay"]), mut p)
+        assert p.commands.is_empty() && left(p).is_empty()
+    }
+}
+
+test "the cache of paru goes with caches like any other folder" {
+    provide { std.sys.MemFs } {
+        put("$HOME/.cache/paru/clone/foo/PKGBUILD", 0)?
+        let p = Plan.new()
+        for m in ["caches", "dev_caches"] { plan(m, ctx(.Arch, ["COMM", "init"]), mut p) }
+        assert paths(p) == ["$HOME/.cache/paru"] && p.commands.is_empty()
     }
 }
 

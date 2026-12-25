@@ -12,7 +12,7 @@
 /// 4. No option turns off a check of the tool. One that only skips a question is allowed: the user has
 ///    answered mdoctor.
 /// 5. A command that needs root says so in `root`. It then gets `sudo -n`, which fails instead of
-///    asking for a password. None needs it yet.
+///    asking for a password. Only the two commands of `mdoctor.packages` may have it.
 /// 6. A tool that is missing, fails or removes nothing is reported. mdoctor never deletes the files
 ///    instead.
 ///
@@ -49,6 +49,15 @@
 ///   down and in this home folder. It looks again right before the command, because nobody could try whether
 ///   simctl refuses a simulator that runs.
 /// - A simctl that doesn't answer, or a command that is stopped, ends all of them for this run.
+///
+/// The package caches of apt and pacman belong to root. For such an `Item`:
+///
+/// - Its command is one of two, word for word. It names the folder in a way that wins over root's settings (rule 1).
+/// - `Guard.allows` refuses all of `/var`, and that stays so (rule 3). In its place stand `Guard.allows_item`, the
+///   whitelist, which judges the folder, and `mdoctor.packages`, which refuses a folder with a link in its place or
+///   above it. It looks again right before the command.
+/// - No command removes a package of the system. Of the programs that can, `Command.refused` accepts only apt-get,
+///   paccache and yay, each with exactly the words that empty its one folder.
 namespace mdoctor.tools
 
 /// Files that a command removes.
@@ -58,6 +67,8 @@ pub struct Part {
     pub dir: str
     /// How their names end. Empty: any name.
     pub ending: str = ""
+    /// Only what is in a folder there, not the files directly in it.
+    pub nested: bool = false
 }
 
 /// A program that has a command to clean its own cache.
@@ -74,6 +85,8 @@ pub struct Tool {
     pub parts: Vec<Part> = []
     /// The command for the user, and why mdoctor doesn't run it.
     by_hand: str = ""
+    /// The programs that work in its folders. While one runs, they are left alone.
+    pub busy: Vec<str> = []
 }
 
 /// What an item is, by the tool that removes it.
@@ -82,6 +95,7 @@ pub enum Kind {
     Docker(mdoctor.docker.Kind)
     Homebrew(mdoctor.homebrew.Kind)
     Simulator(mdoctor.simulators.Kind)
+    Package(mdoctor.packages.Kind)
 }
 
 /// Something with a name that a tool removes, instead of files in a folder.
@@ -167,6 +181,14 @@ pub fn all(h: mdoctor.host.Host, set: Map<str, str>) -> Vec<Tool> {
             folders: places(h, [".cache/yarn"], ["Library/Caches/Yarn"], [set.lookup("YARN_CACHE_FOLDER") ?? "", under(shared, "yarn")])
         },
         Tool {
+            name: "yay"
+            programs: ["yay"]
+            folders: places(h, [".cache/yay"], [], [under(shared, "yay")])
+            what: "build folders of AUR packages"
+            parts: [Part { dir: "", nested: true }]
+            busy: ["yay", "makepkg"]
+        },
+        Tool {
             name: "pnpm"
             programs: []
             folders: places(h, [".local/share/pnpm/store"], ["Library/pnpm/store"], [])
@@ -247,9 +269,13 @@ priv fn Tool.argv(t: Tool, program: str, f: str) -> Vec<str> {
         // Neither Corepack nor the setting yarn-path may put another Yarn in its place.
         "Yarn" => ["env", "COREPACK_ENABLE_NETWORK=0", "YARN_IGNORE_PATH=1", program.clone(), "cache", "clean", "--cache-folder", f.clone()],
         "CocoaPods" => ["env", "CP_CACHE_DIR=$f", program.clone(), "cache", "clean", "--all"],
+        "yay" => yay(program, f),
         _ => [],
     }
 }
+
+/// The only words for yay. Without `--aur` it would also start `sudo pacman`.
+priv fn yay(program: str, f: str) -> Vec<str> { [program.clone(), "-Scc", "--aur", "--noconfirm", "--builddir", f.clone()] }
 
 /// How many files in `dirs` are among `parts`, counted up to `limit`. Links count, and are not
 /// followed. A folder in them that can't be read counts as one file, because something can be in it.
@@ -259,6 +285,7 @@ pub fn removable(dirs: Vec<str>, parts: Vec<Part>, limit: u64) -> u64 needs { st
     for d in dirs {
         for part in every {
             let todo: Vec<str> = [if part.dir.is_empty() { d.clone() } else { "$d/${part.dir}" }]
+            let top = true
             while todo.try_pop() is .Some(dir) {
                 let found = try { std.sys.Fs.list(dir)? } catch {
                     std.sys.IoError { kind: .NotFound, .. } => [],
@@ -268,42 +295,72 @@ pub fn removable(dirs: Vec<str>, parts: Vec<Part>, limit: u64) -> u64 needs { st
                     },
                 }
                 for e in found {
-                    if e.kind is .Dir { todo.push("$dir/${e.name}") } else if e.name.ends_with(part.ending) { n += 1 }
+                    if e.kind is .Dir { todo.push("$dir/${e.name}") } else if e.name.ends_with(part.ending) && !(part.nested && top) { n += 1 }
                     if n >= limit { return n }
                 }
+                top = false
             }
         }
     }
     n
 }
 
-/// The program that `c` starts: the first word that is neither `env` nor a variable for it.
-priv fn Command.program(c: Command) -> str {
-    let word = c.argv.find { w => w != "env" && !w.contains("=") } ?? ""
-    std.path.file_name(word) ?? ""
+/// The program that `c` starts, also behind `env` and `timeout`. `.None` when these have an option that isn't known: the
+/// word after it can be its value or the program.
+priv fn Command.program(c: Command) -> Option<str> {
+    let behind = false
+    let i: u64 = 0
+    while i < c.argv.len() {
+        let word = c.argv[i].clone()
+        i += 1
+        if behind && (word == "-i" || word.contains("=")) { continue }
+        if behind && word.starts_with("-") { return .None }
+        let name = std.path.file_name(word) ?? ""
+        if name != "env" && name != "timeout" { return .Some(name) }
+        behind = true
+        if name == "timeout" {
+            if i == c.argv.len() || mdoctor.text.digits(c.argv[i]) is .None { return .None }
+            i += 1
+        }
+    }
+    .None
 }
 
 /// Programs that give root.
 priv const BECOME_ROOT: [str; 3] = ["sudo", "doas", "su"]
+
+/// Programs that can remove an installed package.
+priv const PACKAGE_PROGRAMS: [str; 9] = ["apt", "apt-get", "aptitude", "dpkg", "pacman", "paccache", "yay", "paru", "pamac"]
+
+/// Whether `c` is, word for word, the one command that `mdoctor.packages` has for its item, or that of yay for its one folder.
+priv fn Command.cleans_packages(c: Command) -> bool {
+    if c.item is .Some(item) { return c.root && item.kind is .Package(kind) && c.module == kind.module() && c.argv == kind.words() && item.paths == [kind.folder()] }
+    !c.root && c.folders.len() == 1 && c.argv == yay("yay", c.folders[0])
+}
 
 /// Why mdoctor doesn't run `c` whatever its folders are. The options that turn off a check are called
 /// `--force` in npm, uv and pnpm, and `--force-pkgs-dirs` in conda. Only `docker builder prune` may
 /// have one, in exactly the form that mdoctor gives it: there it skips the question. An image must be
 /// removed with `--no-prune`, or Docker also removes others that the preview doesn't name. Homebrew gets
 /// no other words than those that `mdoctor.homebrew` has for the item, and simctl none but those that delete the
-/// one simulator of the item.
+/// one simulator of the item. The same goes for root and for the programs that can remove a package.
 pub fn Command.refused(c: Command) -> Option<str> {
+    if c.cleans_packages() { return .None }
+    let .Some(program) = c.program() else { return .Some("mdoctor can't tell which program it starts") }
+    let package = c.item is .Some(item) && item.kind is .Package(_)
+    if package || (PACKAGE_PROGRAMS.any { p => p == program }) { return .Some("it is not a command that mdoctor has for a package cache") }
+    if c.root { return .Some("it is not a command that may have root") }
     let udid: Option<str> = if c.item is .Some(item) && item.kind is .Simulator(_) { .Some(item.id.clone()) } else { .None }
     let one = udid is .Some(id) && mdoctor.simulators.valid(id) && c.words() == mdoctor.simulators.words(id)
-    if (udid is .Some(_) || c.program() == "xcrun" || c.program() == "simctl") && !one { return .Some("it is not a command that mdoctor has for one simulator") }
+    if (udid is .Some(_) || program == "xcrun" || program == "simctl") && !one { return .Some("it is not a command that mdoctor has for one simulator") }
     if c.argv.len() > 4 && c.argv[4].starts_with("unix://") && c.argv == mdoctor.docker.prune_words(c.argv[4]) { return .None }
     if c.item is .Some(item) && item.kind == .Docker(.Image) && (c.argv.len() < 7 || c.argv[5] != mdoctor.docker.NO_PRUNE) { return .Some("without '${mdoctor.docker.NO_PRUNE}' it can remove more than one image") }
     let brew: Vec<str> = if c.item is .Some(item) && item.kind is .Homebrew(kind) { kind.words() } else { [] }
-    if (!brew.is_empty() || c.program() == "brew") && c.argv != brew { return .Some("it is not a command that mdoctor has for Homebrew") }
+    if (!brew.is_empty() || program == "brew") && c.argv != brew { return .Some("it is not a command that mdoctor has for Homebrew") }
     for word in c.argv {
         if word == "-f" || word.starts_with("--force") { return .Some("'$word' turns off a check of the tool") }
-        for program in BECOME_ROOT {
-            if word == program { return .Some("it uses '$word' without saying that it needs root") }
+        for name in BECOME_ROOT {
+            if word == name { return .Some("it uses '$word' without saying that it needs root") }
         }
     }
     .None
@@ -373,15 +430,32 @@ priv fn quoted(w: str) -> str {
 /// How long a command may take: 10 minutes.
 priv const SECS: u64 = 600
 
+/// How long a command with root gets to end when it is stopped.
+priv const GRACE_SECS: u64 = 5
+
 /// The command to start. It runs in `/`, so that no project file changes what the tool does.
-pub fn Command.probe(c: Command) -> mdoctor.probe.Probe { mdoctor.probe.Probe { argv: c.words(), secs: SECS, cwd: "/" } }
+pub fn Command.probe(c: Command) -> mdoctor.probe.Probe { mdoctor.probe.Probe { argv: c.words(), secs: SECS, cwd: "/", grace_secs: if c.root { GRACE_SECS } else { 0 } } }
+
+/// What is said about a command with root that was told to stop and didn't end.
+pub const MAY_RUN: str = "it may still run as root"
+
+/// What the user can do after `c` failed with the reply `r`, which is `.None` when it was interrupted.
+pub fn Command.next_step(c: Command, r: Option<mdoctor.probe.Reply>) -> str {
+    let look = "Run the preview again to see what is left"
+    if !c.root { return if c.item is .Some(_) { "$look, or the command yourself to see all it says." } else { "Run the command yourself to see all it says. Part of the folder may already be gone." } }
+    let .Some(x) = r else { return "$look." }
+    if x.may_run { return "Wait until it has ended. ${look}." }
+    // sudo doesn't say in a way that a program can read that it was sudo itself that failed.
+    if x.started && !x.timed_out && x.code != 0 { return "If sudo refused, run 'sudo -v' in this terminal first, then the cleanup again. If another program is using the packages, wait until it has ended. $look." }
+    "$look, or the command yourself to see all it says."
+}
 
 /// What went wrong in a run of `c`, or `.None` when it did its work. `before` and `after` are the
 /// numbers of removable files, or how much of an item is left: a tool can end without an error and have
 /// cleaned nothing.
 pub fn Command.problem(c: Command, r: mdoctor.probe.Reply, before: u64, after: u64) -> Option<str> {
     if !r.started { return .Some("the command could not be started") }
-    if r.timed_out { return .Some("the command was stopped after ${SECS / 60} minutes") }
+    if r.timed_out { return .Some(if c.root { "the command did not end within ${SECS / 60} minutes and was told to stop${if r.may_run { ", but $MAY_RUN" } else { "" }}" } else { "the command was stopped after ${SECS / 60} minutes" }) }
     if r.code != 0 {
         let brew = c.item is .Some(item) && item.kind is .Homebrew(_)
         return .Some("the command failed: ${mdoctor.view.plain(if brew { mdoctor.homebrew.complaint(c.probe(), r) } else { mdoctor.probe.complaint(c.probe(), r) })}")
