@@ -300,6 +300,20 @@ priv fn before_star(p: str) -> str {
     if slash == 0 { "/" } else { p[0..slash].clone() }
 }
 
+/// Whether nothing is at `path`, which was not found. A link that leads nowhere, there or above it, is something: its
+/// disk can be missing.
+pub fn missing(path: str) -> bool needs { std.sys.Fs } {
+    let p = path.clone()
+    while true {
+        match try std.sys.Fs.lstat(p) {
+            .Ok(st) => return !(st.kind is .Symlink) || (try std.sys.Fs.list(p)) is .Ok(_),
+            .Err(e) => if !(e.kind is .NotFound) { return false },
+        }
+        p = std.path.parent(p) ?? "/"
+    }
+    false
+}
+
 /// Reads the whitelist at `file`. A file that isn't there is an empty whitelist; one that can't be
 /// read or understood sets `problem`.
 pub fn Guard.open(home: str, file: str) -> Guard needs { std.sys.Fs } {
@@ -317,7 +331,10 @@ pub fn Guard.open(home: str, file: str) -> Guard needs { std.sys.Fs } {
     for d in MODEL_STORES { usual.push("$home/$d") }
     g.keep_models(usual)
     let text = try {
-        if !std.sys.Fs.exists(file)? { return g }
+        if !std.sys.Fs.exists(file)? {
+            if !missing(file) { g.problem = .Some("whitelist $file: a folder above it is a link that leads nowhere") }
+            return g
+        }
         std.sys.Fs.read_text(file)?
     } catch {
         std.sys.IoError { kind, .. } => {

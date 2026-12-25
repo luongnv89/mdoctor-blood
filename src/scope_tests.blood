@@ -123,7 +123,7 @@ test "a pattern keeps a folder also with odd slashes, through a link, and for so
         for home in [HOME.clone(), "$HOME/"] {
             for pattern in [
                 "~/code/keep/", "~/code/keep//", "~/code//keep/*", "~//code/keep/*", "~/code/./keep/*", "$HOME/code/keep/", "*/keep/", "~/code/keep/app/node_modules/left-pad", "*/keep/*/node_modules/.cache*",
-                "*/keep/*/NODE_MODULES/x/node_modules/y",
+                "*/keep/*/NODE_MODULES/x/node_modules/y", "*/keep/*/node_modules*/x",
             ] {
                 let _ = written("EXCLUDE_GLOB=$pattern\n")?
                 let s = open(home, "")
@@ -132,7 +132,7 @@ test "a pattern keeps a folder also with odd slashes, through a link, and for so
             }
         }
         // The example in the file that the original makes.
-        assert written("EXCLUDE_GLOB=*node_modules/.cache*\n")?.excludes(kept)
+        assert written("EXCLUDE_GLOB=*node_modules/.cache*\n")?.excludes(kept) && written("EXCLUDE_GLOB=/\n")?.excludes(kept)
         for pattern in ["~/proj/keep/*", "~/proj/keep", "~/proj/k*", "~/proj/keep/node_modules/x"] {
             let s = written("EXCLUDE_GLOB=$pattern\n")?
             for d in ["disk/co[de", "proj"] { assert s.excludes("$HOME/$d/keep/node_modules") && !s.excludes("$HOME/$d/app/node_modules") }
@@ -185,6 +185,18 @@ test "a scope file that can't be read is a problem, and only the usual one may b
         std.sys.Fs.remove(USUAL)?
         std.sys.Fs.write(USUAL, [69, 255, 10])?
         assert open(HOME, "").problem == .Some("scope file $USUAL: not UTF-8 text")
+    }
+    // A folder above the file is such a link. One that leads somewhere is fine.
+    for link in [".config", ".config/mdoctor"] {
+        for (to, bad) in [("/mnt/gone", true), ("/mnt/there", false)] {
+            provide { std.sys.MemFs } {
+                folders(["code"])?
+                std.sys.Fs.make_dir_all("/mnt/there")?
+                if link != ".config" { std.sys.Fs.make_dir_all("$HOME/.config")? }
+                std.sys.Fs.symlink(to, "$HOME/$link")?
+                assert (open(HOME, "").problem is .Some(_)) == bad
+            }
+        }
     }
     provide { std.sys.MemFs, std.sys.Fs.Secret } { assert written("")?.problem == .Some("scope file $USUAL: ${std.sys.IoKind.Denied.message()}") }
 }

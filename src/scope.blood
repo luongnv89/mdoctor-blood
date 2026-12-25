@@ -56,7 +56,7 @@ pub fn Scope.excludes(s: Scope, path: str) -> bool {
         if (s.globs.any { g => g.matches(part) }) { return true }
         end = std.text.rfind(part, "/") ?? 0
     }
-    false
+    s.globs.any { g => g.matches("/") }
 }
 
 /// Reads the scope file: the one that the user's `setting` names, or the usual one if that is empty. Only the
@@ -68,9 +68,7 @@ pub fn open(written_home: str, setting: str) -> Scope needs { std.sys.Fs } {
     let s = Scope {}
     let text = try { std.sys.Fs.read_text(file)? } catch {
         std.sys.IoError { kind, .. } => {
-            // A link that leads nowhere is not a missing file: its disk can be missing.
-            let missing = kind is .NotFound && (try std.sys.Fs.lstat(file)) is .Err(_)
-            if !missing || !setting.is_empty() {
+            if !setting.is_empty() || !(kind is .NotFound) || !mdoctor.safety.missing(file) {
                 s.problem = .Some("scope file $file: ${kind.message()}")
                 return s
             }
@@ -194,8 +192,9 @@ priv fn patterns(text: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
     let plain = std.path.normalize(text)
     let v: Vec<str> = [plain.clone()]
     // `node_modules` goes as a whole or not at all, so what keeps something in it keeps all of it.
-    let inside = std.text.ascii_lower_str(plain).find("node_modules/") ?? plain.len()
-    if inside < plain.len() { v.push(plain[0..inside + "node_modules".len()].clone()) }
+    let name = std.text.ascii_lower_str(plain).find("node_modules") ?? plain.len()
+    let rest = plain[name..].find("/") ?? 0
+    if rest > 0 { v.push(plain[0..name + rest].clone()) }
     for p in v.clone() {
         if resolved(p) is .Some(real) { v.push(real) }
     }

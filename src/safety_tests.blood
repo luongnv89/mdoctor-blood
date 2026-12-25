@@ -594,3 +594,18 @@ test "links, the whitelist and the scope file keep node_modules" {
         assert all.remove("$HOME/.cache/x", .Force) == Outcome.Removed
     }
 }
+
+test "a whitelist behind a link that leads nowhere is a problem, not a missing file" {
+    for link in [".config", ".config/mdoctor"] {
+        for (to, bad) in [("/mnt/gone", true), ("/mnt/there", false)] {
+            provide { std.sys.MemFs } {
+                for d in ["$HOME/.cache/app", "/mnt/there"] { std.sys.Fs.make_dir_all(d)? }
+                if link != ".config" { std.sys.Fs.make_dir_all("$HOME/.config")? }
+                std.sys.Fs.symlink(to, "$HOME/$link")?
+                let g = Guard.open(HOME, LIST)
+                assert (g.problem is .Some(_)) == bad
+                assert g.remove("$HOME/.cache/app", .Force) == (if bad { Outcome.Refused(.BadWhitelist) } else { Outcome.Removed })
+            }
+        }
+    }
+}

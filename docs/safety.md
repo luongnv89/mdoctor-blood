@@ -94,7 +94,7 @@ mdoctor doesn't know a folder that you set only in a settings file of the tool, 
 
 ### Old node_modules
 
-> **"Old" doesn't mean unused.** The date is that of the last change in the `node_modules` folder itself, such as a new package. A project that you use every day is listed too if its packages stayed the same for more than 30 days.
+> **"Old" doesn't mean unused.** What counts is when packages were last installed or removed: the newest date of the `node_modules` folder, of the folders in it whose name starts with `@`, and of the files and folders in it whose name starts with a dot. A project that you use every day is listed too if its packages stayed the same for more than 30 days.
 
 `dev_caches` deletes the folders called `node_modules` in your projects that were not changed for more than 30 days. `DAYS_OLD_NODE_MODULES=60` changes that number. `npm install`, or the same command of your package manager, brings the packages back. It can install newer versions if the project has no lock file, and it needs a network. What you changed by hand in `node_modules` is gone for good.
 
@@ -121,7 +121,7 @@ EXCLUDE_GLOB=*important*/node_modules*
 ```
 
 - **`INCLUDE_PATH` replaces the usual folders.** Give each folder a line of its own. It must be in your home folder. One that is missing, is elsewhere or is a link is not searched, and the preview gives the reason.
-- **`EXCLUDE_GLOB` is compared with the full path,** such as `/home/ada/work/app/node_modules`. `*` stands for any text, also with a `/`, `?` for one character, and `[a-z]` for one of these. A pattern that matches a folder keeps everything in it, and upper and lower case are the same. A pattern for something in `node_modules` keeps the whole folder, so `*node_modules/.cache*` keeps all of them. Links in front of the first `*`, `?` or `[` are followed. The original does none of this: it compares only the path of `node_modules` itself. The preview shows what is kept with "kept by your scope file".
+- **`EXCLUDE_GLOB` is compared with the full path,** such as `/home/ada/work/app/node_modules`. `*` stands for any text, also with a `/`, `?` for one character, and `[a-z]` for one of these. A pattern that matches a folder keeps everything in it, and upper and lower case are the same. A pattern that names something behind `node_modules/` keeps the whole folder, so `*node_modules/.cache*` keeps all of them. Links in front of the first `*`, `?` or `[` are followed. The original does none of this: it compares only the path of `node_modules` itself. The preview shows what is kept with "kept by your scope file".
 - **Start a path with `/` or `~/`,** and a pattern with one of these or with `*`. Don't use quotes or `$HOME`.
 - **Lines that start with `#` are comments.** Behind a path or a pattern, a comment becomes part of it.
 - **A file that mdoctor can't read or understand stops every cleanup,** with status 1 and the line that is wrong. The same goes if `MDOCTOR_CLEANUP_SCOPE_FILE` names a file that doesn't exist. Without the usual file, the usual folders are searched.
@@ -378,7 +378,7 @@ These mistakes give no message, and nothing is protected:
 
 The other rules:
 
-- Start a path with `/` or `~/`. mdoctor doesn't understand `$HOME`, and cleans nothing until such a line is fixed. The same goes for a file that it can't read.
+- Start a path with `/` or `~/`. mdoctor doesn't understand `$HOME`, and cleans nothing until such a line is fixed. The same goes for a file that it can't read, or one behind a link that leads nowhere.
 - A path protects itself and everything in it. mdoctor deletes a listed item as a whole or not at all, and runs a tool's command only if nothing in its folder is protected, so `~/.cache/whisper/base.pt` protects all of `~/.cache/whisper`.
 - A `*` protects the whole folder that holds it: `~/.cache/whis*` protects all of `~/.cache`.
 - Upper and lower case are the same.

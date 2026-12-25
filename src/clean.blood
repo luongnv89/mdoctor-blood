@@ -6,15 +6,14 @@ namespace mdoctor.clean
 pub struct Target {
     pub module: str
     pub path: str
-    /// It must still be older than this many days when its turn comes. `.None`: that was only asked for the plan.
+    /// For `node_modules`: it must still be unchanged for this many days when its turn comes.
     pub days: Option<u64> = .None
 }
 
 /// Why `t` must stay although it was old enough for the plan: something changed in it since.
 pub fn Target.why_kept(t: Target, now_ns: i64) -> Option<str> needs { std.sys.Fs } {
     let .Some(days) = t.days else { return .None }
-    let .Some(st) = (try std.sys.Fs.lstat(t.path)).ok() else { return .None }
-    if older_than(days, st, now_ns) { .None } else { .Some(CHANGED.clone()) }
+    if untouched(t.path, days, now_ns) || !(std.sys.Fs.exists(t.path) ?? true) { .None } else { .Some(CHANGED.clone()) }
 }
 
 /// A path that is left alone, and why.
@@ -283,6 +282,21 @@ priv fn old_dirs(module: str, dir: str, days: u64, c: Context, mut p: Plan) need
 pub const NODE_MODULES_DAYS: u64 = 30
 priv const PROJECT_DEPTH: u64 = 5
 
+/// Whether nothing was installed in the `node_modules` folder `path` for more than `days` days. A package of a scope
+/// such as `@types` changes only the folder of that scope, and package managers note what they did in a file whose
+/// name starts with a dot. When it can't tell, the answer is no.
+priv fn untouched(path: str, days: u64, now_ns: i64) -> bool needs { std.sys.Fs } {
+    try {
+        if !older_than(days, std.sys.Fs.lstat(path)?, now_ns) { return false }
+        for e in std.sys.Fs.list(path)? {
+            if (e.name.starts_with("@") || e.name.starts_with(".")) && !older_than(days, std.sys.Fs.lstat("$path/${e.name}")?, now_ns) { return false }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 /// The `node_modules` folders in the projects that were not changed for a long time. The folder of a project can
 /// hold anything, so the general age limit can only make this one longer.
 priv fn old_node_modules(c: Context, mut p: Plan) needs { std.sys.Fs } {
@@ -297,7 +311,7 @@ priv fn old_node_modules(c: Context, mut p: Plan) needs { std.sys.Fs } {
                 let inner = "$rest/${e.name}"
                 if e.name == "node_modules" {
                     let path = "${r.path}$inner"
-                    if older(c, path, limit) { p.targets.push(Target { module: "dev_caches", path, days: .Some(limit) }) }
+                    if untouched(path, limit, c.now_ns) { p.targets.push(Target { module: "dev_caches", path, days: .Some(limit) }) }
                 } else if depth < PROJECT_DEPTH && r.reaches(inner) { todo.push((inner, depth + 1)) }
             }
         }

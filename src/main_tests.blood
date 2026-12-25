@@ -620,12 +620,32 @@ test "links and whitelisted folders keep node_modules, and the rest goes" {
     }
 }
 
-/// While mdoctor deletes the npm cache's file, the user installs a package in `code/busy`.
+test "a new package that leaves the date of node_modules alone still counts as a change" {
+    // npm changes only these when it adds a second package of a scope.
+    for (entry, stays) in [("@types/node", true), (".package-lock.json", true), ("other/@types", false)] {
+        provide { Machine } {
+            packages(["code/app"], 40)?
+            let dir = "/home/ada/code/app/node_modules"
+            let old = std.sys.FileTime.At(std.sys.Fs.lstat(dir)?.modified)
+            for e in ["@types/react", "other/x"] { std.sys.Fs.make_dir_all("$dir/$e")? }
+            for d in ["@types", "other"] { std.sys.Fs.set_times("$dir/$d", old, old)? }
+            let now = std.sys.FileTime.At(std.sys.Clock.wall())
+            std.sys.Fs.make_dir_all("$dir/$entry")?
+            std.sys.Fs.set_times("$dir/${std.path.parent(entry) ?? entry}", now, now)?
+            std.sys.Fs.set_times(dir, old, old)?
+            assert cleaned("clean --force --yes -m dev_caches", "", false)?.status == 0
+            assert installed(["code/app"]).is_empty() != stays
+        }
+    }
+}
+
+/// While mdoctor deletes the npm cache's file, the user installs a package in `code/busy` and one of a scope that is
+/// already there in `code/scoped`.
 priv layer std.sys.Fs.AtWork: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
     fn remove_tree(path: str) fails { std.sys.IoError } {
         if path == CACHED {
             let now = std.sys.FileTime.At(std.sys.Clock.wall())
-            std.sys.Fs.set_times("/home/ada/code/busy/node_modules", now, now)?
+            for d in ["busy/node_modules", "scoped/node_modules/@types"] { std.sys.Fs.set_times("/home/ada/code/$d", now, now)? }
         }
         std.sys.Fs.remove_tree(path)?
     }
@@ -634,10 +654,14 @@ priv layer std.sys.Fs.AtWork: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
 
 test "node_modules that change during the cleanup stay" {
     provide { Machine, std.sys.Fs.AtWork } {
-        packages(["code/busy", "code/old"], 40)?
+        packages(["code/busy", "code/old", "code/scoped"], 40)?
+        let scoped = "/home/ada/code/scoped/node_modules"
+        let old = std.sys.FileTime.At(std.sys.Fs.lstat(scoped)?.modified)
+        std.sys.Fs.make_dir_all("$scoped/@types/react")?
+        for d in ["$scoped/@types", scoped.clone()] { std.sys.Fs.set_times(d, old, old)? }
         let r = cleaned("clean --force --yes -m dev_caches", "", false)?
-        assert r.status == 0 && !r.npm && installed(["code/busy", "code/old"]) == ["code/busy"]
-        assert logged(r)?.contains("1970-01-01T00:00:00Z dev_caches /home/ada/code/busy/node_modules skipped: changed since the preview")
+        assert r.status == 0 && !r.npm && installed(["code/busy", "code/old", "code/scoped"]) == ["code/busy", "code/scoped"]
+        for n in ["busy", "scoped"] { assert logged(r)?.contains("1970-01-01T00:00:00Z dev_caches /home/ada/code/$n/node_modules skipped: changed since the preview") }
     }
 }
 
