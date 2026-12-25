@@ -386,6 +386,7 @@ priv fn rank(x: mdoctor.tools.Command) -> u64 {
         .Homebrew(.Autoremove) => 6,
         .Simulator(.Unavailable) => 7,
         .Simulator(.OldRuntime) => 8,
+        .Package(_) => 9,
     }
 }
 
@@ -445,8 +446,11 @@ pub fn notes(p: Paint, list: Vec<mdoctor.clean.Note>) -> str {
         let to = from
         while to < list.len() && list[to].heading == heading { to += 1 }
         let remark = p.own(list[from].remark)
-        if p.styled {
-            out.push(boxed(p, heading, ["Size", if is_path(list[from].path) { "Path" } else { "What" }], [[aligned(list[i].size), named(list[i].path)] for i in from..to], [tinted(.Dim, remark)]))
+        let what = if is_path(list[from].path) { "Path" } else { "What" }
+        if p.styled && list[from].size.is_empty() {
+            out.push(boxed(p, heading, [what], [[named(list[i].path)] for i in from..to], [tinted(.Dim, remark)]))
+        } else if p.styled {
+            out.push(boxed(p, heading, ["Size", what], [[aligned(list[i].size), named(list[i].path)] for i in from..to], [tinted(.Dim, remark)]))
         } else {
             out.push("\n${p.bold(heading)}\n")
             for i in from..to { out.push("  ${plain(list[i].text(remark))}\n") }
@@ -492,6 +496,23 @@ pub fn simulators(p: Paint, list: Vec<mdoctor.tools.Command>) -> str {
     if kinds.is_empty() { return "" }
     let unavailable = if kinds.contains(.Unavailable) { " Xcode also calls a simulator unavailable when its runtime is only missing or not loaded. If you still need one, install its runtime in Xcode instead." } else { "" }
     aside(p, "A simulator goes with the apps and data in it, for good.$unavailable")
+}
+
+/// What the user has to know about the command for a package cache, if one is in `list`: what isn't in its size or its
+/// list, and what it needs.
+pub fn packages(p: Paint, list: Vec<mdoctor.tools.Command>, sizes: Map<str, u64>) -> str {
+    let out = ""
+    for x in list {
+        let .Some(item) = x.item else { continue }
+        let .Package(kind) = item.kind else { continue }
+        let folder = kind.folder()
+        out.push(aside(p, match kind {
+            .Apt => "apt-get also deletes unfinished downloads in $folder/partial. Only root can see them, so the size leaves them out.",
+            .Pacman => "paccache keeps the three newest versions of each package. All of $folder holds ${mdoctor.text.size(sizes.lookup(folder) ?? 0)}.",
+        }))
+    }
+    if (list.any { x => x.root }) { out.push(aside(p, "mdoctor never asks for your password. If sudo needs it, run 'sudo -v' in this terminal right before the cleanup, or the command with sudo fails.")) }
+    out
 }
 
 /// How much a cleanup would delete.

@@ -37,7 +37,7 @@ pub const ROOTS: [str; 15] = [
 
 /// Caches under the home directory that only the tool that owns them may clean. Nothing in them is
 /// ever removed here, also when that tool is missing or fails.
-pub const TOOL_FOLDERS: [str; 13] = [
+pub const TOOL_FOLDERS: [str; 14] = [
     ".cache/pip",
     "Library/Caches/pip",
     ".cache/uv",
@@ -45,6 +45,7 @@ pub const TOOL_FOLDERS: [str; 13] = [
     ".pre-commit",
     "go/pkg/mod",
     ".cache/yarn",
+    ".cache/yay",
     "Library/Caches/Yarn",
     "Library/Caches/CocoaPods",
     ".local/share/pnpm/store",

@@ -13,6 +13,9 @@ pub struct Probe {
     pub secs: u64
     /// The folder it runs in. Empty: the current one.
     pub cwd: str = ""
+    /// How long `Solo` lets it end by itself before it kills it. More than 0 for `sudo`: killing that would leave the
+    /// command that it started running as root, but it passes the request to end on.
+    pub grace_secs: u64 = 0
 }
 
 /// `line` split on spaces. Use `Probe { argv: [..], secs }` when an argument holds a space.
@@ -31,6 +34,8 @@ pub struct Reply {
     pub out: str = ""
     pub err: str = ""
     pub timed_out: bool = false
+    /// It ran out of time and did not end within its `grace_secs`, so what it started may still run.
+    pub may_run: bool = false
     pub ms: u64 = 0
 }
 
@@ -151,6 +156,8 @@ pub layer Batch.Live: Batch needs { std.sys.Process, Trace } {
 @derive(Copy)
 pub struct Interrupted {
     pub signal: std.sys.Signal
+    /// The command that ran did not end within its `grace_secs`, so what it started may still run.
+    pub may_run: bool = false
 }
 
 /// How long a running command goes on after a signal before it is stopped: 20 ms.
@@ -176,16 +183,30 @@ priv fn supervise(p: Probe, signals: std.sys.SignalWatcher) -> Reply needs { std
     stop_on_signal(signals)?
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, ..std.sys.SpawnOptions.piped() }
     let start = std.sys.Clock.now()
-    let .Ok(child) = try std.sys.spawn_io(to_command(p), options) else {
+    let limit = start + p.secs * 1_000_000_000
+    let c = to_command(p)
+    // The limit is watched here, so that there is still time to end the command in good order.
+    c.timeout_ns = 0
+    let .Ok(child) = try std.sys.spawn_io(c, options) else {
         Trace.note(p, Reply {}.result(), 0)
         return Reply {}
     }
     let timed_out = try {
-        while child.wait_within(SIGNAL_CHECK_NS)? is .None { stop_on_signal(signals)? }
-        false
+        let late = false
+        while !late && child.wait_within(SIGNAL_CHECK_NS)? is .None {
+            stop_on_signal(signals)?
+            late = std.sys.Clock.now() >= limit
+        }
+        late
     } catch {
-        std.sys.IoError { kind: .TimedOut, .. } => true,
+        Interrupted { signal, .. } => {
+            let may_run = !ended(mut child, p.grace_secs)
+            std.sys.IoChild.abort(move child)
+            Trace.note(p, "stopped", elapsed_ms(start))
+            fail Interrupted { signal, may_run }
+        },
         e => {
+            let _ = ended(mut child, p.grace_secs)
             std.sys.IoChild.abort(move child)
             Trace.note(p, "stopped", elapsed_ms(start))
             fail e
@@ -193,8 +214,9 @@ priv fn supervise(p: Probe, signals: std.sys.SignalWatcher) -> Reply needs { std
     }
     let ms = elapsed_ms(start)
     let r = if timed_out {
+        let may_run = !ended(mut child, p.grace_secs)
         std.sys.IoChild.abort(move child)
-        Reply { started: true, timed_out, ms }
+        Reply { started: true, timed_out, may_run, ms }
     } else {
         let out = std.sys.IoChild.close(move child)?
         Reply { started: true, code: exit_code(out.status), err: out.stderr.clone(), ms }
@@ -202,5 +224,16 @@ priv fn supervise(p: Probe, signals: std.sys.SignalWatcher) -> Reply needs { std
     Trace.note(p, r.result(), r.ms)
     r
 }
+
+/// Asks `child` to end when it has `grace_secs` for that, and says whether nothing of it can still run after it is
+/// killed.
+priv fn ended(mut child: std.sys.IoChild, grace_secs: u64) -> bool needs { std.sys.Process } {
+    if grace_secs == 0 { return true }
+    let asked = (try std.sys.Process.kill(child.pid().to_u64(), SIGTERM)).is_ok()
+    // Without the right to ask there is nothing to wait for.
+    (try child.wait_within(if asked { grace_secs * 1_000_000_000 } else { 0 })).ok() is .Some(.Some(_))
+}
+
+priv const SIGTERM: i32 = 15
 
 priv fn elapsed_ms(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1_000_000 }
