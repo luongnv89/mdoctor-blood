@@ -50,6 +50,10 @@
 ///   simctl refuses a simulator that runs.
 /// - A simctl that doesn't answer, or a command that is stopped, ends all of them for this run.
 ///
+/// `mdoctor.large_items` uses the commands for Docker volumes and simulators only for those that the user names with
+/// `--items`. AI models have no command here: mdoctor only lists them. No command, whatever its folder or item, may
+/// run while models are there: `Guard.allows` refuses the folder, and `Command.blocked` asks about the paths of an item.
+///
 /// The package caches of apt and pacman belong to root. For such an `Item`:
 ///
 /// - Its command is one of two, word for word. It names the folder in a way that wins over root's settings (rule 1).
@@ -113,7 +117,7 @@ pub struct Item {
     /// What the tool said that it would remove, without sizes. It is compared too, so a command whose list
     /// has changed since the preview is dropped.
     pub holds: Vec<str> = []
-    /// The paths that the whitelist must not protect, nor anything in them.
+    /// The paths that the whitelist must not protect, nor anything in them. AI models must not be there either.
     pub paths: Vec<str> = []
 }
 
@@ -381,9 +385,11 @@ pub fn Command.blocked(c: Command, g: mdoctor.safety.Guard) -> Option<Blocked> n
     if c.refused() is .Some(why) { return .Some(Blocked { folder: c.place(), why, step: "Please report this as a bug in mdoctor." }) }
     if c.item is .Some(item) {
         if g.allows_item() is .Some(r) { return .Some(Blocked { folder: c.place(), why: r.why(), step: r.next_step() }) }
-        let .Some(path) = item.paths.find { p => g.whitelisted(p) } else { return .None }
-        let r = mdoctor.safety.Refusal.Whitelisted
-        return .Some(Blocked { folder: path, why: r.why(), step: r.next_step() })
+        for path in item.paths {
+            let r: mdoctor.safety.Refusal = if g.whitelisted(path) { .Whitelisted } else if g.holds_models(path) { .Models } else { continue }
+            return .Some(Blocked { folder: path.clone(), why: r.why(), step: r.next_step() })
+        }
+        return .None
     }
     for d in c.folders {
         match g.allows(d) {

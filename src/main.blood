@@ -18,6 +18,8 @@ pub struct Args {
     pub check: bool
     pub interactive: bool
     pub days: Option<u64>
+    /// The keys of the large items to delete.
+    pub items: Vec<str> = []
     /// Whether a cleanup may touch Docker's data, and also its volumes. Only variables say so.
     pub docker: bool = true
     pub volumes: bool = false
@@ -46,13 +48,19 @@ pub fn parse(argv: Vec<str>) -> Result<Args, str> {
             "--interactive" | "-i" => a.interactive = true,
             "--help" | "-h" => asked = "help",
             "--version" | "-v" => asked = "version",
-            "-m" | "--module" | "--days" => {
+            "-m" | "--module" | "--days" | "--items" => {
                 if i == argv.len() { return .Err("$w needs a value") }
                 let v = argv[i].clone()
                 i += 1
                 if w == "--days" {
                     a.days = mdoctor.text.uint(v)
                     if a.days is .None { return .Err("--days needs a whole number, not '$v'") }
+                } else if w == "--items" {
+                    for part in v.split(",") {
+                        let key = part.trim()
+                        if key.is_empty() { return .Err("--items needs keys separated by commas, not '$v'") }
+                        if !a.items.contains(key) { a.items.push(key) }
+                    }
                 } else {
                     a.module = v
                 }
@@ -73,6 +81,8 @@ pub fn parse(argv: Vec<str>) -> Result<Args, str> {
     }
     if dry && a.force { return .Err("use either --dry-run or --force, not both") }
     if a.command != "clean" && (a.force || a.yes || a.interactive || a.days is .Some(_)) { return .Err("--force, --yes, --days and --interactive belong to 'mdoctor clean'") }
+    // So no other cleanup can delete one: it is always the user who names it, for this module alone.
+    if !a.items.is_empty() && (a.command != "clean" || a.module != mdoctor.large_items.NAME) { return .Err("--items belongs to 'mdoctor clean -m ${mdoctor.large_items.NAME}'") }
     if a.interactive && !a.module.is_empty() { return .Err("use either --interactive or --module, not both") }
     if a.command == "update" && dry { return .Err("'mdoctor update' has no --dry-run. Use --check to see whether there is a newer release") }
     if a.command != "update" && a.check { return .Err("--check belongs to 'mdoctor update'") }
@@ -464,7 +474,8 @@ priv fn plan_now(chosen: Vec<mdoctor.registry.Module>, a: Args, h: mdoctor.host.
     let tools = mdoctor.tools.all(h, mdoctor.tools.settings())
     let dev_caches = chosen.any { m => m.name == "dev_caches" }
     let reclaim = chosen.any { m => m.name == "reclaim" }
-    let xcode = h.mac() && (chosen.any { m => m.name == "xcode" })
+    let large_items = chosen.any { m => m.name == mdoctor.large_items.NAME }
+    let simctl = h.mac() && (large_items || chosen.any { m => m.name == "xcode" })
     let manager = mdoctor.packages.manager(h.os)
     let c = mdoctor.clean.Context {
         host: h.clone()
@@ -474,14 +485,15 @@ priv fn plan_now(chosen: Vec<mdoctor.registry.Module>, a: Args, h: mdoctor.host.
         tools: [t.clone() for t in tools]
         dev_caches
         reclaim
-        docker: mdoctor.docker.look(mdoctor.docker.Wanted { reclaim, dev_caches, allowed: a.docker, volumes: a.volumes }, guard)
-        simulators: if !xcode { mdoctor.simulators.Found {} } else if no_simulators is .Some(_) { mdoctor.simulators.Found { trouble: no_simulators.clone() } } else { mdoctor.simulators.look(a.old_simulators, h.home, guard) }
+        docker: mdoctor.docker.look(mdoctor.docker.Wanted { reclaim, dev_caches, large_items, allowed: a.docker, volumes: a.volumes }, guard)
+        simulators: if !simctl { mdoctor.simulators.Found {} } else if no_simulators is .Some(_) { mdoctor.simulators.Found { trouble: no_simulators.clone() } } else { mdoctor.simulators.look(mdoctor.simulators.Wanted { old: a.old_simulators, every: large_items }, h.home, guard) }
         packages: if manager is .Some(k) && (chosen.any { m => m.name == k.module() }) { .Some(mdoctor.packages.look(k, guard)) } else { .None }
         now_ns: std.sys.Clock.wall().ns
         days: a.days
     }
     let plan = mdoctor.clean.Plan.new()
-    for m in chosen { mdoctor.clean.plan(m.name, c, mut plan) }
+    for m in chosen { if m.name != mdoctor.large_items.NAME { mdoctor.clean.plan(m.name, c, mut plan) } }
+    if large_items { mdoctor.large_items.plan(c, a.items, guard, mut plan) }
     plan.dedupe()
     plan
 }
@@ -536,6 +548,7 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
         std.sys.Stdio.eprintln("mdoctor: ${mdoctor.view.plain(why)}. Nothing can be cleaned until this is fixed.")
         return 1
     }
+    guard.keep_models(mdoctor.large_items.model_settings())
     if a.interactive {
         say(mdoctor.view.menu(p, chosen, a.force))?
         match pick(read_line()?, chosen) {
@@ -555,6 +568,11 @@ priv fn clean(asked: Args, h: mdoctor.host.Host, mods: Vec<mdoctor.registry.Modu
     say(mdoctor.view.cleanup(p, a.force, mdoctor.text.tilde(guard.file, h.home), guard.entries))?
     progress(p, "Looking for files to clean and measuring them…")
     let plan = plan_now(chosen, a, h, guard, .None)?
+    if !plan.unknown.is_empty() {
+        for u in plan.unknown { std.sys.Stdio.eprintln("mdoctor: there is no item with the key '${mdoctor.view.plain(u.key)}'${if u.why is .Some(why) { " (${mdoctor.view.plain(why)})" } else { "" }}.") }
+        std.sys.Stdio.eprintln("Nothing was deleted. 'mdoctor clean -m ${mdoctor.large_items.NAME}' shows the keys. AI models have none, because mdoctor never deletes them.")
+        return 2
+    }
     let targets: Vec<mdoctor.clean.Target> = []
     for t in plan.targets {
         match guard.remove(t.path, .DryRun) {
@@ -803,9 +821,13 @@ priv fn confirm(p: mdoctor.view.Paint, n: u64) -> Consent needs { std.sys.Stdio 
 
 /// Deletes `targets` one by one, records each in `log`, reports each that could not be deleted and
 /// ends with the counts, also of the commands before, which freed `freed` kibibytes. The exit status depends only on the deletions, not on the log.
-priv fn delete(guard: mdoctor.safety.Guard, targets: Vec<mdoctor.clean.Target>, sizes: Map<str, u64>, freed: u64, h: mdoctor.host.Host, p: mdoctor.view.Paint, mut log: mdoctor.cleanup_log.Log) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+priv fn delete(guard: mdoctor.safety.Guard, targets: Vec<mdoctor.clean.Target>, sizes: Map<str, u64>, freed: u64, h: mdoctor.host.Host, p: mdoctor.view.Paint, mut log: mdoctor.cleanup_log.Log) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, mdoctor.probe.Batch } fails { std.sys.IoError } {
     let kb = freed
     for t in targets {
+        if t.module == mdoctor.large_items.NAME && mdoctor.large_items.target_kept(t.path, h, std.sys.Clock.wall().ns) is .Some(why) {
+            log.add(timestamp(), t.module, t.path, .Skipped, why)
+            continue
+        }
         let (outcome, why, step): (mdoctor.cleanup_log.Outcome, str, str) = match guard.remove(t.path, .Force) {
             .Removed => (.Deleted, "", ""),
             .Gone | .WouldRemove => (.Skipped, "already gone", ""),

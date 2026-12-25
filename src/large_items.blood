@@ -1,0 +1,551 @@
+/// Finds large things that only the user can judge: AI models, Android emulators, simulators, Docker volumes and, on a
+/// Mac, folders in ~/.cache. They are only listed. Except for models, each has a key, and one that the user names goes:
+/// by the command of its tool, under the rules of `mdoctor.tools`, or as a path that `Guard.remove` checks.
+///
+/// mdoctor never deletes a model, because it can't tell where all of them are or whether a program uses one.
+///
+/// An answer that is missing, late or odd means that the things it is about are left alone, with the reason.
+namespace mdoctor.large_items
+
+/// The module.
+pub const NAME: str = "large_items"
+
+/// The first part of a key says what the thing is.
+priv const CACHE: str = "cache"
+priv const SIMULATOR: str = "sim"
+priv const EMULATOR: str = "avd"
+priv const VOLUME: str = "volume"
+
+/// How a thing goes.
+priv enum Way {
+    Run(mdoctor.tools.Command)
+    /// `Guard.remove` deletes these paths, in this order.
+    Delete(Vec<str>)
+    /// Not right now, for this reason.
+    Stays(str)
+}
+
+priv struct Item {
+    key: str
+    /// What stands beside the key.
+    label: str
+    /// Its path or the label of its command. A later plan looks for the reason why it stays under it.
+    place: str
+    /// In kibibytes. `.None` when nobody could tell.
+    kb: Option<u64>
+    way: Way
+}
+
+/// Why nothing is known about a kind of things.
+priv struct Trouble {
+    /// The first part of their keys.
+    kind: str
+    /// What they are called.
+    what: str
+    why: str
+    /// It is said elsewhere, or nobody has to hear it who doesn't name one of them.
+    told: bool = false
+}
+
+priv struct Found {
+    items: Vec<Item> = []
+    trouble: Vec<Trouble> = []
+}
+
+/// What is said below the list.
+priv const HOW: str = "(listed only — to delete some, name their keys: mdoctor clean -m large_items --items KEY[,KEY])"
+
+/// Adds the large items to `p`, or only those that `keys` name. Without a key nothing here can be deleted: there are only
+/// notes. What another module in the plan removes is not listed again, so this module must be the last one.
+pub fn plan(c: mdoctor.clean.Context, keys: Vec<str>, g: mdoctor.safety.Guard, mut p: mdoctor.clean.Plan) needs { std.sys.Env, std.sys.Fs, mdoctor.probe.Batch } {
+    if c.host.home.is_empty() { return }
+    let f = Found {}
+    if c.host.mac() { caches(c, g, mut f) }
+    emulators(c.host, g, mut f)
+    simulators(c, g, p, mut f)
+    if c.simulators.trouble is .Some(_) { p.no_simulators = c.simulators.trouble.clone() }
+    volumes(c, mut f, mut p)
+    if keys.is_empty() {
+        hugging_face(c.host.home, mut p)
+        ollama(c.host.home, mut p)
+        list(f, mut p)
+    } else { choose(f, keys, mut p) }
+}
+
+/// Leaves `place` alone, if no other module has said so.
+priv fn leave(mut p: mdoctor.clean.Plan, place: str, why: str) {
+    if !(p.skipped.any { s => s.path == place }) { p.skipped.push(mdoctor.clean.Skipped { module: NAME, path: place.clone(), why: why.clone() }) }
+}
+
+priv fn size(kb: Option<u64>) -> str { if kb is .Some(n) { mdoctor.text.size(n) } else { "unknown" } }
+
+/// Shows what there is, the largest first. What has no size is last.
+priv fn list(f: Found, mut p: mdoctor.clean.Plan) {
+    let all = [i.clone() for i in f.items]
+    all.sort_by { x, y => (y.kb ?? 0).cmp(x.kb ?? 0) }
+    for i in all {
+        match i.way {
+            .Stays(why) => leave(mut p, i.place, if i.kb is .Some(n) { "$why (${mdoctor.text.size(n)})" } else { why.clone() }),
+            _ => p.notes.push(mdoctor.clean.Note { heading: "Large items", size: size(i.kb), path: i.label.clone(), remark: HOW.clone(), once: true, key: i.key.clone() }),
+        }
+    }
+    for t in f.trouble { if !t.told { leave(mut p, t.what, t.why) } }
+}
+
+/// Plans the removal of what `keys` name. A key that names nothing here, or that nobody can check, goes to `p.unknown`.
+priv fn choose(f: Found, keys: Vec<str>, mut p: mdoctor.clean.Plan) {
+    for key in keys {
+        let named = [i.clone() for i in f.items if i.key == key]
+        if named.len() != 1 {
+            let kind = key[0..key.find(":") ?? key.len()].clone()
+            let trouble = f.trouble.find { t => t.kind == kind }
+            p.unknown.push(mdoctor.clean.Unknown { key: key.clone(), why: if trouble is .Some(t) { .Some("${t.what}: ${t.why}") } else { .None } })
+            // For a plan after the yes: this is why what it held is dropped.
+            if trouble is .Some(t) { leave(mut p, t.what, t.why) }
+            continue
+        }
+        let i = named[0].clone()
+        match i.way {
+            .Run(x) => {
+                if i.kb is .Some(kb) { p.sizes.insert(x.place(), kb) }
+                p.commands.push(x.clone())
+            },
+            .Delete(paths) => for path in paths { p.targets.push(mdoctor.clean.Target { module: NAME, path: path.clone() }) },
+            .Stays(why) => leave(mut p, i.place, why),
+        }
+    }
+}
+
+/// Whether `s` can be a part of a key, which is copied to a command line and stands in a list with commas.
+priv fn plain_name(s: str) -> bool { made_of(s, "-_./:+@%=") }
+
+/// Whether `s` has only ASCII letters, digits and the characters in `others`.
+priv fn made_of(s: str, others: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b > 127 || !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || others.contains(s[i..i + 1])) { return false }
+    }
+    !s.is_empty()
+}
+
+priv const ODD_NAME: str = "its name has a character that a key can't have"
+
+/// The names in `dir`, in order: of the folders, and with `links` also of the links. `.Err` when it can't be read.
+priv fn names(dir: str, links: bool) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    try {
+        let v = [e.name.clone() for e in std.sys.Fs.list(dir)? if e.kind is .Dir || links && e.kind is .Symlink]
+        v.sort()
+        .Ok(v)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Ok([]),
+        std.sys.IoError { kind, .. } => .Err("can't be read (${kind.message()})"),
+    }
+}
+
+/// Where Hugging Face keeps its models under the home directory.
+priv const HUB: str = ".cache/huggingface/hub"
+
+/// Lists the models and other repositories of Hugging Face. They have no key.
+priv fn hugging_face(home: str, mut p: mdoctor.clean.Plan) needs { std.sys.Fs } {
+    let all: Vec<str> = match names("$home/$HUB", true) {
+        .Ok(v) => v.clone(),
+        .Err(why) => {
+            leave(mut p, "$home/$HUB", why)
+            return
+        },
+    }
+    let rows: Vec<(Option<u64>, str)> = []
+    for n in all {
+        if !(["models--", "datasets--", "spaces--"].any { s => n.starts_with(s) }) { continue }
+        rows.push((blobs("$home/$HUB/$n/blobs"), repository(n) ?? "~/$HUB/$n"))
+    }
+    models(mut p, "Hugging Face models", rows, "(listed only — delete one with 'hf cache rm NAME --cache-dir ~/$HUB')")
+}
+
+priv fn models(mut p: mdoctor.clean.Plan, heading: str, move rows: Vec<(Option<u64>, str)>, remark: str) {
+    rows.sort_by { x, y => (y.0 ?? 0).cmp(x.0 ?? 0) }
+    for (kb, name) in rows { p.notes.push(mdoctor.clean.Note { heading: heading.clone(), size: size(kb), path: name.clone(), remark: remark.clone(), once: true }) }
+}
+
+/// What `hf` calls the repository in the folder `name`, such as `model/org/name` for `models--org--name`.
+priv fn repository(name: str) -> Option<str> {
+    let parts = name.split("--")
+    if parts.len() < 2 || parts.len() > 3 || !(parts.all { x => plain_name(x) && !x.contains("/") }) { return .None }
+    // Without the "s" of "models".
+    .Some("${parts[0][0..parts[0].len() - 1]}/${std.text.join(parts[1..].to_vec(), "/")}")
+}
+
+/// The size of the files in `dir`, in kibibytes. Newer versions of `hf` put links there, to files that several
+/// repositories share.
+priv fn blobs(dir: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let bytes: u64 = 0
+        for e in std.sys.Fs.list(dir)? { bytes += std.sys.Fs.lstat(std.sys.Fs.resolve("$dir/${e.name}")?)?.len }
+        .Some(mdoctor.clean.kb(bytes))
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Where Ollama keeps the lists of what its models consist of, under the home directory.
+priv const MANIFESTS: str = ".ollama/models/manifests"
+
+/// The host whose name Ollama leaves out, and the owner.
+priv const REGISTRY: str = "registry.ollama.ai"
+priv const LIBRARY: str = "library"
+
+@derive(Copy, std.Json)
+priv struct Layer {
+    /// In bytes.
+    size: u64
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    config: Layer
+    layers: Vec<Layer>
+}
+
+/// Lists the models of Ollama in the home directory. They have no key. Ollama itself is not asked: it can use another
+/// folder, and on a Mac the question can start it.
+priv fn ollama(home: str, mut p: mdoctor.clean.Plan) needs { std.sys.Env, std.sys.Fs } {
+    let rows: Vec<(Option<u64>, str)> = []
+    let todo: Vec<str> = [""]
+    while todo.try_pop() is .Some(at) {
+        let found = try { std.sys.Fs.list("$home/$MANIFESTS$at")? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => [],
+            std.sys.IoError { kind, .. } => {
+                leave(mut p, "$home/$MANIFESTS$at", "can't be read (${kind.message()})")
+                []
+            },
+        }
+        for e in found {
+            if e.name.starts_with(".") { continue }
+            let path = "$at/${e.name}"
+            if e.kind is .Dir { todo.push(path) } else { rows.push((manifest_kb("$home/$MANIFESTS$path"), model(path))) }
+        }
+    }
+    if rows.is_empty() {
+        if std.sys.which("ollama", .BinaryOnly) is .Some(_) { leave(mut p, "Ollama models", "there are none in ~/.ollama/models, the only place where mdoctor looks. 'ollama list' shows others") }
+        return
+    }
+    models(mut p, "Ollama models", rows, "(listed only — delete one with 'ollama rm NAME')")
+}
+
+/// The name of the model whose manifest is at `/HOST/OWNER/NAME/TAG`, as Ollama shows it.
+priv fn model(path: str) -> str {
+    let parts = path[1..].clone().split("/")
+    let tag = parts.try_pop() ?? ""
+    let from = if parts.len() != 3 || parts[0] != REGISTRY { 0 } else if parts[1] == LIBRARY { 2 } else { 1 }
+    "${std.text.join(parts[from..].to_vec(), "/")}:$tag"
+}
+
+priv fn manifest_kb(file: str) -> Option<u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(file) ?? ""
+    let .Ok(m) = try std.json.decode<Manifest>(text) else { return .None }
+    let bytes = m.config.size
+    for l in m.layers {
+        // Odd numbers must not end the program.
+        if l.size > MOST_BYTES || bytes > MOST_BYTES { return .None }
+        bytes += l.size
+    }
+    .Some(mdoctor.clean.kb(bytes))
+}
+
+/// No model is this large: 1 PiB.
+priv const MOST_BYTES: u64 = 1_125_899_906_842_624
+
+/// The folders of AI models that settings of the user name. Those that aren't full paths are for `Guard.keep_models`
+/// to leave out.
+pub fn model_settings() -> Vec<str> needs { std.sys.Env } {
+    let v: Vec<str> = []
+    for (name, below) in [("HF_HOME", ""), ("HF_HUB_CACHE", ""), ("HUGGINGFACE_HUB_CACHE", ""), ("XDG_CACHE_HOME", "/huggingface"), ("OLLAMA_MODELS", "")] {
+        let dir = std.sys.Env.var(name) ?? ""
+        if !dir.is_empty() { v.push("$dir$below") }
+    }
+    v
+}
+
+priv fn ask(p: mdoctor.probe.Probe) -> mdoctor.probe.Reply needs { mdoctor.probe.Batch } {
+    let a = mdoctor.probe.Answers.new()
+    mdoctor.probe.Batch.ask([p.clone()], mut a)
+    a.get(p.key())
+}
+
+/// The size of each folder in `dirs` that `du` could measure, in kibibytes.
+priv fn measured(dirs: Vec<str>) -> Map<str, u64> needs { mdoctor.probe.Batch } {
+    let m: Map<str, u64> = Map.new()
+    if dirs.is_empty() { return m }
+    for row in mdoctor.checks.du_rows(ask(mdoctor.checks.du_total(dirs)).out) { m.insert(row.path.clone(), row.kb) }
+    m
+}
+
+/// Why `Guard.remove` would not delete `path`.
+priv fn refusal(g: mdoctor.safety.Guard, path: str) -> Option<str> needs { std.sys.Fs } {
+    match g.remove(path, .DryRun) {
+        .WouldRemove => .None,
+        .Refused(r) => .Some(r.why()),
+        .Failed(e) => .Some("$e"),
+        .Gone | .Removed => .Some("already gone"),
+    }
+}
+
+/// Why `path` can't be looked for in what `lsof` and `ps` write, as it is or with its links resolved. Without a UTF-8
+/// locale these change every character that isn't plain ASCII, so a file in use would not be found.
+priv fn unclear(path: str) -> Option<str> needs { std.sys.Fs } {
+    for p in [path.clone(), std.sys.Fs.resolve(path) ?? ""] {
+        let clear = !p.is_empty()
+        for i in 0..p.len() {
+            if p.byte(i) < 32 || p.byte(i) > 126 || p.byte(i) == '\\' { clear = false }
+        }
+        if !clear { return .Some("can't tell whether a program uses it: its path has characters that lsof and ps don't show as they are") }
+    }
+    .None
+}
+
+/// Something that changed this lately can be in use: 1 hour.
+priv const RECENT_NS: i64 = 3_600_000_000_000
+
+/// Why something in the folder `dir` can be in use, judged by when it changed. Links are not followed.
+priv fn touched(dir: str, now_ns: i64) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let todo: Vec<str> = [dir.clone()]
+        while todo.try_pop() is .Some(path) {
+            let st = std.sys.Fs.lstat(path)?
+            if st.modified.ns > now_ns - RECENT_NS { return .Some("something in it changed within the last hour, so a program may be using it") }
+            if !(st.kind is .Dir) { continue }
+            for e in std.sys.Fs.list(path)? { todo.push("$path/${e.name}") }
+        }
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("can't tell whether a program uses it: ${kind.message()}"),
+    }
+}
+
+priv const LSOF_SECS: u64 = 30
+
+/// Every file that a program of the user has open, or why nobody can tell. `lsof` ends with 1 when it could not look at a
+/// single one, so that is an answer too. With any other error, or stopped by a signal, it can have left out some.
+priv fn open_files() -> Result<Vec<str>, str> needs { mdoctor.probe.Batch } {
+    let r = ask(mdoctor.probe.Probe { argv: ["lsof", "-w", "-n", "-P", "-F", "n"], secs: LSOF_SECS, cwd: "/" })
+    let files = [l[1..].clone() for l in r.out.lines() if l.starts_with("n/")]
+    if !r.started || r.timed_out || r.code < 0 || r.code > 1 || files.is_empty() { .Err("can't tell whether a program uses it: 'lsof' gave no answer") } else { .Ok(files) }
+}
+
+/// Why the folder `dir` in ~/.cache must stay right now.
+priv fn cache_kept(dir: str, now_ns: i64, open: Result<Vec<str>, str>) -> Option<str> needs { std.sys.Fs } {
+    if unclear(dir) is .Some(why) { return .Some(why) }
+    if touched(dir, now_ns) is .Some(why) { return .Some(why) }
+    let real = std.sys.Fs.resolve(dir) ?? dir.clone()
+    match open {
+        .Err(why) => .Some(why.clone()),
+        .Ok(files) => if (files.any { x => mdoctor.safety.covers(real, x) }) { .Some("a program has a file in it open") } else { .None },
+    }
+}
+
+/// The folders in ~/.cache of a Mac that no tool owns and no other module empties. On Linux `caches` empties ~/.cache.
+priv fn caches(c: mdoctor.clean.Context, g: mdoctor.safety.Guard, mut f: Found) needs { std.sys.Fs, mdoctor.probe.Batch } {
+    let cache = "${c.host.home}/.cache"
+    let mine: Vec<str> = match names(cache, false) {
+        .Ok(v) => [n.clone() for n in v if !mdoctor.clean.has_owner(c, "$cache/$n")],
+        .Err(why) => {
+            f.trouble.push(Trouble { kind: CACHE, what: cache, why: why.clone() })
+            return
+        },
+    }
+    if mine.is_empty() { return }
+    let sizes = measured(["$cache/$n" for n in mine])
+    let open = open_files()
+    for n in mine {
+        let dir = "$cache/$n"
+        let why: Option<str> = if !plain_name(n) { .Some(ODD_NAME) } else { refusal(g, dir) }
+        if why is .None && c.running is .None { why = .Some("can't tell which apps are running") }
+        if why is .None && mdoctor.clean.cache_owner(c, n, dir) is .Some(app) { why = .Some("$app is running") }
+        if why is .None { why = cache_kept(dir, c.now_ns, open) }
+        f.items.push(Item { key: "$CACHE:$n", label: "~/.cache/$n", place: dir.clone(), kb: sizes.lookup(dir), way: if why is .Some(w) { .Stays(w) } else { .Delete([dir.clone()]) } })
+    }
+}
+
+/// Where the emulators of a user are.
+priv fn avds(home: str) -> str { "$home/${mdoctor.safety.EMULATORS}" }
+
+/// A file that names the folder of an emulator.
+priv struct Ini {
+    /// Without `.ini`.
+    name: str
+    /// The folder in it, or `.None` when that can't be understood. Then it can be any folder.
+    path: Option<str>
+    /// The folder that it also names in relation to ~/.android.
+    relative: Option<str> = .None
+}
+
+priv fn read_ini(home: str, file: str) -> Ini needs { std.sys.Fs } {
+    let name = std.path.file_name(file) ?? ""
+    let ini = Ini { name: name[0..name.len() - ".ini".len()].clone(), path: .None }
+    let regular = (try std.sys.Fs.lstat(file)).ok() is .Some(st) && st.kind is .File
+    let text = if regular { std.sys.Fs.read_text(file) ?? "" } else { "" }
+    let path = mdoctor.host.field(text, "path")
+    let below = mdoctor.host.field(text, "path.rel")
+    if mdoctor.safety.check_text(path) is .Some(_) || mdoctor.safety.check_text("/$below") is .Some(_) { return ini }
+    ini.path = .Some(std.path.normalize(path))
+    if !below.is_empty() { ini.relative = .Some(std.path.normalize("$home/.android/$below")) }
+    ini
+}
+
+/// The .ini files of all emulators. A name counts whatever its case is, and one that is a link or folder too.
+priv fn inis(home: str) -> Result<Vec<Ini>, str> needs { std.sys.Fs } {
+    try { .Ok([read_ini(home, "${avds(home)}/${e.name}") for e in std.sys.Fs.list(avds(home))? if e.name.len() > ".ini".len() && std.text.ascii_lower_str(e.name).ends_with(".ini")]) } catch {
+        std.sys.IoError { kind, .. } => .Err("the .ini files beside it can't be read (${kind.message()})"),
+    }
+}
+
+/// Whether `path` leads to the folder `dir`. Its last part is not resolved, because `dir` can be gone.
+priv fn same_place(path: str, dir: str) -> bool needs { std.sys.Fs } {
+    if path == dir { return true }
+    if (std.path.file_name(path) ?? "") != (std.path.file_name(dir) ?? "") { return false }
+    let above = std.sys.Fs.resolve(std.path.parent(path) ?? "") ?? ""
+    !above.is_empty() && above == (std.sys.Fs.resolve(std.path.parent(dir) ?? "") ?? "")
+}
+
+/// Whether `path` can be the folder `dir`. For refusing: it may match too much.
+priv fn may_be(path: Option<str>, dir: str) -> bool needs { std.sys.Fs } {
+    let .Some(x) = path else { return false }
+    if std.text.eq_ignore_ascii_case(x, dir) { return true }
+    std.text.eq_ignore_ascii_case(std.sys.Fs.resolve(x) ?? x.clone(), std.sys.Fs.resolve(dir) ?? dir.clone())
+}
+
+/// Why nobody can tell that the folder `NAME.avd` belongs to the emulator `name` alone. A renamed emulator keeps its
+/// folder: then `New.ini` names `Old.avd`, which holds the data of `New`.
+priv fn not_its_own(home: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = "${avds(home)}/$name.avd"
+    let all: Vec<Ini> = match inis(home) {
+        .Ok(v) => v.clone(),
+        .Err(why) => return .Some(why.clone()),
+    }
+    let .Some(own) = all.find { i => i.name == name } else { return .Some("there is no $name.ini, so it can belong to an emulator with another name") }
+    let .Some(path) = own.path else { return .Some("$name.ini can't be understood") }
+    if !same_place(path, dir) { return .Some("$name.ini names another folder") }
+    for i in all {
+        if i.name == name { continue }
+        let other = mdoctor.view.plain(i.name)
+        if i.path is .None { return .Some("$other.ini can't be understood, and it can name this folder") }
+        if may_be(i.path, dir) || may_be(i.relative, dir) { return .Some("$other.ini names this folder too") }
+    }
+    .None
+}
+
+priv const PS_SECS: u64 = 10
+
+/// The number and the command line of each process.
+priv fn processes(h: mdoctor.host.Host) -> Option<Vec<str>> needs { mdoctor.probe.Batch } {
+    // -ww: a Mac cuts the lines otherwise. Each -o on its own: there, all that stands behind "pid=" would be a heading.
+    let r = ask(mdoctor.probe.Probe { argv: ["ps", "-ww", if h.mac() { "-ax" } else { "-e" }, "-o", "pid=", "-o", "args="], secs: PS_SECS, cwd: "/" })
+    let lines = [l.trim() for l in r.out.lines() if !l.trim().is_empty()]
+    if r.ok() && lines.len() > 1 { .Some(lines) } else { .None }
+}
+
+/// The files that hold the number of the process that runs an emulator.
+priv const LOCKS: [str; 2] = ["hardware-qemu.ini.lock", "userdata-qemu.img.lock"]
+
+/// Why the emulator `name` in the folder `dir` counts as running. A lock can be left over from a crash: then no process
+/// has its number.
+priv fn running(name: str, dir: str, processes: Option<Vec<str>>) -> Option<str> needs { std.sys.Fs } {
+    let .Some(all) = processes else { return .Some("can't tell which emulators are running") }
+    for lock in LOCKS {
+        let file = "$dir/$lock"
+        if !(std.sys.Fs.exists(file) ?? true) { continue }
+        let .Some(pid) = mdoctor.text.digits((std.sys.Fs.read_text(file) ?? "").trim()) else { return .Some("it can be running: its file $lock can't be understood") }
+        if (all.any { l => mdoctor.text.words(l)[0] == "$pid" }) { return .Some("it is running: process $pid has locked it") }
+    }
+    let real = std.text.ascii_lower_str(std.sys.Fs.resolve(dir) ?? dir.clone())
+    let written = std.text.ascii_lower_str(dir)
+    let short = std.text.ascii_lower_str(name)
+    for l in all {
+        let line = "${std.text.ascii_lower_str(l)} "
+        let words = mdoctor.text.words(line)
+        for i in 0..words.len() {
+            if words[i] == "@$short" || i > 0 && words[i] == short && (words[i - 1] == "-avd" || words[i - 1] == "--avd") { return .Some("it is running") }
+        }
+        if ([written.clone(), real.clone()].any { d => line.contains("$d ") || line.contains("$d/") }) { return .Some("a program uses its folder") }
+    }
+    .None
+}
+
+/// Why the emulator `name` must stay right now.
+priv fn emulator_kept(home: str, name: str, processes: Option<Vec<str>>) -> Option<str> needs { std.sys.Fs } {
+    let dir = "${avds(home)}/$name.avd"
+    // What avdmanager allows in a name.
+    if !made_of(name, "-_.") { return .Some(ODD_NAME) }
+    if unclear(dir) is .Some(why) { return .Some(why) }
+    if not_its_own(home, name) is .Some(why) { return .Some(why) }
+    running(name, dir, processes)
+}
+
+/// Android has no command for this that can be held to one folder: avdmanager deletes the folder that the .ini names,
+/// wherever it is, and ends without an error when that fails.
+priv fn emulators(h: mdoctor.host.Host, g: mdoctor.safety.Guard, mut f: Found) needs { std.sys.Fs, mdoctor.probe.Batch } {
+    let all: Vec<str> = match names(avds(h.home), false) {
+        .Ok(v) => [n[0..n.len() - ".avd".len()].clone() for n in v if n.ends_with(".avd")],
+        .Err(why) => {
+            f.trouble.push(Trouble { kind: EMULATOR, what: avds(h.home), why: why.clone() })
+            return
+        },
+    }
+    if all.is_empty() { return }
+    let now = processes(h)
+    let sizes = measured(["${avds(h.home)}/$n.avd" for n in all])
+    for n in all {
+        let dir = "${avds(h.home)}/$n.avd"
+        let paths: Vec<str> = [dir.clone(), "${avds(h.home)}/$n.ini"]
+        let why = emulator_kept(h.home, n, now)
+        for path in paths {
+            if why is .None { why = refusal(g, path) }
+        }
+        let shown = mdoctor.host.field(std.sys.Fs.read_text("$dir/config.ini") ?? "", "avd.ini.displayname")
+        f.items.push(Item { key: "$EMULATOR:$n", label: "Android emulator${if shown.is_empty() || shown == n { "" } else { " \"$shown\"" }}", place: dir.clone(), kb: sizes.lookup(dir), way: if why is .Some(w) { .Stays(w) } else { .Delete(paths) } })
+    }
+}
+
+/// Why the path `path` of this module must stay although it was offered, asked right before it is deleted.
+pub fn target_kept(path: str, h: mdoctor.host.Host, now_ns: i64) -> Option<str> needs { std.sys.Fs, mdoctor.probe.Batch } {
+    // `Guard.remove` says so.
+    if !(std.sys.Fs.exists(path) ?? true) { return .None }
+    if !path.starts_with("${avds(h.home)}/") { return cache_kept(path, now_ns, open_files()) }
+    let stem = path[0..path.len() - ".avd".len()].clone()
+    if path.ends_with(".avd") { return emulator_kept(h.home, std.path.file_name(stem) ?? "", processes(h)) }
+    let dir = "$stem.avd"
+    if std.sys.Fs.exists(dir) ?? true { return .Some("its emulator is still there") }
+    if read_ini(h.home, path).path is .Some(named) && same_place(named, dir) { .None } else { .Some(mdoctor.clean.CHANGED) }
+}
+
+/// Whether another module in `p` already removes something with the command `x`.
+priv fn planned(p: mdoctor.clean.Plan, x: mdoctor.tools.Command) -> bool { p.commands.any { y => y.argv == x.argv } }
+
+priv fn simulators(c: mdoctor.clean.Context, g: mdoctor.safety.Guard, p: mdoctor.clean.Plan, mut f: Found) needs { std.sys.Fs } {
+    for s in c.simulators.all {
+        if planned(p, s.command) { continue }
+        let place = s.command.place()
+        let way: Way = if s.busy is .Some(why) { .Stays(why.clone()) } else if s.command.blocked(g) is .Some(b) {
+            // Under the folder that the whitelist protects.
+            place = b.folder.clone()
+            .Stays(b.why)
+        } else { .Run(s.command.clone()) }
+        f.items.push(Item { key: "$SIMULATOR:${s.udid}", label: s.command.place(), place, kb: s.kb, way })
+    }
+    if c.simulators.trouble is .Some(why) { f.trouble.push(Trouble { kind: SIMULATOR, what: mdoctor.simulators.ALL, why: why.clone() }) }
+}
+
+/// The volumes that no container uses. Docker itself refuses one that is in use by the time its command runs.
+priv fn volumes(c: mdoctor.clean.Context, mut f: Found, mut p: mdoctor.clean.Plan) {
+    for g in c.docker.gaps {
+        if !g.kinds.contains(.Volume) { continue }
+        // Without a Docker there is nothing to leave alone, and another module can have given the reason.
+        let told = c.docker.missing || p.gaps.any { o => o.kinds.contains(.Volume) }
+        if !told { p.gaps.push(g.clone()) }
+        f.trouble.push(Trouble { kind: VOLUME, what: g.subject(), why: g.why.clone(), told })
+    }
+    for v in c.docker.unused {
+        let x = v.command(NAME, c.docker.endpoint)
+        if planned(p, x) { continue }
+        let way: Way = if v.why_left() is .Some(why) { .Stays(why) } else if !plain_name(v.name) { .Stays(ODD_NAME) } else { .Run(x.clone()) }
+        f.items.push(Item { key: "$VOLUME:${v.name}", label: "Docker volume", place: v.label(), kb: v.kb, way })
+    }
+}

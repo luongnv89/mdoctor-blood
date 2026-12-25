@@ -23,13 +23,24 @@ pub struct Note {
     pub path: str
     /// What is said about it. It is the same for all notes under a heading.
     pub remark: str = LISTED_ONLY
+    /// The remark stands once below the list, not on each line.
+    pub once: bool = false
+    /// What the user can write after `--items` to delete it. Empty when mdoctor never does.
+    pub key: str = ""
 }
 
 /// What is said about a file that mdoctor never deletes.
 pub const LISTED_ONLY: str = "(listed only — delete it yourself)"
 
-/// One line about the file, which ends with `remark`.
-pub fn Note.text(n: Note, remark: str) -> str { "${if n.size.is_empty() { "" } else { "${n.size}  " }}${n.path} $remark" }
+/// One line about the file, which ends with `remark` if that belongs on each line.
+pub fn Note.text(n: Note, remark: str) -> str { "${if n.size.is_empty() { "" } else { "${n.size}  " }}${if n.key.is_empty() { "" } else { "${n.key}  " }}${n.path}${if n.once { "" } else { " $remark" }}" }
+
+/// A key after `--items` that names nothing.
+pub struct Unknown {
+    pub key: str
+    /// Why mdoctor could not look for things of this kind.
+    pub why: Option<str>
+}
 
 pub struct Plan {
     pub targets: Vec<Target>
@@ -47,6 +58,8 @@ pub struct Plan {
     pub absent: Option<str>
     /// Why all simulators are left alone. It is among `skipped` too.
     pub no_simulators: Option<str>
+    /// The keys of the user that name nothing. With one of them, nothing may be deleted.
+    pub unknown: Vec<Unknown> = []
 }
 
 pub fn Plan.new() -> Plan { Plan { targets: [], commands: [], skipped: [], notes: [], sizes: Map.new(), gaps: [], absent: .None, no_simulators: .None } }
@@ -177,6 +190,7 @@ pub struct Cleaner {
 /// none, or when what it empties there has nothing in it.
 pub fn cleaner(path: str, h: mdoctor.host.Host) -> Option<Cleaner> needs { std.sys.Fs } {
     if h.home.is_empty() { return .None }
+    if mdoctor.safety.of_models(h.home, path) { return .None }
     // `caches` leaves them to their tools. One that isn't installed or can't be used is reported by
     // `dev_caches` itself.
     let cleaned: Vec<Place> = []
@@ -184,7 +198,7 @@ pub fn cleaner(path: str, h: mdoctor.host.Host) -> Option<Cleaner> needs { std.s
         for d in t.folders {
             let runs = !t.programs.is_empty()
             if path == d || path.starts_with("$d/") {
-                return if runs && holds_target(Place { dir: d.clone() }) { .Some(Cleaner { module: "dev_caches", places: [Place { dir: path.clone() }] }) } else { .None }
+                return if runs && holds_target(Place { dir: d.clone() }, h.home) { .Some(Cleaner { module: "dev_caches", places: [Place { dir: path.clone() }] }) } else { .None }
             }
             if runs { cleaned.push(Place { dir: d.clone() }) }
         }
@@ -201,7 +215,7 @@ pub fn cleaner(path: str, h: mdoctor.host.Host) -> Option<Cleaner> needs { std.s
         }
         for p in all {
             let around = path == p.dir || path.starts_with("${p.dir}/")
-            if (!around && !p.dir.starts_with("$path/")) || !holds_target(p) { continue }
+            if (!around && !p.dir.starts_with("$path/")) || !holds_target(p, h.home) { continue }
             if around { return .Some(Cleaner { module: m.name.clone(), places: [Place { dir: path.clone(), days: p.days }] }) }
             inside.push(p.clone())
         }
@@ -211,8 +225,8 @@ pub fn cleaner(path: str, h: mdoctor.host.Host) -> Option<Cleaner> needs { std.s
 }
 
 /// Whether there is something in `p` that a module may delete, now or when it is old enough.
-priv fn holds_target(p: Place) -> bool needs { std.sys.Fs } {
-    (std.sys.Fs.list(p.dir) ?? []).any { e => p.days is .None || e.kind is .Dir }
+priv fn holds_target(p: Place, home: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.list(p.dir) ?? []).any { e => (p.days is .None || e.kind is .Dir) && !mdoctor.safety.of_models(home, "${p.dir}/${e.name}") }
 }
 
 /// What is in `dir`. A folder that isn't there is empty; one that can't be read becomes a skip.
@@ -347,7 +361,7 @@ priv fn docker_items(module: str, c: Context, mut p: Plan) {
     }
     if module != "dev_caches" { return }
     for v in c.docker.volumes {
-        if v.driver != mdoctor.docker.LOCAL_DRIVER { p.leave(v.label(), "its driver '${mdoctor.view.plain(v.driver)}' can keep the data on another machine") }
+        if v.why_left() is .Some(why) { p.leave(v.label(), why) }
     }
 }
 
@@ -462,6 +476,15 @@ priv fn leave_to_tools(c: Context, first: u64, mut p: Plan) needs { std.sys.Fs }
     p.targets = keep
 }
 
+/// What is said about the models in a folder that `caches` empties.
+priv const ONLY_LISTED: str = "AI models are only listed, by 'mdoctor clean -m large_items'"
+
+/// Whether the folder `path` among the caches is left to a tool or another module, or holds AI models.
+pub fn has_owner(c: Context, path: str) -> bool needs { std.sys.Fs } {
+    if mdoctor.safety.of_models(c.host.home, path) || (std.path.file_name(path) ?? "") == BREW_CACHE { return true }
+    owned(owned_folders(c), path) is .Some(_) || places("dev_caches", c.host).any { p => mdoctor.safety.covers(path, p.dir) }
+}
+
 /// Why a browser's cache must be left alone right now.
 priv fn in_use(c: Context, b: Browser) -> Option<str> {
     if c.running is .None { return .Some("can't tell whether ${b.label} is running") }
@@ -479,6 +502,10 @@ priv fn caches(dir: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
     let tools = owned_folders(c)
     for e in entries(dir, mut p) {
         let path = "$dir/${e.name}"
+        if mdoctor.safety.of_models(c.host.home, path) {
+            p.leave(path, ONLY_LISTED)
+            continue
+        }
         if owned(tools, path) is .Some((o, _)) {
             // In a plan with `dev_caches` the folder itself has its line there.
             if o.dir != path { p.leave(path, o.why(c.host.home)) } else if !c.dev_caches || !o.planned { p.leave(path, o.left(c.dev_caches)) }
@@ -499,7 +526,7 @@ priv fn caches(dir: str, c: Context, mut p: Plan) needs { std.sys.Fs } {
 
 /// The running program that uses the cache folder `name`: one of that name, the last part of a
 /// bundle identifier (`com.apple.Safari`), or a browser that keeps its cache inside.
-priv fn cache_owner(c: Context, name: str, path: str) -> Option<str> {
+pub fn cache_owner(c: Context, name: str, path: str) -> Option<str> {
     let names: Vec<str> = [name.clone()]
     let parts = name.split(".")
     if parts.len() >= 3 { names.push(parts[parts.len() - 1].clone()) }

@@ -396,12 +396,14 @@ priv fn by_hand(h: mdoctor.host.Host, path: str) -> str {
         "Library/Caches/Homebrew" => return "run 'brew cleanup --prune=all' to delete the downloads of Homebrew",
         "Library/Developer/CoreSimulator/Devices" => return "preview which simulators can go with 'mdoctor clean -m xcode'",
         ".local/share/pnpm" | ".local/share/pnpm/store" | "Library/pnpm" | "Library/pnpm/store" => return "run 'pnpm store prune' to delete the packages that no project uses",
-        ".ollama" => return "see your models with 'ollama list' and delete one with 'ollama rm NAME'",
+        ".ollama" | ".cache/huggingface" => return "list your AI models, with the command to delete one, with 'mdoctor clean -m large_items'",
+        ".android" => return "list the emulators in it with 'mdoctor clean -m large_items'; --items deletes those you name",
         _ => (),
     }
     if at.starts_with("Library/CloudStorage") { return "make files online-only in the app of the cloud service; a file you delete here is deleted in the cloud too" }
     if at.starts_with("miniconda3/envs") || at.starts_with("anaconda3/envs") { return "delete an environment you no longer use with 'conda env remove -n NAME'" }
     if (APP_DATA.any { d => at.starts_with("$d/") }) { return "an app keeps its data here, so delete what you no longer need in the app itself" }
+    if h.mac() && at.starts_with(".cache/") { return "a tool keeps its downloads here; if you no longer use the tool, see 'mdoctor clean -m large_items'" }
     if at.starts_with(".cache/") { return "a tool keeps its downloads here; delete it if you no longer use the tool" }
     REVIEW
 }

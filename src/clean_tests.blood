@@ -229,7 +229,7 @@ test "every target of every module passes the guard's policy" {
                     seen += 1
                     for d in x.folders { assert mdoctor.safety.check_tool_policy(HOME, d) is .None }
                 }
-                assert (m.name == "downloads" || m.name == "reclaim") == p.targets.is_empty() || os == mdoctor.host.Os.Debian
+                assert (m.name == "downloads" || m.name == "reclaim" || m.name == "large_items") == p.targets.is_empty() || os == mdoctor.host.Os.Debian
             }
         }
         assert seen > 30
@@ -240,7 +240,7 @@ test "a folder has a cleaner exactly when a module of this machine has a target 
     provide { std.sys.MemFs } {
         let holding = [
             ".Trash", ".local/share/Trash/files", ".local/share/Trash/info", ".npm", ".yarn/cache", ".local/share/pnpm/store", "miniconda3/pkgs", "anaconda3/pkgs",
-            ".m2/repository", ".gradle/caches", "go/pkg/mod/cache", ".cargo/registry/cache", ".cache/uv", ".cache/huggingface", ".ollama", ".config",
+            ".m2/repository", ".gradle/caches", "go/pkg/mod/cache", ".cargo/registry/cache", ".cache/uv", ".cache/fontconfig", ".cache/huggingface", ".cache/huggingface/hub", ".ollama", ".config",
             "Library/Caches/com.example.app", "Library/Caches/Homebrew", "Library/Caches/Homebrew/downloads", "Library/pnpm/store", "Library/Developer/Xcode/DerivedData", "Library/Developer/Xcode/Archives",
             "Library/Developer/Xcode/UserData", "Library/Developer/CoreSimulator/Caches", "Library/Developer/CoreSimulator/Devices",
             "Library/Application Support/MobileSync/Backup", "Library/Application Support/App",

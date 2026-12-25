@@ -99,6 +99,8 @@ pub fn modules(os: mdoctor.host.Os) -> Vec<Module> {
     add(mut m, .Clean, "reclaim", "Software", .High, "Stopped Docker containers, unused images")
     if os == mdoctor.host.Os.Debian { add(mut m, .Clean, "apt", "Software", .Low, "Package cache of APT; only lists unused packages") }
     if os == mdoctor.host.Os.Arch { add(mut m, .Clean, "pacman", "Software", .Med, "Old versions in the cache of pacman; only lists unused packages") }
+    // Last, because it leaves out what the others delete.
+    add(mut m, .Clean, "large_items", "Software", .High, "Lists AI models, and ${if mac { "emulators, simulators, volumes and ~/.cache" } else { "Android emulators and Docker volumes" }}, which --items can delete")
 
     add(mut m, .Fix, "dns", "System", .Low, "Flush DNS cache")
     if mac {

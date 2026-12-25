@@ -56,7 +56,7 @@ priv fn told(f: Found) -> Vec<str> {
 /// What `look` finds on this machine.
 priv fn found(old: bool) -> Vec<str> needs { std.sys.Env, std.sys.Fs, mdoctor.probe.Batch } fails { std.sys.IoError } {
     machine()?
-    told(look(old, HOME, mdoctor.safety.Guard.open(HOME, "/none")))
+    told(look(Wanted { old }, HOME, mdoctor.safety.Guard.open(HOME, "/none")))
 }
 
 /// The questions so far.
@@ -67,7 +67,7 @@ priv const SIZE: str = ",\"dataPathSize\":2048"
 test "an unavailable simulator gets a command that names it alone" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(listing([("iOS-17-5", device(1, "Shutdown", false, SIZE))]))) } {
         machine()?
-        let f = look(false, HOME, mdoctor.safety.Guard.open(HOME, "/none"))
+        let f = look(Wanted {}, HOME, mdoctor.safety.Guard.open(HOME, "/none"))
         assert told(f) == ["+ Simulator S1 (iOS 17.5, 0A1B2C31): 2"] && asked() == "$Q_XCODE\n$Q_LIST\n"
         let x = f.offers[0].command.clone()
         assert x.argv == ["xcrun", "simctl", "delete", id(1)] && x.module == "xcode" && !x.root && x.refused() is .None && x.folders.is_empty()
@@ -175,14 +175,14 @@ test "without an Xcode in use, xcrun is never started" {
                 machine()?
                 std.sys.Fs.remove_tree(devices(HOME))?
                 if !entry.is_empty() { std.sys.Fs.make_dir_all("${devices(HOME)}/$entry")? }
-                assert told(look(true, HOME, mdoctor.safety.Guard.open(HOME, "/none"))) == (if reply.timed_out { [want.clone()] } else { [] })
+                assert told(look(Wanted { old: true }, HOME, mdoctor.safety.Guard.open(HOME, "/none"))) == (if reply.timed_out { [want.clone()] } else { [] })
             }
         }
     }
     // There is not even an `xcrun`: nothing is asked.
     provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/none")?), Canned(answers(list)) } {
         machine()?
-        assert told(look(true, HOME, mdoctor.safety.Guard.open(HOME, "/none"))) == [none.clone()] && !std.sys.Fs.exists("/asked")?
+        assert told(look(Wanted { old: true }, HOME, mdoctor.safety.Guard.open(HOME, "/none"))) == [none.clone()] && !std.sys.Fs.exists("/asked")?
     }
 }
 
@@ -190,9 +190,9 @@ test "nothing is asked when the whitelist or the home folder can't be used" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers("")) } {
         machine()?
         std.sys.write_text("$HOME/list", "not a path\n")?
-        assert told(look(true, HOME, mdoctor.safety.Guard.open(HOME, "$HOME/list"))) == ["! nothing is deleted for this home directory: the whitelist could not be read"]
+        assert told(look(Wanted { old: true }, HOME, mdoctor.safety.Guard.open(HOME, "$HOME/list"))) == ["! nothing is deleted for this home directory: the whitelist could not be read"]
         std.sys.Fs.make_dir_all("/root")?
-        assert told(look(true, "/root", mdoctor.safety.Guard.open("/root", "/none"))) == ["! nothing is deleted for this home directory: a protected folder"]
+        assert told(look(Wanted { old: true }, "/root", mdoctor.safety.Guard.open("/root", "/none"))) == ["! nothing is deleted for this home directory: a protected folder"]
         assert !std.sys.Fs.exists("/asked")?
     }
 }
@@ -222,7 +222,7 @@ test "only a simulator with its folder and its data in this home folder can go" 
             std.sys.Fs.symlink("$other/data", "$dir/out")?
             std.sys.Fs.symlink("$dir/missing", "$dir/lost")?
             let left = "- Simulator S1 (iOS 16.4, 0A1B2C31): it is not one of the simulators in this home folder"
-            assert told(look(false, HOME, mdoctor.safety.Guard.open(HOME, "/none"))) == [if here { "+ Simulator S1 (iOS 16.4, 0A1B2C31): 2" } else { left }]
+            assert told(look(Wanted {}, HOME, mdoctor.safety.Guard.open(HOME, "/none"))) == [if here { "+ Simulator S1 (iOS 16.4, 0A1B2C31): 2" } else { left }]
             assert why_kept(.Unavailable, id(1), HOME) is .Ok(why) && why is .None == here
         }
     }
@@ -240,7 +240,7 @@ test "only a simulator with its folder and its data in this home folder can go" 
                     std.sys.Fs.make_dir_all("$other/data")?
                     std.sys.Fs.symlink(other, dir)?
                 }
-                assert look(false, HOME, mdoctor.safety.Guard.open(HOME, "/none")).offers.is_empty() != here
+                assert look(Wanted {}, HOME, mdoctor.safety.Guard.open(HOME, "/none")).offers.is_empty() != here
             }
         }
     }
@@ -259,6 +259,9 @@ test "right before its command, a simulator must still be what it was" {
         // No newer runtime works any more.
         (.OldRuntime, listing([("iOS-17-5", device(1, "Shutdown", true, "")), ("iOS-18-0", device(2, "Shutdown", false, ""))]), changed.clone()),
         (.Unavailable, listing([("iOS-16-4", device(2, "Shutdown", false, ""))]), "already gone"),
+        // One that the user named, whatever its runtime is.
+        (.Chosen, listing([("iOS-17-5", device(1, "Shutdown", true, ""))]), ""), (.Chosen, listing([("iOS-17-5", device(1, "Shutdown", false, ""))]), ""),
+        (.Chosen, listing([("iOS-17-5", device(1, "Booted", true, ""))]), "it can be in use: its state is 'Booted'"), (.Chosen, listing([("iOS-17-5", device(2, "Shutdown", true, ""))]), "already gone"),
     ] {
         provide { std.sys.MemFs, Canned(answers(out)) } {
             machine()?
@@ -272,4 +275,15 @@ test "right before its command, a simulator must still be what it was" {
 
 test "after its command, a list says whether a simulator is gone" {
     provide { std.sys.MemFs, Canned(answers(listing([("iOS-16-4", device(1, "Shutdown", false, ""))]))) } { assert still_there(id(1)) == .Ok(true) && still_there(id(2)) == .Ok(false) }
+}
+
+test "every simulator is listed when the user may choose, also one that is in use or on the newest runtime" {
+    let all = listing([("iOS-16-4", device(1, "Shutdown", false, SIZE)), ("iOS-18-0", "${device(2, "Shutdown", true, SIZE)},${device(3, "Booted", true, SIZE)}")])
+    provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(all)) } {
+        machine()?
+        let f = look(Wanted { every: true }, HOME, mdoctor.safety.Guard.open(HOME, "/none"))
+        assert ["${c.command.item is .Some(i) && i.kind == .Simulator(.Chosen) && i.id == c.udid && c.command.module == "large_items" && c.command.refused() is .None} ${c.kb ?? 0} ${c.busy ?? ""}" for c in f.all] == ["true 2 ", "true 2 ", "true 2 it can be in use: its state is 'Booted'"]
+        // What `xcode` offers stays the same.
+        assert told(f) == ["+ Simulator S1 (iOS 16.4, 0A1B2C31): 2"] && look(Wanted {}, HOME, mdoctor.safety.Guard.open(HOME, "/none")).all.is_empty()
+    }
 }

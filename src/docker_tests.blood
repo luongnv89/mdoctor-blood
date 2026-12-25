@@ -180,6 +180,18 @@ test "dev_caches has the build cache, volumes, and images that no container uses
     assert shown(f, "caches", false).is_empty()
 }
 
+test "the volumes that nothing uses are listed for large_items without being offered by dev_caches" {
+    for w in [Wanted { large_items: true, ..NO_VOLUMES }, Wanted { reclaim: false, dev_caches: false, large_items: true, allowed: true, volumes: true }] {
+        let (f, asked) = provide { std.sys.MemFs, std.sys.Env.Fixed(with_path("/tools")?), Canned(answers(docker())) } { looked(w, HOME)? }
+        assert f.volumes.is_empty() && ["${v.name} ${v.why_left() is .None}" for v in f.unused] == ["data true", "share false"] && f.gaps.is_empty()
+        assert !(f.commands("dev_caches", true).any { x => x.0.line().contains("volume") }) && f.commands("large_items", true).is_empty()
+        let x = f.unused[0].command("large_items", f.endpoint)
+        assert x.module == "large_items" && x.line() == "$PREFIX volume rm data" && x.refused() is .None
+        // Alone, it has no question about anything else.
+        assert asked.contains("container ls") == w.reclaim && asked.contains("image") == w.reclaim
+    }
+}
+
 test "every state but exited and created counts as in use, with its image" {
     for state in ["running", "paused", "restarting", "removing", "dead", "Exited", "stopped", "?"] {
         let d = docker()

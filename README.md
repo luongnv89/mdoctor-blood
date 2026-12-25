@@ -95,6 +95,7 @@ The [guidebook](docs/guidebook.md) says which command fits which problem.
 | `mdoctor clean` | Lists what a cleanup would delete. Deletes nothing. |
 | `mdoctor clean --force` | Deletes those items, after asking. `--yes` skips the question. Ends with the counts for each module and writes a [log](#cleanup-log). |
 | `mdoctor clean --interactive` | Shows a numbered list of the cleanup modules first and covers only those you choose, such as `1,3` or `all`. An empty answer cancels. With `--force` it still asks before deleting. |
+| `mdoctor clean -m large_items` | Lists AI models, Android emulators, simulators and unused Docker volumes with their size, on a Mac also folders in `~/.cache`. Deletes only those whose keys you name, such as `--items avd:Pixel_7,volume:old-data`, and only with `--force`. AI models have no key: mdoctor never deletes them. [Large items](docs/safety.md#large-items). |
 | `mdoctor fix dns` | Prints the commands that fix a problem. Never runs them. |
 | `mdoctor fix all` | Prints the commands of every target except `timemachine`. |
 | `mdoctor diagnose` | Finds out why a machine is slow: CPU, memory, swap, disk, zombies, open files and connections. Prints remedies, critical ones first. Never runs them. |
@@ -182,7 +183,7 @@ These work as in the original. An option wins over its variable, and an empty va
 | `MDOCTOR_ASSUME_YES` | `true` skips the question of `clean --force`, like `--yes`. Without `--force` it changes nothing |
 | `DAYS_OLD_OVERRIDE` | Age limit in whole days for `clean`, like `--days` |
 | `MDOCTOR_DOCKER_SAFE_PRUNE` | `false` makes `clean` leave everything of [Docker](docs/safety.md#docker) alone. Without it, `clean` can remove containers, images and build cache |
-| `MDOCTOR_ALLOW_DOCKER_PRUNE` | `true` makes `dev_caches` also delete the Docker volumes that no container uses. It has no effect when the one above is `false` |
+| `MDOCTOR_ALLOW_DOCKER_PRUNE` | `true` makes `dev_caches` also delete the Docker volumes that no container uses. Without it, `clean` only lists them. It has no effect when the one above is `false` |
 | `MDOCTOR_ALLOW_SIMULATOR_PRUNE` | `true` makes `xcode` also delete the [simulators](docs/safety.md#simulators) on older runtimes. Without it, `clean` only lists them |
 | `MDOCTOR_CLEANUP_WHITELIST_FILE` | Whitelist to use instead of `~/.config/mdoctor/cleanup_whitelist` |
 | `MDOCTOR_DEBUG` | `true` does the same as `--debug` |
@@ -206,7 +207,7 @@ A value of the first five that can't be understood stops `clean` with status 2, 
 |---|---|
 | 0 | Done. Also a preview, a cancelled menu, a "no" to the question whether to delete, and `check`, `diagnose` or `benchmark` whatever they find, also when a benchmark test failed or was skipped |
 | 1 | Something failed: a file could not be read or deleted, `history` could not read the saved scores, a tool could not clean its cache, `sudo` refused, Docker, Homebrew or Xcode could not remove something, the whitelist can't be used, a benchmark could not remove its test files, or an update failed. Also `clean --force` when nobody answered the question or there was no terminal to ask it |
-| 2 | Wrong command line, unknown command or module, wrong answer to the menu, or a variable that `clean` can't understand. Nothing was done |
+| 2 | Wrong command line, unknown command or module, wrong answer to the menu, a key for `--items` that is not in the list, or a variable that `clean` can't understand. Nothing was done |
 | 129, 130, 131, 143 | A HUP, INT (Ctrl-C), QUIT or TERM signal stopped `benchmark` or `update`, or `clean --force` while a tool cleaned its cache |
 
 ### Benchmark
@@ -235,8 +236,8 @@ Where a tool has a command that cleans its own cache, and that command can be he
 
 mdoctor's own deleting is all in [`src/safety.blood`](src/safety.blood). A benchmark and an update remove only the files they made. For everything else there is one function, and it removes a path only if:
 
-- it is strictly inside one of 15 known cache, log or trash folders in your home directory, after links in its parent folders are resolved
-- it is not a protected folder, not a symbolic link and not in a cache that only its tool may clean
+- it is strictly inside one of 15 known cache, log or trash folders in your home directory, or an Android emulator that you named, after links in its parent folders are resolved
+- it is not a protected folder, not a symbolic link, not in a cache that only its tool may clean, and not in `~/.cache/huggingface` or `~/.ollama`
 - your whitelist covers neither it nor anything inside it
 - you passed `--force` and confirmed
 
@@ -254,6 +255,8 @@ Docker's containers, images, build cache and volumes are in no folder of yours, 
 Homebrew's commands can't be held to one folder either. The preview shows what Homebrew itself says that it would remove. mdoctor runs a command only if that list is still the same right before, and if your whitelist protects nothing in Homebrew's folders. Homebrew also removes a few kinds of files that it doesn't list. [What goes and how to keep it](docs/safety.md#homebrew).
 
 Xcode's simulators are deleted by Xcode's own `simctl`, on a Mac only. mdoctor names each one in a command of its own. It leaves alone every simulator that isn't shut down, isn't in your home folder or is protected by your whitelist, and looks again right before each command. Those on an older runtime are only listed, unless you set `MDOCTOR_ALLOW_SIMULATOR_PRUNE=true`. [What goes and what stays](docs/safety.md#simulators).
+
+**mdoctor never deletes AI models in `~/.cache/huggingface` or `~/.ollama`**, also with `--force`. `large_items` lists them with the command for you to run. It also lists emulators, simulators, Docker volumes and, on a Mac, folders in `~/.cache`, and deletes only those that you name with `--items` and that nothing uses. mdoctor doesn't recognise models that you keep in another folder: [protect that folder](docs/safety.md#ai-models-are-only-listed).
 
 The package caches of apt and pacman belong to root. `apt` empties `/var/cache/apt/archives`, and `pacman` lets `paccache` remove old versions from `/var/cache/pacman/pkg`. Each command names its folder, so it leaves another one alone, also when root's settings name that. mdoctor uses `sudo` only in a forced run and after you confirmed, and never asks for your password: run `sudo -v` in the same terminal right before. If `sudo` refuses, that is a failure of this one module, and the others go on. [What goes and what can go wrong](docs/safety.md#system-package-caches).
 
@@ -279,6 +282,7 @@ Deleted items don't go to the Trash and can't be restored. Most caches are made 
 - old versions of Homebrew packages
 - old versions of packages in the cache of pacman, and packages in the cache of apt that no repository has any more
 - simulators, with the apps and data in them
+- Android emulators and Docker volumes that you named with `--items`
 
 The [safety and recovery guide](docs/safety.md) says what each module deletes, how to protect a path, and what to do when something you need is gone.
 
@@ -302,7 +306,7 @@ A forced run adds one JSON object per line to `~/.mdoctor-blood/cleanup.jsonl`, 
 | | Original (Bash) | This version |
 |---|---|---|
 | `check` | 20 modules on macOS, 18 on Debian and Arch | The same modules, with a few findings left out (see below) |
-| `clean` | 14 modules on macOS | 10: trash, caches, logs, downloads (lists only), crash_reports (lists only in the Linux system folders), ios_backups, browser, xcode, dev_caches, reclaim (Docker only). On Debian also apt and on Arch also pacman (the cache only) |
+| `clean` | 14 modules on macOS | 11: trash, caches, logs, downloads (lists only), crash_reports (lists only in the Linux system folders), ios_backups, browser, xcode, dev_caches, reclaim (Docker only), large_items. On Debian also apt and on Arch also pacman (the cache only) |
 | `fix` | 9 targets on macOS | The same targets. `wifi` says when it finds no Wi-Fi interface instead of assuming `en0`, and `pacman` doesn't list unmerged configuration files |
 | `diagnose` | Yes | The same default limits. A signal that can't be read is shown as unavailable, never as healthy |
 | `benchmark` | Yes | The same tests and sizes. `/tmp` is refused also when `MDOCTOR_BENCH_DIR` names it, and a failed `dd` is shown as failed, not as a speed |
@@ -316,6 +320,7 @@ Other differences:
 - **Docker is cleaned one thing at a time.** With `MDOCTOR_ALLOW_DOCKER_PRUNE=true` the original runs `docker system prune`, which can also delete what no preview showed. This version removes each unused volume by its name, and leaves a Docker on another machine alone.
 - **Homebrew's list comes first.** The preview shows what `brew cleanup -s` and `brew autoremove` would remove, and a list that changes after it stops the command.
 - **Simulators are deleted one at a time.** The original runs `simctl delete unavailable`, which chooses itself what goes. This version names each simulator, and shows it first.
+- **AI models are only listed.** The original deletes the models of Hugging Face and Ollama that you name with `--items`. This version leaves that to you, with [the command](docs/safety.md#ai-models-are-only-listed).
 - **Unused system packages are only listed.** The original removes them with `apt` or `pacman`. This version only cleans the caches, and [says why](docs/safety.md#why-packages-are-only-listed). It never asks for your password, so an unattended `clean --force --yes` without the right to use `sudo` ends with status 1 when there is something in the package cache to clean.
 - **Some cleanups are left out.** Git worktrees, old `node_modules` and build output.
 - **Exit status 2 for a wrong command line.** The original mostly uses 1.

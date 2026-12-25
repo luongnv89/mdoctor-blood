@@ -79,7 +79,10 @@ pub struct Found {
     pub images: Vec<Image> = []
     /// What can go of the build cache, in kibibytes.
     pub cache_kb: u64 = 0
+    /// Those that `dev_caches` removes. Empty unless the user's setting allows that.
     pub volumes: Vec<Volume> = []
+    /// Those that `large_items` lists.
+    pub unused: Vec<Volume> = []
 }
 
 /// What the cleanup is about.
@@ -87,6 +90,8 @@ pub struct Found {
 pub struct Wanted {
     pub reclaim: bool
     pub dev_caches: bool
+    /// Only the volumes that nothing uses, to list them.
+    pub large_items: bool = false
     /// The user allows Docker's data to be cleaned at all, and also volumes.
     pub allowed: bool
     pub volumes: bool
@@ -94,9 +99,14 @@ pub struct Wanted {
 
 priv fn nothing(why: str) -> Found { Found { gaps: [Gap { kinds: EVERYTHING.to_vec(), why: why.clone() }] } }
 
+/// Whether the cleanup needs to know about containers and images.
+priv fn Wanted.images(w: Wanted) -> bool { w.reclaim || w.dev_caches }
+
+priv fn Wanted.lists_volumes(w: Wanted) -> bool { w.large_items || w.dev_caches && w.volumes }
+
 /// Asks Docker, if the cleanup is about it, the user allows it and it is installed.
 pub fn look(w: Wanted, g: mdoctor.safety.Guard) -> Found needs { std.sys.Env, std.sys.Fs, mdoctor.probe.Batch } {
-    if !w.reclaim && !w.dev_caches { return Found {} }
+    if !w.images() && !w.large_items { return Found {} }
     if std.sys.which("docker", .BinaryOnly) is .None {
         let none = nothing("Docker was not found on your PATH")
         none.missing = true
@@ -180,11 +190,9 @@ priv fn inspect(e: str, what: str, format: str, ids: Vec<str>) -> mdoctor.probe.
 
 /// The lists that `w` needs.
 priv fn lists(e: str, w: Wanted) -> Vec<mdoctor.probe.Probe> {
-    let v = [containers_probe(e), count_probe(e), images_probe(e), untagged_probe(e)]
-    if w.dev_caches {
-        v.push(cache_probe(e))
-        if w.volumes { v.push(volumes_probe(e)) }
-    }
+    let v: Vec<mdoctor.probe.Probe> = if w.images() { [containers_probe(e), count_probe(e), images_probe(e), untagged_probe(e)] } else { [] }
+    if w.dev_caches { v.push(cache_probe(e)) }
+    if w.lists_volumes() { v.push(volumes_probe(e)) }
     v
 }
 
@@ -483,6 +491,26 @@ priv fn Image.references(i: Image) -> Vec<str> {
 /// What the lists in `a` say, and the answers to the questions about what is in them.
 priv fn found(e: str, w: Wanted, a: mdoctor.probe.Answers) -> Found needs { mdoctor.probe.Batch } {
     let f = Found { endpoint: e.clone() }
+    if w.images() { f.containers_and_images(e, a) }
+    if w.dev_caches {
+        match reclaimable(e, a) {
+            .Err(why) => f.gap([.BuildCache], why),
+            .Ok(kb) => f.cache_kb = kb,
+        }
+    }
+    if w.lists_volumes() {
+        match unused_volumes(e, a) {
+            .Err(why) => f.gap([.Volume], why),
+            .Ok(all) => {
+                if w.dev_caches && w.volumes { f.volumes = all.clone() }
+                if w.large_items { f.unused = all.clone() }
+            },
+        }
+    }
+    f
+}
+
+priv fn Found.containers_and_images(mut f: Found, e: str, a: mdoctor.probe.Answers) needs { mdoctor.probe.Batch } {
     match container_rows(e, a) {
         .Err(why) => f.gap([.Container, .Image], why),
         .Ok(list) => match image_users(e, [r.id.clone() for r in list]) {
@@ -496,18 +524,6 @@ priv fn found(e: str, w: Wanted, a: mdoctor.probe.Answers) -> Found needs { mdoc
             },
         },
     }
-    if !w.dev_caches { return f }
-    match reclaimable(e, a) {
-        .Err(why) => f.gap([.BuildCache], why),
-        .Ok(kb) => f.cache_kb = kb,
-    }
-    if w.volumes {
-        match unused_volumes(e, a) {
-            .Err(why) => f.gap([.Volume], why),
-            .Ok(volumes) => f.volumes = volumes.clone(),
-        }
-    }
-    f
 }
 
 priv fn Found.gap(mut f: Found, kinds: Vec<Kind>, why: str) { f.gaps.push(Gap { kinds: kinds.clone(), why: why.clone() }) }
@@ -583,15 +599,19 @@ priv fn Image.command(i: Image, module: str, e: str) -> mdoctor.tools.Command {
     command(module, argv, mdoctor.tools.Item { kind: .Docker(.Image), id: i.id.clone(), label: "Docker image $name$others (${short(i.id)})", after: i.users.clone(), shared: i.shared })
 }
 
-pub const LOCAL_DRIVER: str = "local"
+priv const LOCAL_DRIVER: str = "local"
 
 /// The name of `v` for the reader.
 pub fn Volume.label(v: Volume) -> str { "Docker volume ${v.name}" }
 
-priv fn Volume.command(v: Volume, e: str) -> mdoctor.tools.Command {
+/// Why `v` must stay although nothing uses it.
+pub fn Volume.why_left(v: Volume) -> Option<str> { if v.driver == LOCAL_DRIVER { .None } else { .Some("its driver '${mdoctor.view.plain(v.driver)}' can keep the data on another machine") } }
+
+/// The command of `module` that removes `v` from the Docker at `e`.
+pub fn Volume.command(v: Volume, module: str, e: str) -> mdoctor.tools.Command {
     let argv = remove(e, "volume")
     argv.push(v.name.clone())
-    command("dev_caches", argv, mdoctor.tools.Item { kind: .Docker(.Volume), id: v.name.clone(), label: v.label() })
+    command(module, argv, mdoctor.tools.Item { kind: .Docker(.Volume), id: v.name.clone(), label: v.label() })
 }
 
 /// The commands of `module` with the size of what each removes, in the order they run: a container goes
@@ -608,7 +628,7 @@ pub fn Found.commands(f: Found, module: str, reclaim: bool) -> Vec<(mdoctor.tool
             if !reclaim && i.users.is_empty() { v.push((i.command(module, f.endpoint), i.kb)) }
         }
         for x in f.volumes {
-            if x.driver == LOCAL_DRIVER { v.push((x.command(f.endpoint), x.kb)) }
+            if x.why_left() is .None { v.push((x.command(module, f.endpoint), x.kb)) }
         }
     }
     v

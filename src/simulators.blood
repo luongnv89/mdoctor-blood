@@ -1,5 +1,5 @@
-/// Finds the simulators of Xcode that can go: those that Xcode can't run, and those on an older runtime. It
-/// only asks: a forced cleanup starts the commands, under the rules of `mdoctor.tools`.
+/// Finds the simulators of Xcode that can go: those that Xcode can't run, those on an older runtime, and any other
+/// one that the user names. It only asks: a forced cleanup starts the commands, under the rules of `mdoctor.tools`.
 ///
 /// The apps and data in a simulator can't be made again, so an answer that is missing, late or odd means
 /// that the simulators it is about are left alone, with the reason.
@@ -12,6 +12,17 @@ pub enum Kind {
     Unavailable
     /// It runs, on an older version than the newest one of its platform here.
     OldRuntime
+    /// The user named it.
+    Chosen
+}
+
+/// Which simulators the cleanup is about.
+@derive(Copy)
+pub struct Wanted {
+    /// The user allows those on an older runtime to go.
+    pub old: bool = false
+    /// List every one, so that the user can choose.
+    pub every: bool = false
 }
 
 /// A command that a cleanup may offer.
@@ -34,11 +45,23 @@ pub struct Left {
     pub why: str
 }
 
+/// One of all simulators.
+pub struct Choice {
+    pub udid: str
+    /// The command that deletes it for `large_items`.
+    pub command: mdoctor.tools.Command
+    pub kb: Option<u64>
+    /// Why it must stay right now.
+    pub busy: Option<str>
+}
+
 /// What a cleanup may offer, and what it leaves alone.
 pub struct Found {
     pub offers: Vec<Offer> = []
     pub kept: Vec<Kept> = []
     pub left: Vec<Left> = []
+    /// Every simulator. Empty unless the cleanup wants to list them.
+    pub all: Vec<Choice> = []
     /// Why the simulators as a whole are left alone.
     pub trouble: Option<str> = .None
 }
@@ -61,12 +84,11 @@ pub fn valid(s: str) -> bool {
     true
 }
 
-/// Asks simctl for the simulators in the home folder `home`. `old` says whether the user allows those on an
-/// older runtime to go.
+/// Asks simctl for the simulators in the home folder `home`.
 ///
 /// Without an Xcode that is in use, `xcrun` is only a placeholder that opens a dialog to install one. So it
 /// isn't started then, and there is something to say only if there are simulators.
-pub fn look(old: bool, home: str, g: mdoctor.safety.Guard) -> Found needs { std.sys.Env, std.sys.Fs, mdoctor.probe.Batch } {
+pub fn look(w: Wanted, home: str, g: mdoctor.safety.Guard) -> Found needs { std.sys.Env, std.sys.Fs, mdoctor.probe.Batch } {
     if std.sys.which("xcrun", .BinaryOnly) is .None { return without_xcode(home) }
     if g.allows_item() is .Some(r) { return Found { trouble: .Some(r.why_nothing()) } }
     let r = ask(selected_probe())
@@ -74,7 +96,7 @@ pub fn look(old: bool, home: str, g: mdoctor.safety.Guard) -> Found needs { std.
     if !r.ok() || !xcode(r.out.trim()) { return without_xcode(home) }
     match list() {
         .Err(why) => Found { trouble: .Some(why.clone()) },
-        .Ok(all) => sorted(all, old, home, g),
+        .Ok(all) => sorted(all, w, home, g),
     }
 }
 
@@ -246,7 +268,7 @@ priv fn Simulator.at_home(s: Simulator, home: str) -> bool needs { std.sys.Fs } 
 
 /// What can go of `all`, what is kept until the user allows it, and what is left alone. The whitelist is asked
 /// here only about a simulator that isn't offered: `Command.blocked` asks it about the others.
-priv fn sorted(all: Vec<Simulator>, old: bool, home: str, g: mdoctor.safety.Guard) -> Found needs { std.sys.Fs, mdoctor.probe.Batch } {
+priv fn sorted(all: Vec<Simulator>, w: Wanted, home: str, g: mdoctor.safety.Guard) -> Found needs { std.sys.Fs, mdoctor.probe.Batch } {
     let f = Found {}
     let free: Vec<Simulator> = []
     for s in all {
@@ -254,17 +276,22 @@ priv fn sorted(all: Vec<Simulator>, old: bool, home: str, g: mdoctor.safety.Guar
         let dir = folder(home, s.udid)
         if s.busy(home) is .Some(why) {
             f.left.push(Left { label: s.label.clone(), why })
-        } else if s.kind == .Some(.OldRuntime) && !old && g.whitelisted(dir) {
+        } else if s.kind == .Some(.OldRuntime) && !w.old && g.whitelisted(dir) {
             f.left.push(Left { label: dir, why: mdoctor.safety.Refusal.Whitelisted.why() })
         } else {
             free.push(s.clone())
         }
     }
-    let sizes = measured([folder(home, s.udid) for s in free if s.kb is .None])
+    let sizes = measured([folder(home, s.udid) for s in (if w.every { all } else { free }) if s.kb is .None])
     for s in free {
         let .Some(kind) = s.kind else { continue }
         let kb = if s.kb is .None { sizes.lookup(folder(home, s.udid)) } else { s.kb }
-        if kind == .OldRuntime && !old { f.kept.push(Kept { label: s.label.clone(), kb }) } else { f.offers.push(Offer { command: s.command(kind, home), kb }) }
+        if kind == .OldRuntime && !w.old { f.kept.push(Kept { label: s.label.clone(), kb }) } else { f.offers.push(Offer { command: s.command("xcode", kind, home), kb }) }
+    }
+    if !w.every { return f }
+    for s in all {
+        let kb = if s.kb is .None { sizes.lookup(folder(home, s.udid)) } else { s.kb }
+        f.all.push(Choice { udid: s.udid.clone(), command: s.command(mdoctor.large_items.NAME, .Chosen, home), kb, busy: s.busy(home) })
     }
     f
 }
@@ -277,9 +304,9 @@ priv fn measured(dirs: Vec<str>) -> Map<str, u64> needs { mdoctor.probe.Batch } 
     m
 }
 
-priv fn Simulator.command(s: Simulator, kind: Kind, home: str) -> mdoctor.tools.Command {
+priv fn Simulator.command(s: Simulator, module: str, kind: Kind, home: str) -> mdoctor.tools.Command {
     let item = mdoctor.tools.Item { kind: .Simulator(kind), id: s.udid.clone(), label: s.label.clone(), paths: [folder(home, s.udid)] }
-    mdoctor.tools.Command { module: "xcode", argv: words(s.udid), what: "", folders: [], filled: [], item: .Some(item) }
+    mdoctor.tools.Command { module: module.clone(), argv: words(s.udid), what: "", folders: [], filled: [], item: .Some(item) }
 }
 
 /// Why the simulator `udid` must stay although it was offered as `kind`, asked right before its command runs.
@@ -288,7 +315,8 @@ priv fn Simulator.command(s: Simulator, kind: Kind, home: str) -> mdoctor.tools.
 pub fn why_kept(kind: Kind, udid: str, home: str) -> Result<Option<str>, str> needs { std.sys.Fs, mdoctor.probe.Batch } {
     let .Some(s) = list()?.find { s => s.udid == udid } else { return .Ok(.Some("already gone")) }
     if s.busy(home) is .Some(why) { return .Ok(.Some(why)) }
-    .Ok(if s.kind == .Some(kind) { .None } else { .Some(mdoctor.clean.CHANGED.clone()) })
+    // Why it can go matters only when mdoctor chose it.
+    .Ok(if kind == .Chosen || s.kind == .Some(kind) { .None } else { .Some(mdoctor.clean.CHANGED.clone()) })
 }
 
 /// Whether the simulator `udid` is still there after its command ended well. `.Err` when simctl doesn't say.
