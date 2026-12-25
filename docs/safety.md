@@ -196,7 +196,7 @@ mdoctor clean -m large_items --items avd:Pixel_7,volume:old-data
   - An emulator is in use when a running process has locked it, has its name behind `-avd` or `@`, or has its folder among its arguments.
   - A cache folder is in use when a program with its name runs, a program has a file in it open, or something in it changed within the last hour. mdoctor asks `lsof` for the open files, which sees only the programs of your own user.
   - A simulator is in use when it isn't shut down.
-  - Docker itself refuses a volume that a container uses again.
+  - A volume that a container uses, also a stopped one, is not in the list at all, so its key stops the run like a wrong one. Docker itself refuses a volume that a container uses again after the preview.
 - **When in doubt, an item stays.** That is so when a program doesn't answer, or when the path of a cache folder or emulator has a character that isn't plain ASCII, because `lsof` and `ps` may show it differently.
 - **An emulator must be the only one with its folder.** A renamed emulator can keep its old folder, so that `New.ini` names `Old.avd`. mdoctor deletes `NAME.avd` only if `NAME.ini` names it and no other `.ini` file there does.
 - **Names with other characters than letters, digits and `-_./:+@%=` get no key.** You can only delete these yourself.
