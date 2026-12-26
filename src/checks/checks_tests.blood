@@ -42,18 +42,22 @@ test "no check uses sudo, neither at first nor in its second step" {
     for h in [mac(), debian(), arch()] {
         provide { std.sys.MemFs } {
             let a = busy(h)?
+            let second: Vec<str> = []
             for m in mdoctor.registry.of_kind(mdoctor.registry.modules(h.os), .Check) {
                 let asked = probes(m.name, h)
                 if follow_up(m.name, h, a) is .Some(next) {
                     // If this fails for a new second step, add the answers that all its branches need to `busy`.
                     assert !next.is_empty()
                     asked.append_move(next)
+                    second.push(m.name.clone())
                 }
                 for p in asked {
                     assert !p.argv.is_empty() && p.secs > 0
                     assert !p.key().contains("sudo")
                 }
             }
+            // Without this, the test would also pass when it saw no second step at all.
+            assert second == ["network", "storage"]
         }
     }
 }
