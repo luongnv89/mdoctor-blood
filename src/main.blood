@@ -286,7 +286,7 @@ priv fn gather(names: Vec<str>, h: mdoctor.host.Host) -> mdoctor.probe.Answers n
     for n in names { first.append_move(mdoctor.checks.probes(n, h)) }
     mdoctor.probe.run(first, mut answers)?
     let second: Vec<mdoctor.probe.Probe> = []
-    for n in names { second.append_move(mdoctor.checks.follow_up(n, h, answers)) }
+    for n in names { second.append_move(mdoctor.checks.follow_up(n, h, answers) ?? []) }
     mdoctor.probe.run(second, mut answers)?
     answers
 }
